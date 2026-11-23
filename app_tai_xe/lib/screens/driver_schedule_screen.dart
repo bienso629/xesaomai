@@ -1,13 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:permission_handler/permission_handler.dart';
 import '../config/api_config.dart';
 import '../widgets/center_loading_overlay.dart';
-import 'package:flutter_map/flutter_map.dart';
-import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import '../models/inspection_model.dart';
 import '../services/admin_service.dart';
@@ -24,22 +22,15 @@ class DriverScheduleScreen extends StatefulWidget {
 }
 
 class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
-  final MapController _mapController = MapController();
-  final String _vietMapApiKey = 'edfac336d2c0462850d93fd5859878b1ad84b769ddfed745';
-
   bool _isLoadingData = true;
-  List<dynamic> _myAssignedVehicles = [];
-  // Trang thai Bao nghi cua xe dang chon (true = da bao nghi, Tam ngung hoat dong)
   bool _isResting = false;
   bool _isSendingRest = false;
-  List<dynamic> _myOrders = [];
+  bool _isBrokenDown = false;
+  bool _isUpdatingBreakdown = false;
   List<dynamic> _gasStations = [];
   Map<String, dynamic>? _activeFuelRequest;
   Map<String, dynamic>? _latestFuelRequest;
   Timer? _gpsRefreshTimer;
-  LatLng? _lastCenteredPos;
-
-  static const LatLng _defaultCenter = LatLng(10.7500, 106.7500);
 
   @override
   void initState() {
@@ -68,7 +59,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     try {
       final state = context.read<AppState>();
       final results = await Future.wait([
-        AdminService.fetchVehicles(),
+        AdminService.fetchVehicles(includeInactive: true),
         AdminService.fetchOrders(),
         AdminService.fetchGasStations(),
       ]);
@@ -140,7 +131,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
           : null;
       state.syncAssignedTripFromOrder(activeOrder);
 
-      // Cap nhat trang thai Bao nghi theo xe dang chon (status 'inactive' = Tam ngung hoat dong)
+      // Cập nhật trạng thái Báo nghỉ / Báo hỏng và thông tin yêu cầu đổ dầu theo xe đang chọn
       final selected = state.selectedPlate;
       Map? selectedVehicle;
       for (final v in assignedVehicles) {
@@ -149,8 +140,19 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
           break;
         }
       }
-      final bool isResting = selectedVehicle != null &&
-          (selectedVehicle['status'] ?? '').toString().trim().toLowerCase() == 'inactive';
+      final String vehStatus = (selectedVehicle?['status'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
+      final bool isResting = selectedVehicle != null && vehStatus == 'inactive';
+      final bool isBrokenDown =
+          selectedVehicle != null && vehStatus == 'maintenance';
+      // Nếu máy chủ đã chuyển xe về 'ready' (VD: Điều phối kích hoạt lại), đồng bộ mở khóa cục bộ
+      if (selectedVehicle != null &&
+          vehStatus == 'ready' &&
+          state.isVehicleLockedByBreakdown(selected)) {
+        state.clearBreakdownLockForPlate(selected);
+      }
 
       Map<String, dynamic>? activeFuelReq;
       Map<String, dynamic>? latestFuelReq;
@@ -172,12 +174,11 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
       if (!mounted) return;
 
       setState(() {
-        _myAssignedVehicles = assignedVehicles;
-        _myOrders = driverOrders;
         _gasStations = allGasStations;
         _activeFuelRequest = activeFuelReq;
         _latestFuelRequest = latestFuelReq;
         _isResting = isResting;
+        _isBrokenDown = isBrokenDown;
         _isLoadingData = false;
       });
 
@@ -191,79 +192,97 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     }
   }
 
-  LatLng _getCurrentVehiclePosition(AppState state) {
-    final gps = state.currentGpsStatus;
-    if (gps != null && gps.latitude > 0 && gps.longitude > 0) {
-      return LatLng(gps.latitude, gps.longitude);
-    }
-    final fleetStatus = state.allFleetVehiclesStatus[state.selectedPlate];
-    if (fleetStatus != null && fleetStatus.latitude > 0 && fleetStatus.longitude > 0) {
-      return LatLng(fleetStatus.latitude, fleetStatus.longitude);
-    }
-    return _defaultCenter;
-  }
-
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
-    // Khóa nhận chuyến cho đến khi Điều phối bấm "Duyệt Nhận Chuyến"
-    final isLocked =
-        !state.isApprovedByDispatcher || state.isVehicleLockedByBreakdown();
+    final bool isApproved = state.isApprovedByDispatcher;
+    final bool hasBreakdownLock =
+        _isBrokenDown || state.isVehicleLockedByBreakdown();
+    // Khóa nhận chuyến cho đến khi Điều phối bấm "Duyệt Nhận Chuyến" và xe không ở trạng thái Báo hỏng
+    final isLocked = !isApproved || hasBreakdownLock;
 
     return Scaffold(
       backgroundColor: Colors.grey.shade50,
+      bottomNavigationBar: _buildDriverActionFooter(context, state),
       body: CenterLoadingOverlay(
-        isLoading: _isLoadingData || _isSendingRest,
-        message: _isSendingRest ? 'Đang cập nhật trạng thái phương tiện...' : 'Đang tải lịch trình tài xế...',
+        isLoading: _isLoadingData || _isSendingRest || _isUpdatingBreakdown,
+        message: (_isSendingRest || _isUpdatingBreakdown)
+            ? 'Đang cập nhật trạng thái phương tiện...'
+            : 'Đang tải lịch trình tài xế...',
         child: RefreshIndicator(
-        onRefresh: () async {
-          final AppState appState = context.read<AppState>();
-          await _loadDriverData(silent: true);
-          await appState.refreshInspectionApprovalStatus();
-        },
-        child: SingleChildScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.all(12.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // 1. Thẻ thông tin Xe được giao quản lý & Trạng thái trực tiếp của riêng xe đó
-              _buildManagedVehicleHeaderCard(context, state),
-              const SizedBox(height: 12),
+          onRefresh: () async {
+            final AppState appState = context.read<AppState>();
+            await _loadDriverData(silent: true);
+            await appState.refreshInspectionApprovalStatus();
+          },
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.all(12.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // 1. Mục Kiểm tra xe đầu ngày (5 ảnh): chỉ hiển thị khi Điều phối CHƯA duyệt xe
+                if (!isApproved) ...[
+                  _buildDailyInspectionStatusCard(context, state),
+                  const SizedBox(height: 12),
+                ] else if (hasBreakdownLock) ...[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade50,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.red.shade300),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.lock_outline,
+                          color: Colors.red.shade700,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 8),
+                        const Expanded(
+                          child: Text(
+                            "Xe đang ở trạng thái Báo hỏng. Khi đã khắc phục xong, hãy bấm nút 'Chạy lại' ở thanh dưới cùng để đổi lại trạng thái xe.",
+                            style: TextStyle(
+                              color: Colors.red,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
 
-              // 2. Bản đồ thu gọn chỉ hiển thị duy nhất chiếc xe của tài xế & lộ trình điểm giao
-              _buildSingleVehicleRouteMapCard(context, state),
-              const SizedBox(height: 12),
+                // 2. Nghiệp vụ Đổ dầu, Mở Mã QR Cây dầu 1 lần & Nghiệm thu (hiển thị khi có đề xuất đang xử lý)
+                if (_activeFuelRequest != null) ...[
+                  _buildFuelRequestAndQrCard(context, state),
+                  const SizedBox(height: 12),
+                ],
 
-              // 3. Mục Kiểm tra xe đầu ngày (5 ảnh) & Báo hỏng
-              _buildDailyInspectionStatusCard(context, state),
-              const SizedBox(height: 12),
-
-              // 3b. Nghiệp vụ Đổ dầu, Mở Mã QR Cây dầu 1 lần & Nghiệm thu (Task T2)
-              _buildFuelRequestAndQrCard(context, state),
-              const SizedBox(height: 12),
-
-              // 4. Lịch trình chuyến hàng & 4 bước chụp hình (Trước bơm / Phiếu cân / Đến điểm giao / Phiếu giao)
-              _buildActiveScheduleMilestonesCard(context, state, isLocked),
-              const SizedBox(height: 12),
-
-              // 5. Danh sách các lệnh điều động / lịch trình phân công cho xe của tài xế
-              _buildAssignedOrdersListCard(context, state),
-            ],
+                // 3. Khi Điều phối đã duyệt 5 ảnh đầu ngày mới hiển thị Lịch Trình Chuyến
+                if (isApproved) ...[
+                  _buildActiveScheduleMilestonesCard(context, state, isLocked),
+                ],
+              ],
+            ),
           ),
         ),
-      ),
       ),
     );
   }
 
-  // Bao nghi: chuyen trang thai Phuong tien thanh "Tam ngung hoat dong" (status = 'inactive')
-  // Tro lai hoat dong: chuyen ve san sang (status = 'ready')
   Future<void> _toggleVehicleRest() async {
     final String plate = context.read<AppState>().selectedPlate;
     if (plate.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Chưa chọn phương tiện'), backgroundColor: Colors.orange),
+        const SnackBar(
+          content: Text('Chưa chọn phương tiện'),
+          backgroundColor: Colors.orange,
+        ),
       );
       return;
     }
@@ -272,8 +291,10 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-        title: Text(goingRest ? 'Xác nhận Báo nghỉ' : 'Trở lại hoạt động',
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        title: Text(
+          goingRest ? 'Xác nhận Báo nghỉ' : 'Trở lại hoạt động',
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
         content: Text(
           goingRest
               ? 'Chuyển phương tiện $plate sang trạng thái "Tạm ngừng hoạt động"?'
@@ -287,8 +308,13 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(
-              backgroundColor: goingRest ? Colors.red.shade700 : Colors.green.shade600,
+              backgroundColor: goingRest
+                  ? Colors.red.shade700
+                  : Colors.green.shade600,
               foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
             ),
             onPressed: () => Navigator.pop(ctx, true),
             child: Text(goingRest ? 'Báo nghỉ' : 'Kích hoạt'),
@@ -308,10 +334,14 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     if (res['success'] == true) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(goingRest
-              ? 'Đã chuyển $plate sang "Tạm ngừng hoạt động"'
-              : 'Đã kích hoạt lại $plate trở lại hoạt động'),
-          backgroundColor: goingRest ? Colors.red.shade700 : Colors.green.shade600,
+          content: Text(
+            goingRest
+                ? 'Đã chuyển $plate sang "Tạm ngừng hoạt động"'
+                : 'Đã kích hoạt lại $plate trở lại hoạt động',
+          ),
+          backgroundColor: goingRest
+              ? Colors.red.shade700
+              : Colors.green.shade600,
         ),
       );
       setState(() => _isResting = goingRest);
@@ -319,351 +349,315 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(res['message']?.toString() ?? 'Cập nhật trạng thái thất bại'),
+          content: Text(
+            res['message']?.toString() ?? 'Cập nhật trạng thái thất bại',
+          ),
           backgroundColor: Colors.red.shade700,
         ),
       );
     }
   }
 
-  Widget _buildManagedVehicleHeaderCard(BuildContext context, AppState state) {
-    final gps = state.currentGpsStatus ?? state.allFleetVehiclesStatus[state.selectedPlate];
-    final bool isOnline = gps != null && gps.latitude > 0 && gps.longitude > 0;
-    final double speed = isOnline ? gps.speed : 0.0;
-    final bool isAccOn = isOnline ? gps.isAccOn : false;
-    final int odoKm = isOnline ? gps.odoKm : 0;
-
-    final List<String> selectablePlates = _myAssignedVehicles.isNotEmpty
-        ? _myAssignedVehicles.map((v) => v['plate_number'].toString()).toList()
-        : state.availableVehicles;
-
-    if (!selectablePlates.contains(state.selectedPlate) && selectablePlates.isNotEmpty) {
-      selectablePlates.insert(0, state.selectedPlate);
+  Future<void> _resumeVehicleFromBreakdown() async {
+    final state = context.read<AppState>();
+    final String plate = state.selectedPlate.trim();
+    if (plate.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Chưa chọn phương tiện'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
     }
 
-    return Card(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(4),
-        side: BorderSide(color: Colors.grey.shade300, width: 1),
-      ),
-      color: Colors.white,
-      child: Padding(
-        padding: const EdgeInsets.all(14.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: DropdownButtonFormField<String>(
-                    value: selectablePlates.contains(state.selectedPlate)
-                        ? state.selectedPlate
-                        : (selectablePlates.isNotEmpty ? selectablePlates.first : null),
-                    isDense: true,
-                    isExpanded: true,
-                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Colors.black87),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(4),
-                        borderSide: BorderSide(color: Colors.grey.shade300),
-                      ),
-                    ),
-                    items: selectablePlates.map((plate) {
-                      return DropdownMenuItem<String>(
-                        value: plate,
-                        child: Text(plate, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                      );
-                    }).toList(),
-                    onChanged: (newPlate) {
-                      if (newPlate != null) {
-                        VehicleType vType = VehicleType.howo;
-                        if (newPlate.contains("772")) vType = VehicleType.shacman;
-                        if (newPlate.contains("441")) vType = VehicleType.daewoo;
-                        state.setVehicle(newPlate, vType);
-                        _lastCenteredPos = null;
-                        final pos = _getCurrentVehiclePosition(state);
-                        _mapController.move(pos, 14.5);
-                        _loadDriverData(silent: true);
-                      }
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: isOnline
-                            ? (speed > 0 ? Colors.green.shade50 : Colors.amber.shade50)
-                            : Colors.grey.shade100,
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(
-                          color: isOnline
-                              ? (speed > 0 ? Colors.green.shade300 : Colors.amber.shade300)
-                              : Colors.grey.shade300,
-                        ),
-                      ),
-                      child: Text(
-                        isOnline
-                            ? (speed > 0
-                                ? "Đang chạy (${speed.toStringAsFixed(0)} km/h)"
-                                : (isAccOn ? "Nổ máy dừng" : "Đang đỗ"))
-                            : "Chờ tín hiệu GPS",
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                          color: isOnline
-                              ? (speed > 0 ? Colors.green.shade800 : Colors.amber.shade900)
-                              : Colors.grey.shade700,
-                        ),
-                      ),
-                    ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: Colors.blueGrey.shade50,
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: Colors.blueGrey.shade200),
-                      ),
-                      child: Text(
-                        "ODO: $odoKm km",
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blueGrey.shade800),
-                      ),
-                    ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            // Nut "Bao nghi": chuyen trang thai Phuong tien thanh "Tam ngung hoat dong"
-            SizedBox(
-              height: 32,
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                onPressed: _isSendingRest ? null : _toggleVehicleRest,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: _isResting ? Colors.green.shade700 : Colors.red.shade700,
-                  side: BorderSide(
-                    color: _isResting ? Colors.green.shade400 : Colors.red.shade300,
-                  ),
-                  backgroundColor: _isResting ? Colors.green.shade50 : Colors.red.shade50,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                icon: Icon(_isResting ? Icons.play_circle_outline : Icons.nightlight_outlined, size: 16),
-                label: Text(
-                  _isResting ? "Trở lại hoạt động" : "Báo nghỉ",
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-                ),
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: const Text(
+          'Xác nhận Chạy lại',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+        content: Text(
+          'Xác nhận phương tiện $plate đã khắc phục xong sự cố và chuyển lại trạng thái "Sẵn sàng hoạt động"?',
+          style: const TextStyle(fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Hủy'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.green.shade700,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
               ),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSingleVehicleRouteMapCard(BuildContext context, AppState state) {
-    final vehiclePos = _getCurrentVehiclePosition(state);
-    if (vehiclePos != _defaultCenter && _lastCenteredPos != vehiclePos) {
-      _lastCenteredPos = vehiclePos;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _mapController.move(vehiclePos, 14.5);
-      });
-    }
-    final trip = state.currentTrip;
-    final destPos = trip != null ? LatLng(trip.destinationLat, trip.destinationLng) : null;
-    final gpsInfo = state.currentGpsStatus ?? state.allFleetVehiclesStatus[state.selectedPlate];
-    final String address = (gpsInfo != null && gpsInfo.latitude > 0 && gpsInfo.longitude > 0 && gpsInfo.address.isNotEmpty)
-        ? gpsInfo.address
-        : "Đang đồng bộ vị trí trạm / bãi xe...";
-
-    return Card(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(4),
-        side: BorderSide(color: Colors.grey.shade300, width: 1),
-      ),
-      color: Colors.white,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF8FAFC),
-              border: Border(bottom: BorderSide(color: Colors.grey.shade300, width: 1)),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      Icon(Icons.route_outlined, size: 18, color: Colors.blue.shade800),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          "Vị Trí & Lộ Trình Xe ${state.selectedPlate}",
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Colors.black87),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                InkWell(
-                  onTap: () {
-                    _mapController.move(vehiclePos, 15.0);
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Colors.blue.shade50,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: Colors.blue.shade200),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.my_location, size: 14, color: Colors.blue.shade800),
-                        const SizedBox(width: 4),
-                        Text(
-                          "Về vị trí xe",
-                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.blue.shade800),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          SizedBox(
-            height: 210,
-            child: Stack(
-              children: [
-                FlutterMap(
-                  mapController: _mapController,
-                  options: MapOptions(
-                    initialCenter: vehiclePos,
-                    initialZoom: 13.5,
-                    minZoom: 6.0,
-                    maxZoom: 18.0,
-                  ),
-                  children: [
-                    TileLayer(
-                      urlTemplate: 'https://maps.vietmap.vn/api/tm/{z}/{x}/{y}@2x.png?apikey=$_vietMapApiKey',
-                      userAgentPackageName: 'com.taxilogistics.driver.app_tai_xe',
-                      tileProvider: NetworkTileProvider(),
-                    ),
-                    if (destPos != null)
-                      PolylineLayer(
-                        polylines: [
-                          Polyline(
-                            points: [vehiclePos, destPos],
-                            strokeWidth: 3.0,
-                            color: Colors.blue.shade700,
-                          ),
-                        ],
-                      ),
-                    MarkerLayer(
-                      markers: [
-                        // Chỉ hiển thị duy nhất marker chiếc xe của tài xế
-                        Marker(
-                          point: vehiclePos,
-                          width: 110,
-                          height: 60,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: const Color(0xFF0F172A),
-                                  borderRadius: BorderRadius.circular(4),
-                                  border: Border.all(color: Colors.amber, width: 1.5),
-                                ),
-                                child: Text(
-                                  state.selectedPlate,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ),
-                              Icon(Icons.local_shipping, color: Colors.blue.shade800, size: 30),
-                            ],
-                          ),
-                        ),
-                        // Điểm giao hàng trên lịch trình
-                        if (destPos != null)
-                          Marker(
-                            point: destPos,
-                            width: 120,
-                            height: 55,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: Colors.red.shade700,
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: const Text(
-                                    "Điểm giao hàng",
-                                    style: TextStyle(color: Colors.white, fontSize: 9.5, fontWeight: FontWeight.bold),
-                                  ),
-                                ),
-                                Icon(Icons.flag, color: Colors.red.shade700, size: 26),
-                              ],
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          Container(
-            margin: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF8FAFC),
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: Colors.grey.shade200),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.location_on_outlined, size: 16, color: Colors.blue.shade700),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    "Vị trí xe hiện tại: $address",
-                    style: const TextStyle(fontSize: 12, color: Colors.black87),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text(
+              'Chạy lại',
+              style: TextStyle(fontWeight: FontWeight.bold),
             ),
           ),
         ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isUpdatingBreakdown = true);
+    final res = await AdminService.updateVehicle(plate, {'status': 'ready'});
+    if (!mounted) return;
+    setState(() => _isUpdatingBreakdown = false);
+
+    if (res['success'] == true) {
+      state.clearBreakdownLockForPlate(plate);
+      setState(() {
+        _isBrokenDown = false;
+        _isResting = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Đã chuyển xe $plate sang trạng thái "Sẵn sàng hoạt động"!',
+          ),
+          backgroundColor: Colors.green.shade700,
+        ),
+      );
+      await _loadDriverData(silent: true);
+      if (mounted) {
+        await state.refreshInspectionApprovalStatus();
+      }
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            res['message']?.toString() ?? 'Cập nhật trạng thái xe thất bại',
+          ),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    }
+  }
+
+  Widget _buildDriverActionFooter(BuildContext context, AppState state) {
+    final activeStatus = (_activeFuelRequest?['status'] ?? '')
+        .toString()
+        .toLowerCase();
+    final bool isBroken = _isBrokenDown || state.isVehicleLockedByBreakdown();
+
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: Border(
+          top: BorderSide(color: Colors.grey.shade300, width: 1),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.05),
+            blurRadius: 6,
+            offset: const Offset(0, -2),
+          ),
+        ],
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            children: [
+              // 1. Nút Báo hỏng -> sau khi Báo hỏng xong sẽ đổi thành nút Chạy lại
+              Expanded(
+                child: SizedBox(
+                  height: 40,
+                  child: isBroken
+                      ? ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.green.shade700,
+                            foregroundColor: Colors.white,
+                            elevation: 0,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: _isUpdatingBreakdown
+                              ? null
+                              : _resumeVehicleFromBreakdown,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: const [
+                                Icon(Icons.play_arrow_rounded, size: 18),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Chạy lại',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.red.shade700,
+                            backgroundColor: Colors.red.shade50,
+                            side: BorderSide(color: Colors.red.shade400),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: _isUpdatingBreakdown
+                              ? null
+                              : () async {
+                                  final reported = await showDialog<bool>(
+                                    context: context,
+                                    barrierDismissible: false,
+                                    builder: (ctx) => const BreakdownDialog(),
+                                  );
+                                  if (reported == true && mounted) {
+                                    setState(() {
+                                      _isBrokenDown = true;
+                                      _isResting = false;
+                                    });
+                                    await _loadDriverData(silent: true);
+                                  }
+                                },
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: const [
+                                Icon(Icons.report_problem_outlined, size: 16),
+                                SizedBox(width: 4),
+                                Text(
+                                  'Báo hỏng',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              // 2. Nút Báo nghỉ
+              Expanded(
+                child: SizedBox(
+                  height: 40,
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: _isResting
+                          ? Colors.green.shade800
+                          : Colors.blueGrey.shade800,
+                      backgroundColor: _isResting
+                          ? Colors.green.shade50
+                          : Colors.blueGrey.shade50,
+                      side: BorderSide(
+                        color: _isResting
+                            ? Colors.green.shade400
+                            : Colors.blueGrey.shade300,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: _isSendingRest ? null : _toggleVehicleRest,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _isResting
+                                ? Icons.play_circle_outline
+                                : Icons.nightlight_outlined,
+                            size: 16,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _isResting ? 'Đang nghỉ' : 'Báo nghỉ',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              // 3. Nút Đề xuất đổ dầu
+              Expanded(
+                child: SizedBox(
+                  height: 40,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.orange.shade800,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () {
+                      if (activeStatus == 'approved' &&
+                          _activeFuelRequest != null) {
+                        _showCompleteFuelRequestDialog(
+                          _activeFuelRequest!,
+                          state,
+                        );
+                      } else {
+                        _showCreateFuelRequestDialog(
+                          state,
+                          existingRequest: activeStatus == 'pending'
+                              ? _activeFuelRequest
+                              : null,
+                        );
+                      }
+                    },
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: const [
+                          Icon(Icons.local_gas_station, size: 16),
+                          SizedBox(width: 4),
+                          Text(
+                            'Đề xuất đổ dầu',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -672,7 +666,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     final bool completed = state.isInspectionCompleted;
     // Xe chỉ "Đủ điều kiện chạy" khi Điều phối viên đã bấm "Duyệt Nhận Chuyến"
     final bool approved = state.isApprovedByDispatcher;
-    final bool hasBreakdownLock = state.isVehicleLockedByBreakdown();
+    final bool hasBreakdownLock =
+        _isBrokenDown || state.isVehicleLockedByBreakdown();
 
     return Card(
       elevation: 0,
@@ -756,7 +751,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
-                        "Xe đang có Báo hỏng chờ Điều phối xử lý. Tạm khóa thao tác chuyến!",
+                        "Xe đang ở trạng thái Báo hỏng. Khi đã khắc phục xong, hãy bấm nút 'Chạy lại' ở thanh dưới cùng để đổi lại trạng thái xe.",
                         style: TextStyle(color: Colors.red, fontSize: 12, fontWeight: FontWeight.w600),
                       ),
                     ),
@@ -765,53 +760,35 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               ),
             ],
             const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: SizedBox(
-                    height: 44,
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: completed ? Colors.blueGrey.shade700 : Colors.blue.shade800,
-                        foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                      ),
-                      icon: const Icon(Icons.camera_alt, size: 18),
-                      label: Text(
-                        completed ? "Chụp Lại 5 Ảnh" : "Chụp 5 ảnh ngay",
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
-                      ),
-                      onPressed: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute(builder: (_) => const CameraInspectionScreen()),
-                        );
-                      },
-                    ),
+            SizedBox(
+              width: double.infinity,
+              height: 44,
+              child: ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: completed
+                      ? Colors.blueGrey.shade700
+                      : Colors.blue.shade800,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(4),
                   ),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: SizedBox(
-                    height: 44,
-                    child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.red.shade700,
-                        side: BorderSide(color: Colors.red.shade700),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-                        padding: EdgeInsets.zero,
-                      ),
-                      icon: const Icon(Icons.report_problem_outlined, size: 18),
-                      label: const Text("Báo Hỏng", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                      onPressed: () {
-                        showDialog(
-                          context: context,
-                          builder: (ctx) => const BreakdownDialog(),
-                        );
-                      },
-                    ),
+                icon: const Icon(Icons.camera_alt, size: 18),
+                label: Text(
+                  completed ? "Chụp Lại 5 Ảnh" : "Chụp 5 ảnh ngay",
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13.5,
                   ),
                 ),
-              ],
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const CameraInspectionScreen(),
+                    ),
+                  );
+                },
+              ),
             ),
           ],
         ),
@@ -819,18 +796,49 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     );
   }
 
-  Widget _buildActiveScheduleMilestonesCard(BuildContext context, AppState state, bool isLocked) {
+  Widget _buildActiveScheduleMilestonesCard(
+    BuildContext context,
+    AppState state,
+    bool isLocked,
+  ) {
     final bool approved = state.isApprovedByDispatcher;
     final bool completedInspection = state.isInspectionCompleted;
     final trip = approved ? state.currentTrip : null;
-    final bool hasAssignedOrder = approved && trip != null && trip.orderCode.trim().isNotEmpty;
+    final bool hasAssignedOrder =
+        approved && trip != null && trip.orderCode.trim().isNotEmpty;
     final bool stepDisabled = isLocked || !hasAssignedOrder;
 
-    String badgeText = "ĐANG THỰC HIỆN";
+    final bool step1Done =
+        (trip?.weighSlipPhotoUrl ?? '').trim().isNotEmpty;
+    final bool step2Done =
+        (trip?.arrivalPhotoUrl ?? '').trim().isNotEmpty;
+    final bool step3Done =
+        (trip?.deliverySlipPhotoUrl ?? '').trim().isNotEmpty;
+    final int completedSteps =
+        (step1Done ? 1 : 0) + (step2Done ? 1 : 0) + (step3Done ? 1 : 0);
+    final bool allStepsDone = step1Done && step2Done && step3Done;
+
+    Future<void> captureStep(String slipType) async {
+      final updated = await SlipCaptureScreen.show(
+        context,
+        slipType: slipType,
+        orderId: trip?.orderId,
+        orderCode: trip?.orderCode ?? '',
+        vehiclePlate: state.selectedPlate,
+        orderData: trip?.rawOrder ?? state.activeOrder,
+      );
+      if (updated != null && mounted) {
+        await _loadDriverData(silent: true);
+      }
+    }
+
+    String badgeText = "BƯỚC $completedSteps/3";
     if (!approved) {
       badgeText = completedInspection ? "CHỜ ĐIỀU PHỐI DUYỆT" : "CHỜ KIỂM TRA XE";
     } else if (!hasAssignedOrder) {
       badgeText = "CHỜ GẮN MÃ LỆNH";
+    } else if (allStepsDone) {
+      badgeText = "CHỜ XÁC NHẬN";
     }
 
     return Card(
@@ -851,13 +859,20 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                 Expanded(
                   child: Row(
                     children: [
-                      Icon(Icons.event_note_outlined, color: Colors.blue.shade800, size: 20),
+                      Icon(
+                        Icons.event_note_outlined,
+                        color: Colors.blue.shade800,
+                        size: 20,
+                      ),
                       const SizedBox(width: 8),
                       const Expanded(
                         child: Text(
                           "Lịch Trình Chuyến & Mốc Giờ",
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5),
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14.5,
+                          ),
                         ),
                       ),
                     ],
@@ -865,12 +880,23 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                 ),
                 const SizedBox(width: 6),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
-                    color: hasAssignedOrder ? Colors.green.shade50 : Colors.grey.shade200,
+                    color: allStepsDone
+                        ? Colors.teal.shade50
+                        : (hasAssignedOrder
+                            ? Colors.blue.shade50
+                            : Colors.grey.shade200),
                     borderRadius: BorderRadius.circular(4),
                     border: Border.all(
-                      color: hasAssignedOrder ? Colors.green.shade400 : Colors.grey.shade400,
+                      color: allStepsDone
+                          ? Colors.teal.shade400
+                          : (hasAssignedOrder
+                              ? Colors.blue.shade300
+                              : Colors.grey.shade400),
                     ),
                   ),
                   child: Text(
@@ -878,7 +904,11 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     style: TextStyle(
                       fontSize: 10.5,
                       fontWeight: FontWeight.bold,
-                      color: hasAssignedOrder ? Colors.green.shade800 : Colors.black54,
+                      color: allStepsDone
+                          ? Colors.teal.shade800
+                          : (hasAssignedOrder
+                              ? Colors.blue.shade800
+                              : Colors.black54),
                     ),
                   ),
                 ),
@@ -897,14 +927,22 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.info_outline, color: Colors.orange.shade800, size: 18),
+                    Icon(
+                      Icons.info_outline,
+                      color: Colors.orange.shade800,
+                      size: 18,
+                    ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         !approved
                             ? "Xe ${state.selectedPlate} chưa được kiểm tra & Duyệt Nhận Chuyến nên chưa có Mã lệnh. Vui lòng chụp đủ 5 ảnh kiểm tra xe và chờ Điều phối viên bấm 'Duyệt Nhận Chuyến' để gắn đơn hàng."
                             : "Xe ${state.selectedPlate} đã được Duyệt Nhận Chuyến. Đang chờ Điều phối viên gắn đơn hàng (Mã lệnh) cho xe.",
-                        style: TextStyle(fontSize: 12.5, color: Colors.orange.shade900, height: 1.4),
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.orange.shade900,
+                          height: 1.4,
+                        ),
                       ),
                     ),
                   ],
@@ -914,7 +952,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               Container(
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: Colors.blue.shade50.withOpacity(0.5),
+                  color: Colors.blue.shade50.withValues(alpha: 0.5),
                   borderRadius: BorderRadius.circular(4),
                   border: Border.all(color: Colors.blue.shade100),
                 ),
@@ -928,126 +966,72 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                           child: Text(
                             "Mã lệnh: ${trip.orderCode}",
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Colors.blue.shade900),
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13.5,
+                              color: Colors.blue.shade900,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 6),
                         Text(
                           "Xe: ${state.selectedPlate}",
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5, color: Colors.black87),
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12.5,
+                            color: Colors.black87,
+                          ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 4),
                     Text(
                       "Điểm giao hàng: ${trip.destinationName}",
-                      style: const TextStyle(fontSize: 12.5, color: Colors.black87),
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: Colors.black87,
+                      ),
                     ),
                   ],
                 ),
               ),
             const SizedBox(height: 12),
 
-            // Bước 1: PHIẾU CÂN (so GPS với Nơi nhận hàng)
-            _buildMilestoneStepRow(
-              title: "1. Chụp & Gửi Phiếu Cân",
-              timeText: (trip?.weighSlipPhotoUrl != null)
-                  ? (trip!.weighTonnage != null && trip.weighTonnage! > 0
-                      ? "Khối lượng: ${trip.weighTonnage} Tấn (Đã gửi Điều phối)"
-                      : "Đã chụp & gửi Phiếu cân (kèm GPS)")
-                  : "Chụp phiếu cân khối lượng & mã lệnh (tại nơi nhận hàng)",
-              isRecorded: trip?.weighSlipPhotoUrl != null,
-              buttonLabel: trip?.weighSlipPhotoUrl != null ? "Chụp lại" : "Cân",
-              isDisabled: stepDisabled,
-              onPressed: () async {
-                final updated = await SlipCaptureScreen.show(
-                  context,
-                  slipType: 'weigh',
-                  orderId: trip?.orderId,
-                  orderCode: trip?.orderCode ?? '',
-                  vehiclePlate: state.selectedPlate,
-                  orderData: trip?.rawOrder ?? state.activeOrder,
-                );
-                if (updated != null && mounted) {
-                  await _loadDriverData(silent: true);
-                }
-              },
-            ),
-            const SizedBox(height: 8),
-
-            // Bước 2: ĐẾN ĐIỂM GIAO (so GPS với Điểm giao hàng)
-            _buildMilestoneStepRow(
-              title: "2. Chụp ảnh ĐẾN ĐIỂM GIAO",
-              timeText: (trip?.arrivalPhotoUrl != null)
-                  ? "Đã gửi Điều phối (kèm GPS)"
-                  : "Bắt buộc: chụp hiện trạng xe khi đến điểm giao hàng",
-              isRecorded: trip?.arrivalPhotoUrl != null,
-              buttonLabel: trip?.arrivalPhotoUrl != null ? "Chụp lại" : "Đến giao",
-              isDisabled: stepDisabled,
-              onPressed: () async {
-                final updated = await SlipCaptureScreen.show(
-                  context,
-                  slipType: 'arrival',
-                  orderId: trip?.orderId,
-                  orderCode: trip?.orderCode ?? '',
-                  vehiclePlate: state.selectedPlate,
-                  orderData: trip?.rawOrder ?? state.activeOrder,
-                );
-                if (updated != null && mounted) {
-                  await _loadDriverData(silent: true);
-                }
-              },
-            ),
-            const SizedBox(height: 8),
-
-            // Bước 3: GIAO (Chụp & gửi Phiếu Giao Hàng)
-            _buildMilestoneStepRow(
-              title: "3. Chụp & Gửi Phiếu Giao Hàng",
-              timeText: (trip?.deliverySlipPhotoUrl != null)
-                  ? "Đã gửi Phiếu giao hàng (Chờ Điều phối xác nhận hoàn thành)"
-                  : "Chụp biên bản giao nhận hàng gửi Điều phối kiểm tra",
-              isRecorded: trip?.deliverySlipPhotoUrl != null,
-              buttonLabel: trip?.deliverySlipPhotoUrl != null ? "Chụp lại" : "Giao",
-              isDisabled: stepDisabled,
-              onPressed: () async {
-                final updated = await SlipCaptureScreen.show(
-                  context,
-                  slipType: 'delivery',
-                  orderId: trip?.orderId,
-                  orderCode: trip?.orderCode ?? '',
-                  vehiclePlate: state.selectedPlate,
-                  orderData: trip?.rawOrder ?? state.activeOrder,
-                );
-                if (updated != null && mounted) {
-                  await _loadDriverData(silent: true);
-                }
-              },
-            ),
-            if (trip?.deliverySlipPhotoUrl != null) ...[
-              const SizedBox(height: 10),
+            // 3 Step hành động (hoàn thành bước nào ẩn bước đó đi)
+            if (!allStepsDone)
+              _buildThreeStepProgressBar(
+                step1Done: step1Done,
+                step2Done: step2Done,
+                step3Done: step3Done,
+                isDisabled: stepDisabled,
+                onTapStep1: () => captureStep('weigh'),
+                onTapStep2: () => captureStep('arrival'),
+                onTapStep3: () => captureStep('delivery'),
+              )
+            else
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: Colors.blue.shade50,
+                  color: Colors.green.shade50,
                   borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: Colors.blue.shade200),
+                  border: Border.all(color: Colors.green.shade200),
                 ),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Icon(
-                      Icons.fact_check_outlined,
+                      Icons.check_circle_outline,
                       size: 18,
-                      color: Colors.blue.shade800,
+                      color: Colors.green.shade700,
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        "Đã gửi Phiếu giao hàng lên hệ thống. Đơn hàng sẽ hoàn thành sau khi Điều phối hoặc Quản lý kiểm tra hình chụp và xác nhận. Bạn vẫn có thể bấm 'Chụp lại' nếu ảnh mờ hoặc nhầm phiếu.",
+                        "Đã hoàn thành đủ 3/3 bước (Phiếu cân • Đến giao • Phiếu giao). Đang chờ Điều phối xác nhận hoàn thành chuyến.",
                         style: TextStyle(
                           fontSize: 12,
-                          color: Colors.blue.shade900,
+                          color: Colors.green.shade900,
                           height: 1.35,
                         ),
                       ),
@@ -1055,190 +1039,132 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                   ],
                 ),
               ),
-            ],
           ],
         ),
       ),
     );
   }
 
-  Widget _buildAssignedOrdersListCard(BuildContext context, AppState state) {
-    return Card(
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(4),
-        side: BorderSide(color: Colors.grey.shade300, width: 1),
-      ),
-      color: Colors.white,
-      child: Padding(
-        padding: const EdgeInsets.all(14.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      Icon(Icons.assignment_outlined, color: Colors.blue.shade800, size: 20),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          "Lịch Trình Phân Công Xe ${state.selectedPlate}",
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: Colors.blue.shade50,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Text(
-                    "${_myOrders.length} chuyến",
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Colors.blue.shade800),
-                  ),
-                ),
-              ],
-            ),
-            const Divider(height: 20),
-            if (_myOrders.isEmpty)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade50,
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: Colors.grey.shade200),
-                ),
-                child: Column(
-                  children: [
-                    Icon(Icons.event_available_outlined, size: 32, color: Colors.grey.shade400),
-                    const SizedBox(height: 6),
-                    Text(
-                      state.isApprovedByDispatcher ? "Chưa có đơn hàng nào được Điều phối viên gắn cho xe ${state.selectedPlate}." : "Xe ${state.selectedPlate} cần được kiểm tra và Duyệt Nhận Chuyến trước khi Điều phối viên gắn đơn hàng.",
-                      textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
-                    ),
-                  ],
-                ),
-              )
-            else
-              ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: _myOrders.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 8),
-                itemBuilder: (ctx, idx) {
-                  final o = _myOrders[idx] as Map<String, dynamic>;
-                  final code = (o['order_code'] ?? 'ĐƠN HÀNG').toString();
-                  final product = (o['product_name'] ?? 'Xi măng rời').toString();
-                  final weight = (o['cargo_weight_tons'] ?? '--').toString();
-                  final pickup = (o['pickup_address'] ?? 'Nhà máy/Trạm').toString();
-                  final delivery = (o['delivery_address'] ?? 'Điểm giao khách hàng').toString();
-
-                  return Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF8FAFC),
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: Colors.grey.shade300),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Expanded(
-                              child: Text(
-                                code,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.blue.shade800),
-                              ),
-                            ),
-                            Text(
-                              "$product ($weight tấn)",
-                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.black87),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Text("• Nơi nhận: $pickup", style: const TextStyle(fontSize: 12, color: Colors.black87)),
-                        Text("• Điểm giao: $delivery", style: const TextStyle(fontSize: 12, color: Colors.black87)),
-                      ],
-                    ),
-                  );
-                },
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMilestoneStepRow({
-    required String title,
-    required String timeText,
-    required bool isRecorded,
-    required String buttonLabel,
+  Widget _buildThreeStepProgressBar({
+    required bool step1Done,
+    required bool step2Done,
+    required bool step3Done,
     required bool isDisabled,
-    required VoidCallback onPressed,
+    required VoidCallback onTapStep1,
+    required VoidCallback onTapStep2,
+    required VoidCallback onTapStep3,
   }) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: isRecorded ? Colors.green.shade50.withOpacity(0.5) : const Color(0xFFF8FAFC),
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: isRecorded ? Colors.green.shade200 : Colors.grey.shade200),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            isRecorded ? Icons.check_circle : Icons.radio_button_unchecked,
-            color: isRecorded ? Colors.green.shade700 : Colors.grey.shade500,
-            size: 20,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                const SizedBox(height: 2),
-                Text(
-                  timeText,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: isRecorded ? Colors.green.shade800 : Colors.grey.shade600,
-                  ),
+    final List<Map<String, dynamic>> remainingSteps = [
+      if (!step1Done)
+        {
+          'number': 1,
+          'label': 'Phiếu cân',
+          'onTap': onTapStep1,
+        },
+      if (!step2Done)
+        {
+          'number': 2,
+          'label': 'Đến giao',
+          'onTap': onTapStep2,
+        },
+      if (!step3Done)
+        {
+          'number': 3,
+          'label': 'Phiếu giao',
+          'onTap': onTapStep3,
+        },
+    ];
+
+    if (remainingSteps.isEmpty) return const SizedBox.shrink();
+    final int activeNumber = remainingSteps.first['number'] as int;
+
+    Widget buildStepNode(Map<String, dynamic> step) {
+      final int number = step['number'] as int;
+      final String label = step['label'] as String;
+      final VoidCallback onTap = step['onTap'] as VoidCallback;
+      final bool isCurrent = activeNumber == number && !isDisabled;
+
+      final Color cardBg = isDisabled
+          ? Colors.grey.shade100
+          : (isCurrent ? Colors.blue.shade50 : Colors.white);
+      final Color borderCol = isDisabled
+          ? Colors.grey.shade300
+          : (isCurrent ? Colors.blue.shade600 : Colors.grey.shade300);
+      final Color badgeBg = isDisabled
+          ? Colors.grey.shade300
+          : (isCurrent ? Colors.blue.shade800 : Colors.blueGrey.shade100);
+      final Color badgeFg = isDisabled
+          ? Colors.grey.shade600
+          : (isCurrent ? Colors.white : Colors.blueGrey.shade800);
+      final Color textColor = isDisabled
+          ? Colors.grey.shade500
+          : (isCurrent ? Colors.blue.shade900 : Colors.blueGrey.shade800);
+
+      return Expanded(
+        child: Material(
+          color: cardBg,
+          borderRadius: BorderRadius.circular(4),
+          child: InkWell(
+            onTap: isDisabled ? null : onTap,
+            borderRadius: BorderRadius.circular(4),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: borderCol,
+                  width: isCurrent ? 1.4 : 1,
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            height: 36,
-            child: ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: isDisabled ? Colors.grey.shade300 : Colors.blue.shade800,
-                foregroundColor: Colors.white,
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
               ),
-              onPressed: isDisabled ? null : onPressed,
-              child: Text(buttonLabel, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 24,
+                    height: 24,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: badgeBg,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      '$number',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: badgeFg,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: textColor,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
+        ),
+      );
+    }
+
+    return Row(
+      children: [
+        for (int i = 0; i < remainingSteps.length; i++) ...[
+          if (i > 0) const SizedBox(width: 8),
+          buildStepNode(remainingSteps[i]),
         ],
-      ),
+      ],
     );
   }
 
@@ -1256,42 +1182,172 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     return '${ApiConfig.host}/$trimmed';
   }
 
-  Future<String?> _captureOrPickFuelPhoto({required bool preferCamera}) async {
+  String _formatOdoKm(double val) {
+    final s = val.round().toString();
+    final buf = StringBuffer();
+    for (int i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write('.');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
+  Widget _buildAiTaploOcrStatusBox({
+    required String photoUrl,
+    required bool isScanning,
+    required double? aiOdoKm,
+    required double? aiConfidence,
+    required String aiRawText,
+    required String aiSummary,
+    required String aiAnomalyNote,
+    required String aiErrorText,
+    required VoidCallback onRetryAi,
+    String titleLabel = 'Số Km Đồng hồ Taplo (ODO):',
+  }) {
+    if (isScanning) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.blue.shade50,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: Colors.blue.shade200),
+        ),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Colors.blue.shade800,
+              ),
+            ),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text(
+                'Đang xử lý ảnh Đồng hồ Taplo...',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (aiOdoKm != null && aiOdoKm > 0) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.blue.shade50,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: Colors.blue.shade300),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              titleLabel,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: Colors.blueGrey.shade800,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '${_formatOdoKm(aiOdoKm)} km',
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+                color: Colors.blue.shade900,
+              ),
+            ),
+            if (aiAnomalyNote.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Lưu ý: $aiAnomalyNote',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.orange.shade900,
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    if (photoUrl.isNotEmpty) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.red.shade50,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: Colors.red.shade300),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              aiErrorText.isNotEmpty
+                  ? aiErrorText
+                  : 'Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại rõ nét hơn.',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: Colors.red.shade900,
+              ),
+            ),
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: Colors.blue.shade800,
+                side: BorderSide(color: Colors.blue.shade300),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              onPressed: onRetryAi,
+              icon: const Icon(Icons.refresh, size: 14),
+              label: const Text('Thử lại', style: TextStyle(fontSize: 11.5)),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return const SizedBox.shrink();
+  }
+
+  Future<String?> _captureFuelPhotoFromCamera() async {
     try {
-      if (preferCamera && (Platform.isAndroid || Platform.isIOS)) {
-        final picker = ImagePicker();
-        final XFile? photo = await picker.pickImage(
-          source: ImageSource.camera,
-          imageQuality: 82,
-          maxWidth: 1600,
-        );
-        if (photo != null) {
-          final bytes = await photo.readAsBytes();
-          final res = await AdminService.uploadImageBytes(bytes, photo.name);
-          if (res['success'] == true && (res['url'] ?? '').toString().isNotEmpty) {
-            return res['url'].toString();
-          }
-        }
+      if (!Platform.isAndroid && !Platform.isIOS) {
         return null;
       }
-
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.image,
-        allowMultiple: false,
-        withData: true,
-      );
-      if (result == null || result.files.isEmpty) return null;
-      final file = result.files.first;
-      Map<String, dynamic>? uploadRes;
-      if (file.bytes != null && file.bytes!.isNotEmpty) {
-        uploadRes = await AdminService.uploadImageBytes(file.bytes!, file.name);
-      } else if (file.path != null && file.path!.isNotEmpty) {
-        uploadRes = await AdminService.uploadImage(file.path!);
+      final camStatus = await Permission.camera.request();
+      if (!camStatus.isGranted && !camStatus.isLimited) {
+        return null;
       }
-      if (uploadRes != null &&
-          uploadRes['success'] == true &&
-          (uploadRes['url'] ?? '').toString().isNotEmpty) {
-        return uploadRes['url'].toString();
+      final picker = ImagePicker();
+      final XFile? photo = await picker.pickImage(
+        source: ImageSource.camera,
+        imageQuality: 82,
+        maxWidth: 1600,
+      );
+      if (photo != null) {
+        final bytes = await photo.readAsBytes();
+        final res = await AdminService.uploadImageBytes(bytes, photo.name);
+        if (res['success'] == true &&
+            (res['url'] ?? '').toString().isNotEmpty) {
+          return res['url'].toString();
+        }
       }
     } catch (_) {}
     return null;
@@ -1905,22 +1961,34 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
 
     final gps =
         state.currentGpsStatus ?? state.allFleetVehiclesStatus[state.selectedPlate];
-    final int currentOdo = (gps != null && gps.odoKm > 0)
-        ? gps.odoKm
-        : (state.todayInspection?.confirmedKm.round() ?? 0);
 
-    final odoCtrl = TextEditingController(
-      text: existingRequest?['before_odo_km'] != null
-          ? existingRequest!['before_odo_km'].toString()
-          : (currentOdo > 0 ? '$currentOdo' : ''),
-    );
     final noteCtrl = TextEditingController(
       text: (existingRequest?['request_note'] ?? '').toString(),
     );
     String taploPhotoUrl =
         (existingRequest?['before_taplo_photo_url'] ?? '').toString();
+    final rawExistingAiOdo = existingRequest?['ai_before_odo_km'];
+    final double? parsedExistingAiOdo = rawExistingAiOdo is num
+        ? rawExistingAiOdo.toDouble()
+        : double.tryParse('${rawExistingAiOdo ?? ''}');
+    double? aiBeforeOdoKm =
+        (taploPhotoUrl.isNotEmpty &&
+            parsedExistingAiOdo != null &&
+            parsedExistingAiOdo > 0)
+        ? parsedExistingAiOdo
+        : null;
+    double? aiConfidence = existingRequest?['ai_confidence'] is num
+        ? (existingRequest!['ai_confidence'] as num).toDouble()
+        : null;
+    String aiRawText = '';
+    String aiSummary = (existingRequest?['ai_summary'] ?? '').toString().trim();
+    String aiAnomalyNote =
+        (existingRequest?['ai_anomaly_note'] ?? '').toString().trim();
+    String aiErrorText = '';
     bool isUploadingPhoto = false;
+    bool isScanningAi = false;
     bool isSubmitting = false;
+    bool autoScanTriggered = false;
     String errorText = '';
 
     await showDialog(
@@ -1932,23 +2000,100 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
           final double targetWidth = math.min(580.0, screenSize.width * 0.95);
           final previewTaploUrl = _resolveFullImageUrl(taploPhotoUrl);
 
-          Future<void> handleTakeTaplo({required bool useCamera}) async {
+          Future<void> runAiBeforeTaploOcr(String urlToScan) async {
+            if (urlToScan.trim().isEmpty) return;
+            if (!ctx.mounted) return;
+            setDialogState(() {
+              isScanningAi = true;
+              aiBeforeOdoKm = null;
+              aiErrorText = '';
+              errorText = '';
+            });
+            final res = await AdminService.ocrTaploPhoto(
+              plateNumber: plate,
+              photoUrl: urlToScan,
+              contextLabel: 'đề xuất đổ dầu (trước khi đổ)',
+            );
+            if (!ctx.mounted) return;
+            if (res['success'] == true) {
+              final rawOdo = res['odo_km'];
+              final parsedOdo = rawOdo is num
+                  ? rawOdo.toDouble()
+                  : double.tryParse('${rawOdo ?? ''}');
+              final rawConf = res['confidence'];
+              final parsedConf = rawConf is num
+                  ? rawConf.toDouble()
+                  : double.tryParse('${rawConf ?? ''}');
+              final bool readable =
+                  res['readable'] == true &&
+                  parsedOdo != null &&
+                  parsedOdo > 0;
+              setDialogState(() {
+                isScanningAi = false;
+                aiBeforeOdoKm = readable ? parsedOdo : null;
+                aiConfidence = parsedConf;
+                aiRawText = '${res['raw_text'] ?? ''}'.trim();
+                aiSummary = '${res['summary'] ?? ''}'.trim();
+                aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
+                aiErrorText = readable
+                    ? ''
+                    : (aiAnomalyNote.isNotEmpty
+                        ? aiAnomalyNote
+                        : 'Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại rõ nét hơn.');
+              });
+            } else {
+              setDialogState(() {
+                isScanningAi = false;
+                aiBeforeOdoKm = null;
+                aiErrorText =
+                    '${res['message'] ?? 'Không thể xử lý ảnh Đồng hồ Taplo lúc này. Vui lòng thử lại.'}';
+              });
+            }
+          }
+
+          if (!autoScanTriggered &&
+              taploPhotoUrl.isNotEmpty &&
+              aiBeforeOdoKm == null) {
+            autoScanTriggered = true;
+            WidgetsBinding.instance.addPostFrameCallback(
+              (_) => runAiBeforeTaploOcr(taploPhotoUrl),
+            );
+          }
+
+          Future<void> handleTakeTaplo() async {
             setDialogState(() {
               isUploadingPhoto = true;
               errorText = '';
             });
-            final uploaded = await _captureOrPickFuelPhoto(
-              preferCamera: useCamera,
-            );
-            setDialogState(() {
-              isUploadingPhoto = false;
-              if (uploaded != null && uploaded.isNotEmpty) {
+            final uploaded = await _captureFuelPhotoFromCamera();
+            if (!ctx.mounted) return;
+            if (uploaded != null && uploaded.isNotEmpty) {
+              setDialogState(() {
+                isUploadingPhoto = false;
                 taploPhotoUrl = uploaded;
-              } else {
-                errorText = 'Chưa tải được ảnh Đồng hồ taplo. Vui lòng thử lại.';
-              }
-            });
+                aiBeforeOdoKm = null;
+                aiRawText = '';
+                aiSummary = '';
+                aiAnomalyNote = '';
+                aiErrorText = '';
+              });
+              await runAiBeforeTaploOcr(uploaded);
+            } else {
+              setDialogState(() {
+                isUploadingPhoto = false;
+                errorText =
+                    'Chưa chụp được ảnh Đồng hồ taplo bằng Camera. Vui lòng thử lại.';
+              });
+            }
           }
+
+          final bool canSubmitFuelReq =
+              !isSubmitting &&
+              !isUploadingPhoto &&
+              !isScanningAi &&
+              taploPhotoUrl.trim().isNotEmpty &&
+              aiBeforeOdoKm != null &&
+              aiBeforeOdoKm! > 0;
 
           return Dialog(
             backgroundColor: Colors.white,
@@ -1983,24 +2128,12 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                       ),
                       const SizedBox(width: 10),
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Đề xuất đổ dầu - Xe $plate',
-                              style: const TextStyle(
-                                fontSize: 15.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            Text(
-                              'Bắt buộc chụp ảnh Đồng hồ taplo trước khi gửi đề xuất',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.grey.shade600,
-                              ),
-                            ),
-                          ],
+                        child: Text(
+                          'Đề xuất đổ dầu - Xe $plate',
+                          style: const TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
                       ),
                       IconButton(
@@ -2010,6 +2143,40 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     ],
                   ),
                   const Divider(height: 20),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.orange.shade50,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.orange.shade200),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.info_outline,
+                          size: 16,
+                          color: Colors.orange.shade800,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Bắt buộc chụp ảnh Đồng hồ taplo trước khi gửi đề xuất',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.orange.shade900,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
                   if (_gasStations.isNotEmpty) ...[
                     DropdownButtonFormField<int>(
                       value: selectedStationId,
@@ -2103,114 +2270,75 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                           ),
                           const SizedBox(height: 8),
                         ],
-                        Row(
-                          children: [
-                            if (Platform.isAndroid || Platform.isIOS) ...[
-                              Expanded(
-                                child: SizedBox(
-                                  height: 36,
-                                  child: ElevatedButton.icon(
-                                    style: ElevatedButton.styleFrom(
-                                      backgroundColor: Colors.blue.shade800,
-                                      foregroundColor: Colors.white,
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                    ),
-                                    icon: const Icon(Icons.camera_alt, size: 16),
-                                    label: Text(
-                                      isUploadingPhoto
-                                          ? 'Đang tải...'
-                                          : 'Chụp Camera Taplo',
-                                      style: const TextStyle(fontSize: 12),
-                                    ),
-                                    onPressed: isUploadingPhoto
-                                        ? null
-                                        : () => handleTakeTaplo(useCamera: true),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            Expanded(
-                              child: SizedBox(
-                                height: 36,
-                                child: OutlinedButton.icon(
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: Colors.indigo.shade800,
-                                    side: BorderSide(
-                                      color: Colors.indigo.shade300,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                  ),
-                                  icon: isUploadingPhoto
-                                      ? const SizedBox(
-                                          width: 14,
-                                          height: 14,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                          ),
-                                        )
-                                      : const Icon(
-                                          Icons.add_a_photo_outlined,
-                                          size: 16,
-                                        ),
-                                  label: Text(
-                                    taploPhotoUrl.isEmpty
-                                        ? 'Chụp / Tải ảnh Đồng hồ Taplo'
-                                        : 'Chụp / Đổi ảnh Taplo khác',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  onPressed: isUploadingPhoto
-                                      ? null
-                                      : () => handleTakeTaplo(useCamera: false),
-                                ),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 38,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.blue.shade800,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
                               ),
                             ),
-                          ],
+                            icon: isUploadingPhoto
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.camera_alt, size: 16),
+                            label: Text(
+                              isUploadingPhoto
+                                  ? 'Đang tải ảnh...'
+                                  : (taploPhotoUrl.isEmpty
+                                      ? 'Chụp Camera Taplo'
+                                      : 'Chụp lại Camera Taplo'),
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            onPressed: (isUploadingPhoto || isScanningAi)
+                                ? null
+                                : handleTakeTaplo,
+                          ),
                         ),
                       ],
                     ),
                   ),
+                  if (isScanningAi ||
+                      taploPhotoUrl.isNotEmpty ||
+                      aiBeforeOdoKm != null) ...[
+                    const SizedBox(height: 12),
+                    _buildAiTaploOcrStatusBox(
+                      photoUrl: taploPhotoUrl,
+                      isScanning: isScanningAi,
+                      aiOdoKm: aiBeforeOdoKm,
+                      aiConfidence: aiConfidence,
+                      aiRawText: aiRawText,
+                      aiSummary: aiSummary,
+                      aiAnomalyNote: aiAnomalyNote,
+                      aiErrorText: aiErrorText,
+                      onRetryAi: () => runAiBeforeTaploOcr(taploPhotoUrl),
+                      titleLabel: 'Số Km Đồng hồ Taplo (ODO):',
+                    ),
+                  ],
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: odoCtrl,
-                          keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: 'Số Km Đồng hồ Taplo (ODO)',
-                            hintText: 'VD: 124650',
-                            prefixIcon: const Icon(Icons.speed, size: 18),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                        ),
+                  TextField(
+                    controller: noteCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Ghi chú (Tùy chọn)',
+                      hintText: 'VD: Xin đổ dầu chạy chuyến chiều',
+                      prefixIcon: const Icon(Icons.notes, size: 18),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(4),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: noteCtrl,
-                          decoration: InputDecoration(
-                            labelText: 'Ghi chú (Tùy chọn)',
-                            hintText: 'VD: Xin đổ dầu chạy chuyến chiều',
-                            prefixIcon: const Icon(Icons.notes, size: 18),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                   if (errorText.isNotEmpty) ...[
                     const SizedBox(height: 10),
@@ -2281,13 +2409,15 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                               fontSize: 12.5,
                             ),
                           ),
-                          onPressed: (isSubmitting || isUploadingPhoto)
+                          onPressed: !canSubmitFuelReq
                               ? null
                               : () async {
-                                  if (taploPhotoUrl.trim().isEmpty) {
+                                  if (taploPhotoUrl.trim().isEmpty ||
+                                      aiBeforeOdoKm == null ||
+                                      aiBeforeOdoKm! <= 0) {
                                     setDialogState(() {
                                       errorText =
-                                          'Bắt buộc phải chụp ảnh Đồng hồ taplo trước khi gửi đề xuất đổ dầu!';
+                                          'Vui lòng chụp ảnh Đồng hồ taplo rõ số km trước khi gửi đề xuất!';
                                     });
                                     return;
                                   }
@@ -2295,14 +2425,11 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                                     isSubmitting = true;
                                     errorText = '';
                                   });
-                                  final odoVal = double.tryParse(
-                                    odoCtrl.text.trim().replaceAll(',', '.'),
-                                  );
                                   final res =
                                       await AdminService.createFuelRequest(
                                         plateNumber: plate,
                                         beforeTaploPhotoUrl: taploPhotoUrl,
-                                        beforeOdoKm: odoVal,
+                                        beforeOdoKm: aiBeforeOdoKm,
                                         gasStationId: selectedStationId,
                                         orderId: state.currentTrip?.orderId,
                                         orderCode: state.currentTrip?.orderCode,
@@ -2354,14 +2481,18 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     final String plate = (activeReq['plate_number'] ?? state.selectedPlate)
         .toString();
 
-    final odoCtrl = TextEditingController(
-      text: (activeReq['before_odo_km'] ?? '').toString(),
-    );
     final litersCtrl = TextEditingController();
     final noteCtrl = TextEditingController();
     String afterTaploUrl = '';
     String receiptPhotoUrl = '';
+    double? aiAfterOdoKm;
+    double? aiConfidence;
+    String aiRawText = '';
+    String aiSummary = '';
+    String aiAnomalyNote = '';
+    String aiErrorText = '';
     bool isUploadingTaplo = false;
+    bool isScanningAi = false;
     bool isUploadingReceipt = false;
     bool isSubmitting = false;
     String errorText = '';
@@ -2373,6 +2504,58 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
         builder: (ctx, setDialogState) {
           final Size screenSize = MediaQuery.of(ctx).size;
           final double targetWidth = math.min(620.0, screenSize.width * 0.95);
+          final previewAfterTaploUrl = _resolveFullImageUrl(afterTaploUrl);
+
+          Future<void> runAiAfterTaploOcr(String urlToScan) async {
+            if (urlToScan.trim().isEmpty) return;
+            if (!ctx.mounted) return;
+            setDialogState(() {
+              isScanningAi = true;
+              aiAfterOdoKm = null;
+              aiErrorText = '';
+              errorText = '';
+            });
+            final res = await AdminService.ocrTaploPhoto(
+              plateNumber: plate,
+              photoUrl: urlToScan,
+              contextLabel: 'nghiệm thu sau khi đổ dầu',
+            );
+            if (!ctx.mounted) return;
+            if (res['success'] == true) {
+              final rawOdo = res['odo_km'];
+              final parsedOdo = rawOdo is num
+                  ? rawOdo.toDouble()
+                  : double.tryParse('${rawOdo ?? ''}');
+              final rawConf = res['confidence'];
+              final parsedConf = rawConf is num
+                  ? rawConf.toDouble()
+                  : double.tryParse('${rawConf ?? ''}');
+              final bool readable =
+                  res['readable'] == true &&
+                  parsedOdo != null &&
+                  parsedOdo > 0;
+              setDialogState(() {
+                isScanningAi = false;
+                aiAfterOdoKm = readable ? parsedOdo : null;
+                aiConfidence = parsedConf;
+                aiRawText = '${res['raw_text'] ?? ''}'.trim();
+                aiSummary = '${res['summary'] ?? ''}'.trim();
+                aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
+                aiErrorText = readable
+                    ? ''
+                    : (aiAnomalyNote.isNotEmpty
+                        ? aiAnomalyNote
+                        : 'Ảnh Đồng hồ Taplo sau khi đổ chưa rõ số km. Vui lòng chụp lại rõ nét hơn.');
+              });
+            } else {
+              setDialogState(() {
+                isScanningAi = false;
+                aiAfterOdoKm = null;
+                aiErrorText =
+                    '${res['message'] ?? 'Không thể xử lý ảnh Đồng hồ Taplo lúc này. Vui lòng thử lại.'}';
+              });
+            }
+          }
 
           Future<void> pickPhoto({required bool isTaplo}) async {
             setDialogState(() {
@@ -2383,21 +2566,46 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               }
               errorText = '';
             });
-            final uploaded = await _captureOrPickFuelPhoto(preferCamera: false);
-            setDialogState(() {
-              if (isTaplo) {
-                isUploadingTaplo = false;
-                if (uploaded != null && uploaded.isNotEmpty) {
+            final uploaded = await _captureFuelPhotoFromCamera();
+            if (!ctx.mounted) return;
+            if (isTaplo) {
+              if (uploaded != null && uploaded.isNotEmpty) {
+                setDialogState(() {
+                  isUploadingTaplo = false;
                   afterTaploUrl = uploaded;
-                }
+                  aiAfterOdoKm = null;
+                  aiRawText = '';
+                  aiSummary = '';
+                  aiAnomalyNote = '';
+                  aiErrorText = '';
+                });
+                await runAiAfterTaploOcr(uploaded);
               } else {
+                setDialogState(() {
+                  isUploadingTaplo = false;
+                  errorText =
+                      'Chưa chụp được ảnh Đồng hồ taplo bằng Camera. Vui lòng thử lại.';
+                });
+              }
+            } else {
+              setDialogState(() {
                 isUploadingReceipt = false;
                 if (uploaded != null && uploaded.isNotEmpty) {
                   receiptPhotoUrl = uploaded;
                 }
-              }
-            });
+              });
+            }
           }
+
+          final bool canCompleteFuel =
+              !isSubmitting &&
+              !isUploadingTaplo &&
+              !isScanningAi &&
+              !isUploadingReceipt &&
+              afterTaploUrl.isNotEmpty &&
+              aiAfterOdoKm != null &&
+              aiAfterOdoKm! > 0 &&
+              receiptPhotoUrl.isNotEmpty;
 
           return Dialog(
             backgroundColor: Colors.white,
@@ -2459,7 +2667,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     ],
                   ),
                   const Divider(height: 20),
-                  // Ảnh 1: Đồng hồ taplo sau khi đổ
+                  // Ảnh 1: Đồng hồ taplo sau khi đổ (bắt buộc AI OCR)
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(10),
@@ -2467,60 +2675,111 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                       color: Colors.grey.shade50,
                       borderRadius: BorderRadius.circular(4),
                       border: Border.all(
-                        color: afterTaploUrl.isNotEmpty
+                        color: (afterTaploUrl.isNotEmpty &&
+                                aiAfterOdoKm != null &&
+                                aiAfterOdoKm! > 0)
                             ? Colors.green.shade400
                             : Colors.grey.shade300,
                       ),
                     ),
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(
-                          afterTaploUrl.isNotEmpty
-                              ? Icons.check_circle
-                              : Icons.speed_outlined,
-                          color: afterTaploUrl.isNotEmpty
-                              ? Colors.green.shade700
-                              : Colors.orange.shade800,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            afterTaploUrl.isNotEmpty
-                                ? '1. Đã chụp Ảnh Đồng hồ Taplo (sau khi đổ)'
-                                : '1. Ảnh Đồng hồ Taplo sau khi đổ (* Bắt buộc)',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12.5,
+                        Row(
+                          children: [
+                            Icon(
+                              (afterTaploUrl.isNotEmpty &&
+                                      aiAfterOdoKm != null &&
+                                      aiAfterOdoKm! > 0)
+                                  ? Icons.check_circle
+                                  : Icons.speed_outlined,
+                              color: (afterTaploUrl.isNotEmpty &&
+                                      aiAfterOdoKm != null &&
+                                      aiAfterOdoKm! > 0)
+                                  ? Colors.green.shade700
+                                  : Colors.orange.shade800,
+                              size: 20,
                             ),
-                          ),
-                        ),
-                        SizedBox(
-                          height: 32,
-                          child: OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(4),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                afterTaploUrl.isNotEmpty
+                                    ? '1. Đã chụp Ảnh Đồng hồ Taplo (sau khi đổ)'
+                                    : '1. Ảnh Đồng hồ Taplo sau khi đổ (* Bắt buộc)',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12.5,
+                                ),
                               ),
                             ),
-                            icon: isUploadingTaplo
-                                ? const SizedBox(
-                                    width: 13,
-                                    height: 13,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.camera_alt_outlined, size: 15),
-                            label: Text(
-                              afterTaploUrl.isEmpty ? 'Chụp Taplo' : 'Chụp lại',
-                              style: const TextStyle(fontSize: 12),
+                            SizedBox(
+                              height: 32,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                ),
+                                icon: isUploadingTaplo
+                                    ? const SizedBox(
+                                        width: 13,
+                                        height: 13,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.camera_alt_outlined,
+                                        size: 15,
+                                      ),
+                                label: Text(
+                                  afterTaploUrl.isEmpty
+                                      ? 'Chụp Taplo'
+                                      : 'Chụp lại',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                onPressed: (isUploadingTaplo || isScanningAi)
+                                    ? null
+                                    : () => pickPhoto(isTaplo: true),
+                              ),
                             ),
-                            onPressed: isUploadingTaplo
-                                ? null
-                                : () => pickPhoto(isTaplo: true),
-                          ),
+                          ],
                         ),
+                        if (afterTaploUrl.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              height: 120,
+                              width: double.infinity,
+                              color: Colors.black12,
+                              child: Image.network(
+                                previewAfterTaploUrl,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => const Center(
+                                  child: Icon(Icons.image_outlined, size: 32),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (isScanningAi ||
+                            afterTaploUrl.isNotEmpty ||
+                            aiAfterOdoKm != null) ...[
+                          const SizedBox(height: 8),
+                          _buildAiTaploOcrStatusBox(
+                            photoUrl: afterTaploUrl,
+                            isScanning: isScanningAi,
+                            aiOdoKm: aiAfterOdoKm,
+                            aiConfidence: aiConfidence,
+                            aiRawText: aiRawText,
+                            aiSummary: aiSummary,
+                            aiAnomalyNote: aiAnomalyNote,
+                            aiErrorText: aiErrorText,
+                            onRetryAi: () => runAiAfterTaploOcr(afterTaploUrl),
+                            titleLabel: 'Số Km Taplo sau khi đổ:',
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -2593,43 +2852,21 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: odoCtrl,
-                          keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: 'Số Km Taplo sau khi đổ',
-                            prefixIcon: const Icon(Icons.speed, size: 18),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                        ),
+                  TextField(
+                    controller: litersCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: 'Số lít dầu nhận (Tùy chọn)',
+                      prefixIcon: const Icon(
+                        Icons.local_gas_station,
+                        size: 18,
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: litersCtrl,
-                          keyboardType: const TextInputType.numberWithOptions(
-                            decimal: true,
-                          ),
-                          decoration: InputDecoration(
-                            labelText: 'Số lít dầu nhận (Tùy chọn)',
-                            prefixIcon: const Icon(
-                              Icons.local_gas_station,
-                              size: 18,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                        ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(4),
                       ),
-                    ],
+                    ),
                   ),
                   const SizedBox(height: 10),
                   TextField(
@@ -2711,17 +2948,16 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                               fontSize: 12.5,
                             ),
                           ),
-                          onPressed:
-                              (isSubmitting ||
-                                  isUploadingTaplo ||
-                                  isUploadingReceipt)
+                          onPressed: !canCompleteFuel
                               ? null
                               : () async {
                                   if (afterTaploUrl.isEmpty ||
+                                      aiAfterOdoKm == null ||
+                                      aiAfterOdoKm! <= 0 ||
                                       receiptPhotoUrl.isEmpty) {
                                     setDialogState(() {
                                       errorText =
-                                          'Bắt buộc phải chụp đủ 02 ảnh: (1) Ảnh Đồng hồ taplo sau khi đổ và (2) Ảnh Phiếu nhận dầu!';
+                                          'Bắt buộc chụp đủ 02 ảnh (Đồng hồ taplo rõ số km sau khi đổ + Phiếu nhận dầu)!';
                                     });
                                     return;
                                   }
@@ -2738,11 +2974,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                                         reqId,
                                         afterTaploPhotoUrl: afterTaploUrl,
                                         fuelReceiptPhotoUrl: receiptPhotoUrl,
-                                        afterOdoKm: double.tryParse(
-                                          odoCtrl.text
-                                              .trim()
-                                              .replaceAll(',', '.'),
-                                        ),
+                                        afterOdoKm: aiAfterOdoKm,
                                         litersFilled: double.tryParse(
                                           litersCtrl.text
                                               .trim()

@@ -13,6 +13,7 @@ import 'vehicle_inspection_screen.dart';
 import 'driver_inspection_history_screen.dart';
 import 'driver_schedule_screen.dart';
 import 'driver_orders_screen.dart';
+import 'driver_fuel_history_screen.dart';
 import 'profile_screen.dart';
 
 class MainNavigationScreen extends StatefulWidget {
@@ -117,7 +118,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     if (_currentRoot == 3) return "Hình Chụp Xe";
     if (_currentRoot == 4) return "Lịch Trình Xe";
     if (_currentRoot == 5) return "Đơn Hàng Xe Vận Chuyển";
-    return _managementTitles[_activeManagementTab];
+    if (_currentRoot == 6) return "Lịch Sử Đề Xuất Đổ Dầu";
+    if (_activeManagementTab >= 0 &&
+        _activeManagementTab < _managementTitles.length) {
+      return _managementTitles[_activeManagementTab];
+    }
+    return _managementTitles[0];
   }
 
   Widget _buildAppBarTitle() {
@@ -204,7 +210,11 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     final state = context.read<AppState>();
     setState(() {
       _currentRoot = rootIndex;
-      if (rootIndex == 1 || rootIndex == 3 || rootIndex == 4 || rootIndex == 5) {
+      if (rootIndex == 1 ||
+          rootIndex == 3 ||
+          rootIndex == 4 ||
+          rootIndex == 5 ||
+          rootIndex == 6) {
         state.setRole(UserRole.driver);
       } else if (rootIndex == 2) {
         state.setRole(UserRole.manager);
@@ -640,6 +650,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                       subtitle: "Xem lại 5 ảnh kiểm tra xe các ca",
                       onTap: () => _onSelectRoot(3),
                     ),
+                    _buildDrawerItem(
+                      isSelected: _currentRoot == 6,
+                      icon: Icons.local_gas_station_outlined,
+                      activeIcon: Icons.local_gas_station,
+                      title: "Lịch sử đổ dầu",
+                      subtitle: "Các lần đề xuất và nghiệm thu đổ dầu",
+                      onTap: () => _onSelectRoot(6),
+                    ),
                     const Padding(
                       padding: EdgeInsets.symmetric(
                         horizontal: 16.0,
@@ -771,7 +789,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 12),
                     child: Text(
-                      "Phiên bản hệ thống: v2.5.0",
+                      "Phiên bản hệ thống: v2.6.0",
                       style: TextStyle(fontSize: 11, color: Colors.white38),
                       textAlign: TextAlign.center,
                     ),
@@ -991,6 +1009,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       return const DriverScheduleScreen();
     } else if (_currentRoot == 5) {
       return const DriverOrdersScreen();
+    } else if (_currentRoot == 6) {
+      return const DriverFuelHistoryScreen();
     } else {
       final state = context.watch<AppState>();
       final hasManagementAccess =

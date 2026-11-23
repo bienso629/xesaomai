@@ -156,9 +156,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0-latest
-          name: "Bản phát hành Sao Mai VinTrans v2.5.0 (Android & Windows)"
+          name: "Bản phát hành Sao Mai VinTrans v2.6.0 (Android, Windows & iOS)"
           body: |
-            Bản phát hành chính thức hệ thống Quản lý Vận tải Sao Mai VinTrans (v2.5.0):
+            Bản phát hành chính thức hệ thống Quản lý Vận tải Sao Mai VinTrans (v2.6.0):
 
             ### 1. Android (Google Play Store & Cài đặt trực tiếp)
             - **Google Play Console (`.aab`)**: Tải file `SaoMai_TaiXe_Android.aab` (đã ký bằng khóa Upload Keystore chính thức, package `com.taxilogistics.driver.saomai`) để tải lên mục **Production / Internal Testing** trên Google Play Console.
@@ -167,6 +167,9 @@ jobs:
             ### 2. Windows 64-bit (Máy tính điều phối / quản lý)
             - **Bộ cài đặt tự động (Khuyên dùng)**: Tải file `SaoMai_TaiXe_Setup_x64.exe` và chạy để cài đặt ứng dụng kèm biểu tượng ngoài màn hình Desktop.
             - **Bản giải nén chạy liền (Portable)**: Tải file `SaoMai_TaiXe_Windows_x64.zip` -> giải nén toàn bộ thư mục và mở `SaoMai_TaiXe.exe`.
+
+            ### 3. iOS (iPhone / TestFlight)
+            - **TestFlight / IPA**: File `SaoMai_TaiXe_iOS.ipa` (đã ký và tự động đẩy lên TestFlight nếu đủ Secrets).
           files: |
             SaoMai_TaiXe_Setup_x64.exe
             SaoMai_TaiXe_Windows_x64.zip

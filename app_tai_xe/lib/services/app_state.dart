@@ -458,9 +458,36 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  // Kiểm tra xe có đang bị giữ bởi báo hỏng không
-  bool isVehicleLockedByBreakdown() {
-    return breakdownReports.any((b) => b.decision == "cho_duyet" || b.decision == "vao_xuong");
+  // Kiểm tra xe đang chọn có đang bị giữ bởi báo hỏng không
+  bool isVehicleLockedByBreakdown([String? plateNumber]) {
+    final target = (plateNumber ?? selectedPlate).trim();
+    return breakdownReports.any(
+      (b) =>
+          (target.isEmpty || b.vehiclePlate == target) &&
+          (b.decision == "cho_duyet" || b.decision == "vao_xuong"),
+    );
+  }
+
+  // Mở khóa trạng thái báo hỏng cục bộ cho phương tiện khi tài xế bấm "Chạy lại" hoặc xe đã chuyển sang 'ready'
+  void clearBreakdownLockForPlate(String plateNumber, {String? handlerName}) {
+    final target = plateNumber.trim();
+    bool changed = false;
+    for (final b in breakdownReports) {
+      if ((target.isEmpty || b.vehiclePlate == target) &&
+          (b.decision == "cho_duyet" || b.decision == "vao_xuong")) {
+        b.decision = "cho_chay";
+        b.decisionBy = handlerName ?? currentDriverName;
+        b.decisionTime = DateTime.now();
+        changed = true;
+      }
+    }
+    if (currentTrip != null && currentTrip!.hasBreakdown) {
+      currentTrip!.hasBreakdown = false;
+      changed = true;
+    }
+    if (changed) {
+      notifyListeners();
+    }
   }
 
   // Mốc giờ chuyến: ĐẾN ĐIỂM GIAO

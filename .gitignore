@@ -80,3 +80,7 @@ backend/test_gps*.py
 .backup_bao_nghi/
 SaoMai_TaiXe_Windows_x64_*.zip
 docs/.~lock.*#
+
+# AGY CLI Bridge secret token & cached vehicle OCR photos
+backend/.agy_bridge_token
+backend/ai_media/

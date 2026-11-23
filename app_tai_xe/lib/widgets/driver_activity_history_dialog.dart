@@ -3,21 +3,34 @@ import 'package:flutter/material.dart';
 import 'center_loading_overlay.dart';
 import '../../services/admin_service.dart';
 
-/// Dialog tra cứu "Lịch sử hoạt động" của Tài xế (Báo nghỉ, Hủy báo nghỉ, ...)
+/// Dialog tra cứu "Lịch sử hoạt động" của Tài xế (Đề xuất đổ dầu, Báo nghỉ, Hủy báo nghỉ, ...)
 /// cho Điều phối / Quản lý. Dữ liệu lấy từ endpoint /driver-activity-logs.
 class DriverActivityHistoryDialog extends StatefulWidget {
   final Map<String, dynamic>? targetUser;
+  final String? targetPlate;
+  final String? initialAction;
 
-  const DriverActivityHistoryDialog({super.key, this.targetUser});
+  const DriverActivityHistoryDialog({
+    super.key,
+    this.targetUser,
+    this.targetPlate,
+    this.initialAction,
+  });
 
   static Future<void> show(
     BuildContext context, {
     Map<String, dynamic>? targetUser,
+    String? targetPlate,
+    String? initialAction,
   }) {
     return showDialog(
       context: context,
       barrierDismissible: true,
-      builder: (_) => DriverActivityHistoryDialog(targetUser: targetUser),
+      builder: (_) => DriverActivityHistoryDialog(
+        targetUser: targetUser,
+        targetPlate: targetPlate,
+        initialAction: initialAction,
+      ),
     );
   }
 
@@ -33,17 +46,37 @@ class _DriverActivityHistoryDialogState
   int _currentPage = 1;
   static const int _pageSize = 10;
 
+  @override
+  void initState() {
+    super.initState();
+    _filterAction = widget.initialAction;
+  }
+
   // Danh sách loại hoạt động hiển thị trong bộ lọc (khớp action backend ghi)
   static const Map<String, String> _actionLabels = {
+    'DE_XUAT_DO_DAU': 'Đề xuất đổ dầu',
+    'DUYET_DO_DAU': 'Duyệt đề xuất đổ dầu',
+    'TU_CHOI_DO_DAU': 'Từ chối đề xuất đổ dầu',
+    'HOAN_TAT_DO_DAU': 'Nghiệm thu đổ dầu',
     'BAO_NGHI': 'Báo nghỉ',
+    'BAO_HONG': 'Báo hỏng xe',
+    'CHAY_LAI': 'Chạy lại sau báo hỏng',
     'NGUNG_HOAT_DONG': 'Ngừng hoạt động',
     'VEHOATDONG': 'Hủy báo nghỉ / Kích hoạt xe',
+  };
+
+  static const Map<String, String> _extraLabels = {
+    'ORDER_PHOTO_WEIGH_SLIP': 'Gửi ảnh phiếu cân',
+    'ORDER_PHOTO_ARRIVAL': 'Gửi ảnh đến điểm giao',
+    'ORDER_PHOTO_DELIVERY_SLIP': 'Gửi ảnh phiếu giao hàng',
+    'MAT_GPS': 'Cảnh báo mất GPS',
   };
 
   Future<List<dynamic>> _loadLogs() async {
     return AdminService.fetchDriverActivityLogs(
       userId: widget.targetUser?['id'] as int?,
       username: widget.targetUser?['username'] as String?,
+      plate: widget.targetPlate,
       action: _filterAction,
       dateFrom: _filterDate != null
           ? '${_filterDate!.year.toString().padLeft(4, '0')}-${_filterDate!.month.toString().padLeft(2, '0')}-${_filterDate!.day.toString().padLeft(2, '0')}'
@@ -67,12 +100,37 @@ class _DriverActivityHistoryDialogState
 
   MaterialColor _actionColor(String action) {
     switch (action) {
+      case 'DE_XUAT_DO_DAU':
+        return Colors.orange;
+      case 'DUYET_DO_DAU':
+        return Colors.teal;
+      case 'HOAN_TAT_DO_DAU':
+        return Colors.green;
+      case 'TU_CHOI_DO_DAU':
       case 'BAO_NGHI':
+      case 'BAO_HONG':
+      case 'NGUNG_HOAT_DONG':
         return Colors.red;
       case 'VEHOATDONG':
+      case 'CHAY_LAI':
         return Colors.green;
       default:
         return Colors.blue;
+    }
+  }
+
+  IconData _actionIcon(String action) {
+    switch (action) {
+      case 'DE_XUAT_DO_DAU':
+        return Icons.local_gas_station;
+      case 'DUYET_DO_DAU':
+        return Icons.verified_outlined;
+      case 'HOAN_TAT_DO_DAU':
+        return Icons.task_alt;
+      case 'TU_CHOI_DO_DAU':
+        return Icons.cancel_outlined;
+      default:
+        return Icons.event_note;
     }
   }
 
@@ -137,8 +195,8 @@ class _DriverActivityHistoryDialogState
                           ),
                           Text(
                             filterFullName != null
-                                ? "Ghi nhận Báo nghỉ, Hủy báo nghỉ và các hoạt động của tài xế $filterFullName"
-                                : "Ghi nhận Báo nghỉ, Hủy báo nghỉ và các hoạt động của tài xế",
+                                ? "Ghi nhận Đề xuất đổ dầu, Báo nghỉ, Hủy báo nghỉ và các hoạt động của tài xế $filterFullName"
+                                : "Ghi nhận Đề xuất đổ dầu, Báo nghỉ, Hủy báo nghỉ và các hoạt động của tài xế",
                             style: TextStyle(
                               fontSize: 12,
                               color: Colors.grey.shade600,
@@ -412,7 +470,9 @@ class _DriverActivityHistoryDialogState
                                       final action =
                                           log['action']?.toString() ?? '';
                                       final label =
-                                          _actionLabels[action] ?? action;
+                                          _actionLabels[action] ??
+                                          _extraLabels[action] ??
+                                          action;
                                       final detail =
                                           log['action_detail']?.toString() ?? '';
                                       final plate =
@@ -440,11 +500,11 @@ class _DriverActivityHistoryDialogState
                                             Container(
                                               padding: const EdgeInsets.all(6),
                                               decoration: BoxDecoration(
-                                                color: color.withOpacity(0.08),
+                                                color: color.withValues(alpha: 0.08),
                                                 shape: BoxShape.circle,
                                               ),
                                               child: Icon(
-                                                Icons.event_note,
+                                                _actionIcon(action),
                                                 size: 18,
                                                 color: color,
                                               ),

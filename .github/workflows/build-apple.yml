@@ -155,7 +155,7 @@ jobs:
 
   build-macos:
     name: Build macOS (.app + .pkg, ký và đẩy App Store nếu có Secrets)
-    runs-on: macos-13
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       HAS_MAC_SIGNING: ${{ secrets.IOS_DIST_CERT_P12_BASE64 != '' && secrets.MAC_PROVISION_PROFILE_BASE64 != '' && (vars.APPLE_TEAM_ID != '' || secrets.APPLE_TEAM_ID != '') }}
@@ -310,6 +310,7 @@ jobs:
   release:
     name: Đính kèm bản iOS & macOS vào GitHub Release
     needs: [ build-ios, build-macos ]
+    if: always() && (needs.build-ios.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
 
     steps:
@@ -323,6 +324,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0-latest
+          name: "Bản phát hành Sao Mai VinTrans v2.6.0 (Android, Windows & iOS)"
           files: |
             dist/SaoMai_TaiXe_iOS_unsigned.ipa
             dist/SaoMai_TaiXe_iOS.ipa

@@ -3,10 +3,9 @@ import 'center_loading_overlay.dart';
 import '../services/admin_service.dart';
 
 /// Dialog hiển thị khi Điều phối / Quản lý bấm nút "Duyệt Nhận Chuyến":
-/// - Cho phép chọn 1 đơn hàng vận tải để gắn cho Tài xế + Xe vừa kiểm tra.
-/// - Khi bấm "Duyệt & Gắn Đơn Hàng": vừa duyệt bản ghi kiểm tra xe (`approved`),
-///   vừa cập nhật đơn hàng (`assigned_driver_id`, `assigned_vehicle_plate`, `status = 'assigned'`).
-/// - Cũng có tùy chọn "Chỉ Duyệt (Chưa gắn đơn)" nếu chưa muốn gán đơn ngay.
+/// - Ưu tiên nút chính "Chỉ Duyệt (Chưa gắn đơn)" để duyệt nhanh bản ghi kiểm tra xe (`approved`).
+/// - Đồng thời cho phép chọn 1 đơn hàng vận tải và bấm nút phụ "Duyệt & Gắn Đơn Hàng"
+///   để vừa duyệt kiểm tra xe vừa cập nhật đơn hàng (`assigned_driver_id`, `assigned_vehicle_plate`, `status = 'assigned'`).
 class AssignOrderOnApproveDialog extends StatefulWidget {
   final Map<String, dynamic> inspectionRecord;
   final String reviewNote;
@@ -43,6 +42,7 @@ class _AssignOrderOnApproveDialogState
     extends State<AssignOrderOnApproveDialog> {
   bool _isLoadingOrders = true;
   bool _isSubmitting = false;
+  bool _isAssigningOrder = false;
   List<Map<String, dynamic>> _orders = [];
   int? _selectedOrderId;
   final TextEditingController _searchCtrl = TextEditingController();
@@ -163,7 +163,10 @@ class _AssignOrderOnApproveDialogState
     }
 
     final int inspId = widget.inspectionRecord['id'] as int;
-    setState(() => _isSubmitting = true);
+    setState(() {
+      _isSubmitting = true;
+      _isAssigningOrder = assignOrder;
+    });
 
     // 1. Duyệt kiểm tra xe
     final revRes = await AdminService.reviewInspection(
@@ -271,7 +274,9 @@ class _AssignOrderOnApproveDialogState
         child: CenterLoadingOverlay(
           isLoading: _isLoadingOrders || _isSubmitting,
           message: _isSubmitting
-              ? 'Đang duyệt nhận chuyến và gắn đơn hàng...'
+              ? (_isAssigningOrder
+                    ? 'Đang duyệt nhận chuyến và gắn đơn hàng...'
+                    : 'Đang duyệt nhận chuyến...')
               : 'Đang tải danh sách đơn hàng...',
           child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -654,8 +659,11 @@ class _AssignOrderOnApproveDialogState
             // Footer buttons
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   SizedBox(
                     height: 36,
@@ -673,23 +681,26 @@ class _AssignOrderOnApproveDialogState
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
                   SizedBox(
                     height: 36,
                     child: OutlinedButton(
                       style: OutlinedButton.styleFrom(
                         foregroundColor: const Color(0xFF0F172A),
-                        side: const BorderSide(color: Color(0xFFCBD5E1)),
+                        side: BorderSide(
+                          color: (_isSubmitting || _selectedOrderId == null)
+                              ? const Color(0xFFE2E8F0)
+                              : const Color(0xFFCBD5E1),
+                        ),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(4),
                         ),
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                       ),
-                      onPressed: _isSubmitting
+                      onPressed: (_isSubmitting || _selectedOrderId == null)
                           ? null
-                          : () => _submit(assignOrder: false),
+                          : () => _submit(assignOrder: true),
                       child: const Text(
-                        'Chỉ Duyệt (Chưa gắn đơn)',
+                        'Duyệt & Gắn Đơn Hàng',
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
@@ -697,7 +708,6 @@ class _AssignOrderOnApproveDialogState
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
                   SizedBox(
                     height: 36,
                     child: ElevatedButton.icon(
@@ -710,12 +720,12 @@ class _AssignOrderOnApproveDialogState
                         ),
                         padding: const EdgeInsets.symmetric(horizontal: 14),
                       ),
-                      onPressed: (_isSubmitting || _selectedOrderId == null)
+                      onPressed: _isSubmitting
                           ? null
-                          : () => _submit(assignOrder: true),
+                          : () => _submit(assignOrder: false),
                       icon: const Icon(Icons.check_circle_outline, size: 16),
                       label: const Text(
-                        'Duyệt & Gắn Đơn Hàng',
+                        'Chỉ Duyệt (Chưa gắn đơn)',
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.bold,

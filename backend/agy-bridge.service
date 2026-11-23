@@ -1,0 +1,17 @@
+[Unit]
+Description=Sao Mai Taxi AGY CLI Host Bridge (1 Vehicle = 1 AI Conversation)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/yenai/Documents/Projects/Taxi/backend
+Environment=PATH=/home/yenai/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=AGY_BIN=/home/yenai/.local/bin/agy
+Environment=AGY_BRIDGE_HOST=0.0.0.0
+Environment=AGY_BRIDGE_PORT=8787
+ExecStart=/usr/bin/python3 /home/yenai/Documents/Projects/Taxi/backend/agy_bridge.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

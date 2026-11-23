@@ -1,0 +1,21 @@
+[Unit]
+Description=Sao Mai Taxi AGY CLI Bridge (1 Vehicle = 1 AI Conversation)
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=saomai
+WorkingDirectory=/opt/ai_agent/api.saomai/backend
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=AGY_BIN=/root/.local/bin/agy
+Environment=AGY_BRIDGE_HOST=127.0.0.1
+Environment=AGY_BRIDGE_PORT=8787
+Environment=AGY_MEDIA_DIR=/opt/ai_agent/api.saomai/backend/ai_media
+ExecStart=/opt/ai_agent/api.saomai/venv/bin/python /opt/ai_agent/api.saomai/backend/agy_bridge.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

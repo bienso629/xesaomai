@@ -213,9 +213,16 @@ class AdminService {
 
       await _checkUnauthorized(res);
       if (res.statusCode == 200) {
-        return {'success': true, 'data': jsonDecode(res.body)};
+        return {
+          'success': true,
+          'data': res.bodyBytes.isEmpty
+              ? {}
+              : jsonDecode(utf8.decode(res.bodyBytes)),
+        };
       } else {
-        final body = jsonDecode(res.body);
+        final body = res.bodyBytes.isEmpty
+            ? {}
+            : jsonDecode(utf8.decode(res.bodyBytes));
         return {
           'success': false,
           'message': body['detail'] ?? 'Cập nhật thất bại',
@@ -224,6 +231,72 @@ class AdminService {
     } catch (e) {
       return {'success': false, 'message': e.toString()};
     }
+  }
+
+  /// Tài xế gửi Báo hỏng xe (lưu bản ghi báo hỏng + chuyển trạng thái phương tiện sang 'maintenance')
+  static Future<Map<String, dynamic>> reportVehicleBreakdown({
+    required String plateNumber,
+    required String category,
+    required String photoUrl,
+    required String description,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/breakdowns'),
+            headers: await _headers(),
+            body: jsonEncode({
+              'plate_number': plateNumber.trim(),
+              'category': category.trim(),
+              'photo_url': photoUrl.trim(),
+              'description': description.trim(),
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        return {'success': true, 'data': decoded};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'statusCode': res.statusCode,
+        'message': detail?.toString() ?? 'Gửi báo hỏng thất bại (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Không thể kết nối API: $e'};
+    }
+  }
+
+  /// Lấy danh sách báo hỏng xe từ máy chủ (dùng cho chuông thông báo realtime & bảng điều phối)
+  static Future<List<dynamic>> fetchBreakdowns({
+    String? plateNumber,
+    String? decision,
+    int limit = 80,
+  }) async {
+    try {
+      final params = <String, String>{'limit': '$limit'};
+      if (plateNumber != null && plateNumber.trim().isNotEmpty) {
+        params['plate_number'] = plateNumber.trim();
+      }
+      if (decision != null && decision.trim().isNotEmpty) {
+        params['decision'] = decision.trim();
+      }
+      final uri = Uri.parse('$baseUrl/breakdowns').replace(queryParameters: params);
+      final res = await http
+          .get(uri, headers: await _headers())
+          .timeout(const Duration(seconds: 8));
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        if (decoded is List) return decoded;
+      }
+    } catch (_) {}
+    return [];
   }
 
   /// Lấy danh sách sản phẩm (Tro bay, Xi măng rời...)
@@ -748,6 +821,9 @@ class AdminService {
     String? plateNumber,
     String? status,
     int? gasStationId,
+    int? driverId,
+    String? dateFrom,
+    String? dateTo,
     int limit = 100,
   }) async {
     try {
@@ -760,6 +836,15 @@ class AdminService {
       }
       if (gasStationId != null) {
         params['gas_station_id'] = '$gasStationId';
+      }
+      if (driverId != null) {
+        params['driver_id'] = '$driverId';
+      }
+      if (dateFrom != null && dateFrom.trim().isNotEmpty) {
+        params['date_from'] = dateFrom.trim();
+      }
+      if (dateTo != null && dateTo.trim().isNotEmpty) {
+        params['date_to'] = dateTo.trim();
       }
       final uri = Uri.parse(
         '$baseUrl/fuel-requests',
@@ -827,7 +912,7 @@ class AdminService {
             headers: await _headers(),
             body: body,
           )
-          .timeout(const Duration(seconds: 12));
+          .timeout(const Duration(seconds: 95));
       await _checkUnauthorized(res);
       final decoded = res.bodyBytes.isEmpty
           ? null
@@ -913,7 +998,7 @@ class AdminService {
             headers: await _headers(),
             body: body,
           )
-          .timeout(const Duration(seconds: 12));
+          .timeout(const Duration(seconds: 95));
       await _checkUnauthorized(res);
       final decoded = res.bodyBytes.isEmpty
           ? null
@@ -1611,13 +1696,15 @@ class AdminService {
               if (photoGps != null) 'photo_gps': photoGps,
             }),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 95));
 
       await _checkUnauthorized(res);
       if (res.statusCode == 201 || res.statusCode == 200) {
-        return {'success': true, 'data': jsonDecode(res.body)};
+        return {'success': true, 'data': jsonDecode(utf8.decode(res.bodyBytes))};
       } else {
-        final err = jsonDecode(res.body);
+        final err = res.bodyBytes.isEmpty
+            ? {}
+            : jsonDecode(utf8.decode(res.bodyBytes));
         return {
           'success': false,
           'message': err['detail'] ?? 'Lỗi gửi kiểm tra xe',
@@ -1715,6 +1802,113 @@ class AdminService {
       }
     } catch (e) {
       return {'_error': 'Không thể kết nối máy chủ: $e'};
+    }
+  }
+
+  /// Kiểm tra trạng thái dịch vụ cầu nối AGY CLI (agy_bridge) trên máy chủ Host
+  static Future<Map<String, dynamic>> fetchAiBridgeStatus() async {
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/ai-bridge/status'), headers: await _headers())
+          .timeout(const Duration(seconds: 10));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {'success': true, ...Map<String, dynamic>.from(decoded)};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'ok': false,
+        'message':
+            detail?.toString() ??
+            'Không kiểm tra được trạng thái AGY Bridge (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'ok': false, 'message': 'Lỗi kết nối API: $e'};
+    }
+  }
+
+  /// Kích hoạt AI (AGY CLI) quét đọc ODO & số lít trên ảnh của 1 Đề xuất đổ dầu
+  static Future<Map<String, dynamic>> triggerFuelRequestAiOcr(
+    int requestId, {
+    String stage = 'all',
+    bool forceOverwrite = false,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/fuel-requests/$requestId/ai-ocr'),
+            headers: await _headers(),
+            body: jsonEncode({
+              'stage': stage,
+              'force_overwrite': forceOverwrite,
+            }),
+          )
+          .timeout(const Duration(seconds: 110));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {'success': true, ...Map<String, dynamic>.from(decoded)};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message':
+            detail?.toString() ??
+            'Không thể chạy AI OCR đọc ảnh (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối API AI OCR: $e'};
+    }
+  }
+
+  /// Gửi ảnh chụp Đồng hồ Taplo (bytes hoặc URL đã upload) để AI đọc chính xác chỉ số km ODO
+  static Future<Map<String, dynamic>> ocrTaploPhoto({
+    required String plateNumber,
+    List<int>? photoBytes,
+    String? photoUrl,
+    String filename = 'taplo.jpg',
+    String? contextLabel,
+  }) async {
+    try {
+      final payload = <String, dynamic>{
+        'plate_number': plateNumber.trim(),
+        'filename': filename,
+        if (photoBytes != null && photoBytes.isNotEmpty)
+          'photo_base64': base64Encode(photoBytes),
+        if (photoUrl != null && photoUrl.trim().isNotEmpty)
+          'photo_url': photoUrl.trim(),
+        if (contextLabel != null && contextLabel.trim().isNotEmpty)
+          'context_label': contextLabel.trim(),
+      };
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/ai/ocr-taplo'),
+            headers: await _headers(),
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 95));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {'success': true, ...Map<String, dynamic>.from(decoded)};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message':
+            detail?.toString() ??
+            'Không thể xử lý ảnh Đồng hồ Taplo (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối khi xử lý ảnh Taplo: $e'};
     }
   }
 }

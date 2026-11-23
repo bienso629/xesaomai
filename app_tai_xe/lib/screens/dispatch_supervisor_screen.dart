@@ -1,5 +1,6 @@
 import 'customers_screen.dart';
 import 'locations_screen.dart';
+import 'fuel_request_history_screen.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -79,11 +80,12 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   bool _isSyncingFleet = false;
   String _vehicleStatusBusy = '';
 
-  /// Mã trạng thái chuẩn của phương tiện: 'ready' | 'inactive' (Báo nghỉ) | 'stopped' (Ngừng hoạt động)
+  /// Mã trạng thái chuẩn của phương tiện: 'ready' | 'inactive' (Báo nghỉ) | 'maintenance' (Báo hỏng) | 'stopped' (Ngừng hoạt động)
   String _vehicleStatusValue(dynamic v) {
     if (v is! Map) return 'ready';
     final st = (v['status'] ?? '').toString().trim().toLowerCase();
     if (st == 'stopped') return 'stopped';
+    if (st == 'maintenance') return 'maintenance';
     if (st == 'inactive' || v['in_fleet'] == false) return 'inactive';
     return 'ready';
   }
@@ -117,6 +119,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
 
   List<dynamic> _inspections = [];
   List<dynamic> _fuelRequests = [];
+  List<dynamic> _breakdowns = [];
 
   // Bộ lọc & phân trang cho Block Báo cáo Realtime Trạng thái Tài xế
   String _realtimeReportFilter = 'ALL'; // ALL, TRIP, INSPECTION, ALERT
@@ -235,14 +238,18 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         AdminService.fetchInspections(),
         AdminService.fetchActiveShifts(),
         AdminService.fetchFuelRequests(limit: 80),
+        AdminService.fetchBreakdowns(limit: 80),
+        AdminService.fetchSummary(),
       ]);
       if (mounted) {
         setState(() {
-          _orders = results[0];
-          _vehicles = results[1];
-          _inspections = results[2];
-          _activeShifts = results[3];
-          _fuelRequests = results[4];
+          _orders = results[0] as List<dynamic>;
+          _vehicles = results[1] as List<dynamic>;
+          _inspections = results[2] as List<dynamic>;
+          _activeShifts = results[3] as List<dynamic>;
+          _fuelRequests = results[4] as List<dynamic>;
+          _breakdowns = results[5] as List<dynamic>;
+          _summary = results[6] as Map<String, dynamic>;
         });
       }
     } catch (_) {}
@@ -440,6 +447,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       AdminService.fetchInspections(),
       AdminService.fetchDrivers(),
       AdminService.fetchFuelRequests(limit: 80),
+      AdminService.fetchBreakdowns(limit: 80),
     ]);
 
     if (mounted) {
@@ -456,6 +464,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         _inspections = results[9] as List<dynamic>;
         _drivers = results[10] as List<dynamic>;
         _fuelRequests = results[11] as List<dynamic>;
+        _breakdowns = results[12] as List<dynamic>;
         _isLoading = false;
       });
     }
@@ -2746,6 +2755,10 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                             child: Text("Báo nghỉ"),
                           ),
                           DropdownMenuItem(
+                            value: 'maintenance',
+                            child: Text("Báo hỏng / Sửa chữa"),
+                          ),
+                          DropdownMenuItem(
                             value: 'stopped',
                             child: Text("Ngừng hoạt động"),
                           ),
@@ -2830,8 +2843,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                       rowHeight: 64,
                       horizontalMargin: 16,
                       columnSpacing: 20,
-                      minTableWidth: 1220,
-                      columnFlexes: const [18, 13, 14, 20, 15, 19, 15],
+                      minTableWidth: 1260,
+                      columnFlexes: const [15, 13, 12, 20, 14, 18, 22],
                       hasMore: endIndex < totalItems,
                       onLoadMore: () {
                         if (validPage < totalPages) {
@@ -3210,11 +3223,53 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                       makeCell(
                                         _buildVehicleStatusSelector(v),
                                       ),
-                                      // Cột 7: Thao tác (Sửa thông tin phương tiện)
+                                      // Cột 7: Thao tác (Lịch sử đổ dầu + Sửa thông tin phương tiện)
                                       makeCell(
                                         Row(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
+                                            OutlinedButton.icon(
+                                              style: OutlinedButton.styleFrom(
+                                                foregroundColor:
+                                                    Colors.orange.shade900,
+                                                side: BorderSide(
+                                                  color: Colors.orange.shade300,
+                                                ),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                    ),
+                                                minimumSize: const Size(0, 32),
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .shrinkWrap,
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(4),
+                                                ),
+                                              ),
+                                              icon: const Icon(
+                                                Icons.local_gas_station_outlined,
+                                                size: 14,
+                                              ),
+                                              label: const Text(
+                                                "Lịch sử dầu",
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.bold,
+                                                ),
+                                              ),
+                                              onPressed: () =>
+                                                  FuelRequestHistoryScreen
+                                                      .showModal(
+                                                context,
+                                                initialPlate: plate,
+                                                initialDriverName: driverName,
+                                                onDataMutated:
+                                                    _refreshRealtimeReportsSilently,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
                                             OutlinedButton.icon(
                                               style: OutlinedButton.styleFrom(
                                                 foregroundColor:
@@ -7996,609 +8051,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   }
 
   void _showFuelRequestsManagerDialog() {
-    String statusFilter = 'ALL';
-    String searchQuery = '';
-    final searchCtrl = TextEditingController();
-    List<Map<String, dynamic>> requests = [];
-    bool isLoading = true;
-    bool initialized = false;
-
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) {
-          Future<void> reloadList() async {
-            setModalState(() => isLoading = true);
-            final raw = await AdminService.fetchFuelRequests(limit: 150);
-            if (mounted) {
-              setState(() {
-                _fuelRequests = raw;
-              });
-            }
-            setModalState(() {
-              requests = raw
-                  .whereType<Map>()
-                  .map((e) => Map<String, dynamic>.from(e))
-                  .toList();
-              isLoading = false;
-            });
-          }
-
-          if (!initialized) {
-            initialized = true;
-            Future.microtask(reloadList);
-          }
-
-          final q = searchQuery.trim().toLowerCase();
-          final filtered = requests.where((item) {
-            final st = (item['status'] ?? 'pending').toString().toLowerCase();
-            if (statusFilter != 'ALL' && st != statusFilter.toLowerCase()) {
-              return false;
-            }
-            if (q.isEmpty) return true;
-            final plate = (item['plate_number'] ?? '').toString().toLowerCase();
-            final drv =
-                (item['resolved_driver_name'] ?? item['driver_name'] ?? '')
-                    .toString()
-                    .toLowerCase();
-            final stName =
-                (item['resolved_gas_station_name'] ??
-                        item['gas_station_name'] ??
-                        '')
-                    .toString()
-                    .toLowerCase();
-            return plate.contains(q) || drv.contains(q) || stName.contains(q);
-          }).toList();
-
-          final Size screenSize = MediaQuery.of(ctx).size;
-          final double targetWidth = screenSize.width * 0.96;
-          final double targetHeight = screenSize.height * 0.90;
-
-          return Dialog(
-            backgroundColor: Colors.white,
-            surfaceTintColor: Colors.white,
-            constraints: BoxConstraints(
-              minWidth: 320,
-              maxWidth: targetWidth,
-              maxHeight: targetHeight,
-            ),
-            insetPadding: const EdgeInsets.all(16),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Container(
-              width: targetWidth,
-              height: targetHeight,
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.orange.shade50,
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Icon(
-                          Icons.local_gas_station,
-                          color: Colors.orange.shade800,
-                          size: 24,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              "Quản lý Đề xuất đổ dầu, Duyệt mở Mã QR 1 lần & Nghiệm thu",
-                              style: TextStyle(
-                                fontSize: 16.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            Text(
-                              "Theo dõi toàn bộ đề xuất đổ dầu từ App Tài xế, phê duyệt mở Mã QR 1 lần và đối chiếu 2 ảnh nghiệm thu (Taplo + Phiếu nhận dầu)",
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: Colors.grey.shade600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close, size: 20),
-                        onPressed: () => Navigator.pop(ctx),
-                      ),
-                    ],
-                  ),
-                  const Divider(height: 20),
-                  Row(
-                    children: [
-                      SizedBox(
-                        width: 220,
-                        height: 36,
-                        child: DropdownButtonFormField<String>(
-                          value: statusFilter,
-                          isExpanded: true,
-                          isDense: true,
-                          iconSize: 18,
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            color: Colors.black87,
-                            fontFamily: 'Nunito',
-                          ),
-                          decoration: InputDecoration(
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 0,
-                            ),
-                            constraints: const BoxConstraints(
-                              minHeight: 36,
-                              maxHeight: 36,
-                            ),
-                            prefixIcon: const Icon(
-                              Icons.filter_alt_outlined,
-                              size: 16,
-                            ),
-                            prefixIconConstraints: const BoxConstraints(
-                              minWidth: 34,
-                              minHeight: 36,
-                              maxHeight: 36,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                          items: const [
-                            DropdownMenuItem(
-                              value: 'ALL',
-                              child: Text("Tất cả trạng thái"),
-                            ),
-                            DropdownMenuItem(
-                              value: 'pending',
-                              child: Text("Chờ Điều phối duyệt"),
-                            ),
-                            DropdownMenuItem(
-                              value: 'approved',
-                              child: Text("Đang mở Mã QR 1 lần"),
-                            ),
-                            DropdownMenuItem(
-                              value: 'completed',
-                              child: Text("Đã nghiệm thu (Đã ẩn QR)"),
-                            ),
-                            DropdownMenuItem(
-                              value: 'rejected',
-                              child: Text("Đã từ chối"),
-                            ),
-                          ],
-                          onChanged: (val) {
-                            if (val != null) {
-                              setModalState(() => statusFilter = val);
-                            }
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: SizedBox(
-                          height: 36,
-                          child: TextField(
-                            controller: searchCtrl,
-                            style: const TextStyle(fontSize: 12.5),
-                            textAlignVertical: TextAlignVertical.center,
-                            onChanged: (val) =>
-                                setModalState(() => searchQuery = val),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              constraints: const BoxConstraints(
-                                minHeight: 36,
-                                maxHeight: 36,
-                              ),
-                              hintText:
-                                  "Tìm theo biển số xe, tài xế, tên cây dầu...",
-                              hintStyle: const TextStyle(fontSize: 12.5),
-                              prefixIcon: const Icon(Icons.search, size: 16),
-                              prefixIconConstraints: const BoxConstraints(
-                                minWidth: 34,
-                                minHeight: 36,
-                                maxHeight: 36,
-                              ),
-                              suffixIcon: searchQuery.isNotEmpty
-                                  ? IconButton(
-                                      padding: EdgeInsets.zero,
-                                      constraints: const BoxConstraints(
-                                        minWidth: 32,
-                                        minHeight: 36,
-                                        maxHeight: 36,
-                                      ),
-                                      icon: const Icon(Icons.clear, size: 15),
-                                      onPressed: () {
-                                        searchCtrl.clear();
-                                        setModalState(() => searchQuery = '');
-                                      },
-                                    )
-                                  : null,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 0,
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        height: 36,
-                        child: OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 36),
-                            fixedSize: const Size.fromHeight(36),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                          ),
-                          icon: const Icon(Icons.refresh, size: 16),
-                          label: const Text(
-                            "Làm mới",
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          onPressed: reloadList,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Expanded(
-                    child: Container(
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: Colors.grey.shade300),
-                      ),
-                      child: isLoading
-                          ? const Center(child: CircularProgressIndicator())
-                          : filtered.isEmpty
-                          ? Center(
-                              child: Text(
-                                "Chưa có đề xuất đổ dầu nào theo bộ lọc hiện tại.",
-                                style: TextStyle(color: Colors.grey.shade600),
-                              ),
-                            )
-                          : LayoutBuilder(
-                              builder: (context, tableConstraints) {
-                                return SingleChildScrollView(
-                                  scrollDirection: Axis.vertical,
-                                  child: SingleChildScrollView(
-                                    scrollDirection: Axis.horizontal,
-                                    child: ConstrainedBox(
-                                      constraints: BoxConstraints(
-                                        minWidth: tableConstraints.maxWidth,
-                                      ),
-                                      child: DataTable(
-                                        headingRowColor:
-                                            MaterialStateProperty.all(
-                                              Colors.grey.shade100,
-                                            ),
-                                        headingRowHeight: 42,
-                                        dataRowMinHeight: 56,
-                                        dataRowMaxHeight: 64,
-                                        horizontalMargin: 16,
-                                        columnSpacing: 22,
-                                        columns: const [
-                                          DataColumn(
-                                            label: Text(
-                                              "Biển số xe",
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12.5,
-                                              ),
-                                            ),
-                                          ),
-                                          DataColumn(
-                                            label: Text(
-                                              "Tài xế",
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12.5,
-                                              ),
-                                            ),
-                                          ),
-                                          DataColumn(
-                                            label: Text(
-                                              "Cây dầu",
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12.5,
-                                              ),
-                                            ),
-                                          ),
-                                          DataColumn(
-                                            label: Text(
-                                              "Km Taplo (Trước -> Sau)",
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12.5,
-                                              ),
-                                            ),
-                                          ),
-                                          DataColumn(
-                                            label: Text(
-                                              "Chứng từ ảnh",
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12.5,
-                                              ),
-                                            ),
-                                          ),
-                                          DataColumn(
-                                            label: Text(
-                                              "Trạng thái & Mã QR",
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12.5,
-                                              ),
-                                            ),
-                                          ),
-                                          DataColumn(
-                                            label: Text(
-                                              "Thao tác",
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.bold,
-                                                fontSize: 12.5,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                        rows: List.generate(filtered.length, (
-                                          idx,
-                                        ) {
-                                          final item = filtered[idx];
-                                          final plate =
-                                              (item['plate_number'] ?? 'N/A')
-                                                  .toString();
-                                          final drv =
-                                              (item['resolved_driver_name'] ??
-                                                      item['driver_name'] ??
-                                                      '--')
-                                                  .toString();
-                                          final stName =
-                                              (item['resolved_gas_station_name'] ??
-                                                      item['gas_station_name'] ??
-                                                      '--')
-                                                  .toString();
-                                          final beforeKm =
-                                              item['before_odo_km'] ?? '--';
-                                          final afterKm =
-                                              item['after_odo_km'] ?? '--';
-                                          final st =
-                                              (item['status'] ?? 'pending')
-                                                  .toString()
-                                                  .toLowerCase();
-                                          final hasAfterPhotos =
-                                              (item['after_taplo_photo_url'] ??
-                                                          '')
-                                                      .toString()
-                                                      .isNotEmpty &&
-                                              (item['fuel_receipt_photo_url'] ??
-                                                          '')
-                                                      .toString()
-                                                      .isNotEmpty;
-
-                                          String badgeLabel = "Chờ duyệt";
-                                          Color badgeBg = Colors.orange.shade50;
-                                          Color badgeFg =
-                                              Colors.orange.shade900;
-                                          if (st == 'approved') {
-                                            badgeLabel =
-                                                "Đang mở Mã QR 1 lần";
-                                            badgeBg = Colors.green.shade50;
-                                            badgeFg = Colors.green.shade900;
-                                          } else if (st == 'completed') {
-                                            badgeLabel =
-                                                "Đã nghiệm thu (Đã ẩn QR)";
-                                            badgeBg = Colors.teal.shade50;
-                                            badgeFg = Colors.teal.shade900;
-                                          } else if (st == 'rejected') {
-                                            badgeLabel = "Đã từ chối";
-                                            badgeBg = Colors.red.shade50;
-                                            badgeFg = Colors.red.shade800;
-                                          }
-
-                                          return DataRow(
-                                            cells: [
-                                              DataCell(
-                                                Text(
-                                                  plate,
-                                                  style: const TextStyle(
-                                                    fontWeight: FontWeight.bold,
-                                                    fontSize: 12.5,
-                                                  ),
-                                                ),
-                                              ),
-                                              DataCell(
-                                                Text(
-                                                  drv,
-                                                  style: const TextStyle(
-                                                    fontSize: 12.5,
-                                                  ),
-                                                ),
-                                              ),
-                                              DataCell(
-                                                Text(
-                                                  stName,
-                                                  style: const TextStyle(
-                                                    fontSize: 12.5,
-                                                  ),
-                                                ),
-                                              ),
-                                              DataCell(
-                                                Text(
-                                                  "$beforeKm km -> $afterKm km",
-                                                  style: const TextStyle(
-                                                    fontSize: 12,
-                                                  ),
-                                                ),
-                                              ),
-                                              DataCell(
-                                                InkWell(
-                                                  borderRadius:
-                                                      BorderRadius.circular(4),
-                                                  onTap: () =>
-                                                      _showFuelRequestPhotosPreviewDialog(
-                                                        item,
-                                                        onReviewed: reloadList,
-                                                      ),
-                                                  child: Text(
-                                                    hasAfterPhotos
-                                                        ? "Đủ 3 ảnh (Taplo trước/sau + Phiếu dầu)"
-                                                        : "1 ảnh Taplo trước khi đổ",
-                                                    style: TextStyle(
-                                                      fontSize: 12,
-                                                      color:
-                                                          Colors.blue.shade800,
-                                                      fontWeight:
-                                                          FontWeight.w600,
-                                                      decoration: TextDecoration
-                                                          .underline,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                              DataCell(
-                                                Container(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 8,
-                                                        vertical: 3,
-                                                      ),
-                                                  decoration: BoxDecoration(
-                                                    color: badgeBg,
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          4,
-                                                        ),
-                                                  ),
-                                                  child: Text(
-                                                    badgeLabel,
-                                                    style: TextStyle(
-                                                      fontSize: 11.5,
-                                                      fontWeight:
-                                                          FontWeight.bold,
-                                                      color: badgeFg,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                              DataCell(
-                                                Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    OutlinedButton(
-                                                      style: OutlinedButton.styleFrom(
-                                                        minimumSize: const Size(
-                                                          0,
-                                                          32,
-                                                        ),
-                                                        padding:
-                                                            const EdgeInsets.symmetric(
-                                                              horizontal: 8,
-                                                            ),
-                                                        shape: RoundedRectangleBorder(
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                4,
-                                                              ),
-                                                        ),
-                                                      ),
-                                                      onPressed: () =>
-                                                          _showFuelRequestPhotosPreviewDialog(
-                                                            item,
-                                                            onReviewed:
-                                                                reloadList,
-                                                          ),
-                                                      child: const Text(
-                                                        "Xem ảnh",
-                                                        style: TextStyle(
-                                                          fontSize: 11.5,
-                                                          fontWeight:
-                                                              FontWeight.bold,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    if (st == 'pending') ...[
-                                                      const SizedBox(width: 6),
-                                                      ElevatedButton(
-                                                        style: ElevatedButton.styleFrom(
-                                                          backgroundColor: Colors
-                                                              .green
-                                                              .shade700,
-                                                          foregroundColor:
-                                                              Colors.white,
-                                                          elevation: 0,
-                                                          minimumSize:
-                                                              const Size(0, 32),
-                                                          padding:
-                                                              const EdgeInsets.symmetric(
-                                                                horizontal: 10,
-                                                              ),
-                                                          shape: RoundedRectangleBorder(
-                                                            borderRadius:
-                                                                BorderRadius.circular(
-                                                                  4,
-                                                                ),
-                                                          ),
-                                                        ),
-                                                        onPressed: () =>
-                                                            _handleApproveOrRejectFuelRequest(
-                                                              item,
-                                                              approve: true,
-                                                              onDone:
-                                                                  reloadList,
-                                                            ),
-                                                        child: const Text(
-                                                          "Duyệt (OK)",
-                                                          style: TextStyle(
-                                                            fontSize: 11.5,
-                                                            fontWeight:
-                                                                FontWeight.bold,
-                                                          ),
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ],
-                                                ),
-                                              ),
-                                            ],
-                                          );
-                                        }),
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
+    FuelRequestHistoryScreen.showModal(
+      context,
+      onDataMutated: _refreshRealtimeReportsSilently,
     );
   }
 
@@ -10494,8 +9949,57 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       });
     }
 
-    // 3. Báo cáo hỏng xe & nhắc nhở realtime trong phiên AppState (nếu có)
+    // 3. Báo cáo hỏng xe từ máy chủ (bảng bao_hong) & dự phòng phiên AppState
+    final Set<String> serverBreakdownPlatesPending = {};
+    for (final item in _breakdowns) {
+      if (item is! Map) continue;
+      final plate = (item['plate_number'] ?? 'Chưa rõ xe').toString();
+      final driverName =
+          (item['driver_name'] ?? item['driver_username'] ?? 'Tài xế')
+              .toString();
+      final phone = (item['driver_phone'] ?? '').toString();
+      final category = (item['category'] ?? 'Sự cố kỹ thuật').toString();
+      final description = (item['description'] ?? '').toString().trim();
+      final decision =
+          (item['decision'] ?? 'pending').toString().trim().toLowerCase();
+      final isResumed = decision == 'resumed' || decision == 'cho_chay';
+      final dt = parseTime(
+        isResumed
+            ? (item['decided_at'] ?? item['created_at'])
+            : item['created_at'],
+      );
+      if (!isResumed) {
+        serverBreakdownPlatesPending.add(plate.trim().toUpperCase());
+      }
+      reports.add({
+        'driver_name': driverName,
+        'phone': phone,
+        'plate': plate,
+        'title': isResumed
+            ? 'Xe đã chạy lại sau báo hỏng ($category)'
+            : 'Báo hỏng xe: $category',
+        'description': isResumed
+            ? 'Xe $plate đã khắc phục xong sự cố ($category) và trở lại trạng thái Sẵn sàng hoạt động'
+            : (description.isNotEmpty
+                ? description
+                : 'Tài xế gửi cảnh báo sự cố kỹ thuật cần hỗ trợ'),
+        'time_label': formatClock(dt),
+        'timestamp': dt,
+        'color': isResumed ? Colors.green.shade700 : Colors.red.shade700,
+        'icon': isResumed
+            ? Icons.play_circle_filled_rounded
+            : Icons.car_crash_rounded,
+        'group': isResumed ? 'TRIP' : 'ALERT',
+        'action_type': 'VEHICLE',
+        'raw': item,
+      });
+    }
+
     for (final b in state.breakdownReports) {
+      if (serverBreakdownPlatesPending
+          .contains(b.vehiclePlate.trim().toUpperCase())) {
+        continue;
+      }
       final dt = b.timestamp;
       reports.add({
         'driver_name': state.currentDriverName,
@@ -13084,6 +12588,10 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       bgColor = Colors.red.shade50;
       borderColor = Colors.red.shade200;
       textColor = Colors.red.shade800;
+    } else if (curStatus == 'maintenance') {
+      bgColor = Colors.orange.shade50;
+      borderColor = Colors.orange.shade300;
+      textColor = Colors.deepOrange.shade900;
     } else if (curStatus == 'inactive') {
       bgColor = Colors.grey.shade100;
       borderColor = Colors.grey.shade400;
@@ -13132,6 +12640,13 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     ),
                   ),
                   DropdownMenuItem(
+                    value: 'maintenance',
+                    child: Text(
+                      "Báo hỏng / Sửa chữa",
+                      style: TextStyle(fontSize: 12, color: Colors.black87),
+                    ),
+                  ),
+                  DropdownMenuItem(
                     value: 'stopped',
                     child: Text(
                       "Ngừng hoạt động",
@@ -13162,6 +12677,13 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       actionLabel = 'Ngừng hoạt động';
       actionColor = Colors.red.shade700;
       toastMessage = 'Đã chuyển xe $plate sang trạng thái Ngừng hoạt động';
+    } else if (newStatus == 'maintenance') {
+      dialogTitle = 'Chuyển xe $plate sang Báo hỏng / Sửa chữa?';
+      dialogContent =
+          'Xe sẽ chuyển sang trạng thái "Báo hỏng / Sửa chữa": không thể nhận chuyến/đơn hàng mới cho đến khi tài xế bấm Chạy lại hoặc Quản lý kích hoạt lại.';
+      actionLabel = 'Báo hỏng';
+      actionColor = Colors.deepOrange.shade700;
+      toastMessage = 'Đã chuyển xe $plate sang trạng thái Báo hỏng / Sửa chữa';
     } else if (newStatus == 'inactive') {
       dialogTitle = 'Báo nghỉ xe $plate?';
       dialogContent =

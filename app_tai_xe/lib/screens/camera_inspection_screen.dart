@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
@@ -34,10 +35,6 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
   GpsFix? _lastGpsFix;
   bool _isLocating = false;
   String? _gpsErrorMessage;
-
-  final TextEditingController _kmController = TextEditingController();
-  final double _mockOcrKm = 124580.0;
-  final double _previousDayGpsKm = 124550.0; // Chênh lệch 30 km (> 20 km -> Gắn cờ)
 
   final List<Map<String, dynamic>> _stepsConfig = [
     {
@@ -116,7 +113,6 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
     super.initState();
     _initGpsLocation();
     _flashOn = _stepsConfig[_currentStepIndex]['flashDefault'];
-    _kmController.text = _mockOcrKm.toStringAsFixed(0);
     WidgetsBinding.instance.addObserver(this);
     _requestPermissionAndInitCamera();
   }
@@ -125,7 +121,6 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _cameraController?.dispose();
-    _kmController.dispose();
     super.dispose();
   }
 
@@ -179,6 +174,24 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
     } on CameraException catch (e) {
       if (!mounted) return;
       setState(() => _permissionState = e.code == 'CameraAccessDenied' ? 'denied' : 'error');
+    }
+  }
+
+  Future<void> _openBreakdownDialog() async {
+    // Giải phóng camera đang giữ bởi màn hình kiểm tra để hộp thoại Báo hỏng
+    // mở camera chụp ảnh hiện trường không bị xung đột phần cứng trên Android.
+    final c = _cameraController;
+    _cameraController = null;
+    if (mounted) setState(() => _isCameraReady = false);
+    await c?.dispose();
+    if (!mounted) return;
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => const BreakdownDialog(),
+    );
+    if (mounted && _cameraController == null) {
+      await _requestPermissionAndInitCamera();
     }
   }
 
@@ -275,24 +288,163 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
     }
   }
 
+  String _formatKm(double val) {
+    final s = val.round().toString();
+    final buf = StringBuffer();
+    for (int i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write('.');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
   void _showOcrConfirmationDialog() {
     final state = context.read<AppState>();
+    final String taploPath = _capturedPhotos.isNotEmpty
+        ? _capturedPhotos.last.imagePath
+        : '';
+
+    bool started = false;
+    bool isScanning = true;
+    String uploadedTaploUrl = '';
+    double? aiOdoKm;
+    double? previousKm;
+    bool aiAnomaly = false;
+    String aiAnomalyNote = '';
+    String aiErrorText = '';
+
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
         return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final double confirmedVal = double.tryParse(_kmController.text) ?? _mockOcrKm;
-            final double diff = (confirmedVal - _previousDayGpsKm).abs();
-            final bool isFlagged = diff > 20.0;
+          builder: (dialogCtx, setDialogState) {
+            Future<void> runAiOcr() async {
+              if (taploPath.isEmpty) {
+                if (dialogCtx.mounted) {
+                  setDialogState(() {
+                    isScanning = false;
+                    aiOdoKm = null;
+                    aiErrorText = 'Không tìm thấy ảnh Taplo vừa chụp.';
+                  });
+                }
+                return;
+              }
+              if (dialogCtx.mounted) {
+                setDialogState(() {
+                  isScanning = true;
+                  aiOdoKm = null;
+                  aiErrorText = '';
+                });
+              }
+              try {
+                // Tải ảnh Taplo lên máy chủ trước để AI đọc trực tiếp trên tệp ảnh lưu trữ
+                // và gắn khóa xác thực ODO với đúng ảnh bước 5/5 khi gửi phiếu kiểm tra.
+                if (uploadedTaploUrl.isEmpty) {
+                  final upRes = await AdminService.uploadImage(taploPath);
+                  if (!dialogCtx.mounted) return;
+                  if (upRes['success'] == true &&
+                      (upRes['url'] ?? '').toString().trim().isNotEmpty) {
+                    uploadedTaploUrl = upRes['url'].toString().trim();
+                  } else {
+                    setDialogState(() {
+                      isScanning = false;
+                      aiOdoKm = null;
+                      aiErrorText =
+                          'Không thể tải ảnh Taplo lên máy chủ (${upRes['message'] ?? 'lỗi mạng'}). Vui lòng bấm Thử lại hoặc Chụp lại Taplo.';
+                    });
+                    return;
+                  }
+                }
+
+                final res = await AdminService.ocrTaploPhoto(
+                  plateNumber: state.selectedPlate,
+                  photoUrl: uploadedTaploUrl,
+                  filename:
+                      'taplo_${DateTime.now().millisecondsSinceEpoch}.jpg',
+                  contextLabel: 'kiểm tra xe 5 ảnh đầu ngày',
+                );
+                if (!dialogCtx.mounted) return;
+                if (res['success'] == true) {
+                  final rawOdo = res['odo_km'];
+                  final parsedOdo = rawOdo is num
+                      ? rawOdo.toDouble()
+                      : double.tryParse('${rawOdo ?? ''}');
+                  final rawPrev = res['previous_km'];
+                  final parsedPrev = rawPrev is num
+                      ? rawPrev.toDouble()
+                      : double.tryParse('${rawPrev ?? ''}');
+                  final bool readable =
+                      res['readable'] == true &&
+                      parsedOdo != null &&
+                      parsedOdo > 0;
+
+                  setDialogState(() {
+                    isScanning = false;
+                    aiOdoKm = readable ? parsedOdo : null;
+                    previousKm = parsedPrev;
+                    aiAnomaly = res['anomaly'] == true;
+                    aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
+                    if (readable) {
+                      aiErrorText = '';
+                    } else {
+                      aiErrorText = aiAnomalyNote.isNotEmpty
+                          ? aiAnomalyNote
+                          : 'Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại ảnh rõ nét, không bị lóa.';
+                    }
+                  });
+                } else {
+                  setDialogState(() {
+                    isScanning = false;
+                    aiOdoKm = null;
+                    aiErrorText =
+                        '${res['message'] ?? 'Không thể kiểm tra ảnh Đồng hồ Taplo lúc này. Vui lòng thử lại.'}';
+                  });
+                }
+              } catch (e) {
+                if (!dialogCtx.mounted) return;
+                setDialogState(() {
+                  isScanning = false;
+                  aiOdoKm = null;
+                  aiErrorText = 'Lỗi xử lý ảnh Taplo: $e';
+                });
+              }
+            }
+
+            if (!started) {
+              started = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) => runAiOcr());
+            }
+
+            final double? effectiveKm = aiOdoKm;
+            final bool canComplete =
+                !isScanning &&
+                effectiveKm != null &&
+                effectiveKm > 0 &&
+                uploadedTaploUrl.isNotEmpty;
+            final double? diffFromPrev =
+                (effectiveKm != null && previousKm != null)
+                ? (effectiveKm - previousKm!)
+                : null;
+            final bool isNegativeDiff = diffFromPrev != null && diffFromPrev < 0;
 
             return AlertDialog(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
               title: Row(
                 children: const [
                   Icon(Icons.speed, color: Colors.blueAccent),
                   SizedBox(width: 8),
-                  Text("Xác nhận số km táp lô", style: TextStyle(fontWeight: FontWeight.bold)),
+                  Expanded(
+                    child: Text(
+                      "Xác nhận đồng hồ Taplo",
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16.5,
+                      ),
+                    ),
+                  ),
                 ],
               ),
               content: SingleChildScrollView(
@@ -300,171 +452,359 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text("OCR tự động nhận diện từ ảnh táp lô:", style: TextStyle(fontSize: 15)),
-                    const SizedBox(height: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade100,
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: Colors.grey.shade300),
+                    if (taploPath.isNotEmpty)
+                      Container(
+                        width: double.infinity,
+                        height: 150,
+                        margin: const EdgeInsets.only(bottom: 10),
+                        clipBehavior: Clip.antiAlias,
+                        decoration: BoxDecoration(
+                          color: Colors.black,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.grey.shade300),
+                        ),
+                        child: Image.file(
+                          File(taploPath),
+                          fit: BoxFit.cover,
+                        ),
                       ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text("Số km đọc được:", style: TextStyle(fontWeight: FontWeight.w500)),
-                          Text(
-                            "${_mockOcrKm.toStringAsFixed(0)} km",
-                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Colors.blue),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text("Tài xế xác nhận / sửa đổi:", style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
-                    TextField(
-                      controller: _kmController,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        suffixText: "km",
-                      ),
-                      onChanged: (val) => setDialogState(() {}),
-                    ),
-                    const SizedBox(height: 12),
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: isFlagged ? Colors.amber.shade50 : Colors.green.shade50,
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: isFlagged ? Colors.amber : Colors.green),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text("Km GPS chốt ngày trước: ${_previousDayGpsKm.toStringAsFixed(0)} km",
-                              style: const TextStyle(fontSize: 13.5)),
-                          Text("Độ lệch: ${diff.toStringAsFixed(1)} km",
-                              style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: isFlagged ? Colors.red : Colors.green)),
-                          if (isFlagged)
-                            const Padding(
-                              padding: EdgeInsets.only(top: 4.0),
-                              child: Text(
-                                "Lệch > 20 km! Hệ thống sẽ gắn CỜ BẤT THƯỜNG chuyển Điều phối/Kỹ thuật xem xét.",
-                                style: TextStyle(color: Colors.red, fontSize: 12.5, fontWeight: FontWeight.w600),
+                    if (isScanning)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.blue.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.blue.shade200),
+                        ),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.5,
+                                color: Colors.blue.shade800,
                               ),
                             ),
-                        ],
+                            const SizedBox(width: 12),
+                            const Expanded(
+                              child: Text(
+                                "Đang kiểm tra ảnh đồng hồ Taplo...",
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (aiOdoKm != null) ...[
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.blue.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.blue.shade300),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              "Số km đồng hồ Taplo (ODO):",
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.blueGrey.shade800,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              "${_formatKm(aiOdoKm!)} km",
+                              style: TextStyle(
+                                fontSize: 24,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.blue.shade900,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
+                    ] else ...[
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.red.shade300),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              aiErrorText.isNotEmpty
+                                  ? aiErrorText
+                                  : "Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại rõ nét hơn.",
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.red.shade900,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.blue.shade800,
+                                side: BorderSide(color: Colors.blue.shade300),
+                                minimumSize: const Size(0, 32),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                              onPressed: runAiOcr,
+                              icon: const Icon(Icons.refresh, size: 15),
+                              label: const Text(
+                                "Thử lại",
+                                style: TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (!isScanning && previousKm != null) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: (isNegativeDiff || aiAnomaly)
+                              ? Colors.amber.shade50
+                              : Colors.green.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(
+                            color: (isNegativeDiff || aiAnomaly)
+                                ? Colors.amber.shade700
+                                : Colors.green.shade400,
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              "Mốc ODO gần nhất trước đó: ${_formatKm(previousKm!)} km",
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                            if (diffFromPrev != null)
+                              Text(
+                                "Chênh lệch: ${diffFromPrev >= 0 ? '+' : ''}${diffFromPrev.toStringAsFixed(0)} km",
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: isNegativeDiff
+                                      ? Colors.red.shade800
+                                      : Colors.green.shade800,
+                                ),
+                              ),
+                            if (aiAnomaly && aiAnomalyNote.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Text(
+                                  "Lưu ý: $aiAnomalyNote",
+                                  style: TextStyle(
+                                    color: Colors.red.shade800,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
               actions: [
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.blueAccent),
-                  onPressed: () async {
-                    final confirmed = double.tryParse(_kmController.text) ?? _mockOcrKm;
-                    final rootNavigator = Navigator.of(context);
-                    final messenger = ScaffoldMessenger.of(context);
-
-                    Navigator.of(ctx).pop(); // Đóng dialog nhập km
-
-                    // Hiển thị dialog tiến trình tải ảnh lên máy chủ
-                    showDialog(
-                      context: context,
-                      barrierDismissible: false,
-                      builder: (loadCtx) => const PopScope(
-                        canPop: false,
-                        child: CenterLoadingBox(
-                          message: 'Đang tải 5 ảnh lên máy chủ...',
-                        ),
-                      ),
-                    );
-
-                    // Tải lần lượt hoặc song song 5 ảnh lên máy chủ
-                    final List<String> serverUrls = [];
-                    for (int i = 0; i < _capturedPhotos.length; i++) {
-                      final localPath = _capturedPhotos[i].imagePath;
-                      if (localPath.isNotEmpty) {
-                        try {
-                          final upRes = await AdminService.uploadImage(localPath);
-                          if (upRes['success'] == true && upRes['url'] != null) {
-                            serverUrls.add(upRes['url'].toString());
-                          } else {
-                            serverUrls.add(localPath);
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.orange.shade900,
+                    side: BorderSide(color: Colors.orange.shade400),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  onPressed: isScanning
+                      ? null
+                      : () {
+                          // Xóa ảnh bước 5 vừa chụp để tài xế chụp lại ngay đồng hồ Taplo
+                          if (_capturedPhotos.length >= 5) {
+                            _capturedPhotos.removeLast();
                           }
-                        } catch (_) {
-                          serverUrls.add(localPath);
-                        }
-                      } else {
-                        serverUrls.add('');
-                      }
-                    }
+                          Navigator.of(ctx).pop();
+                          if (mounted) {
+                            setState(() => _currentStepIndex = 4);
+                          }
+                        },
+                  icon: const Icon(Icons.camera_alt_outlined, size: 16),
+                  label: const Text("Chụp lại Taplo"),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.blue.shade800,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  onPressed: !canComplete
+                      ? null
+                      : () async {
+                          final double finalKm = effectiveKm;
+                          final bool kmFlagged = isNegativeDiff || aiAnomaly;
+                          final rootNavigator = Navigator.of(context);
+                          final messenger = ScaffoldMessenger.of(context);
 
-                    // Đóng dialog loading
-                    if (rootNavigator.canPop()) {
-                      rootNavigator.pop();
-                    }
+                          Navigator.of(ctx).pop(); // Đóng dialog xác nhận km
 
-                    state.completeDailyInspection(
-                      photos: _capturedPhotos,
-                      ocrKm: _mockOcrKm,
-                      confirmedKm: confirmed,
-                      isKmFlagged: (confirmed - _previousDayGpsKm).abs() > 20.0,
-                    );
+                          // Hiển thị dialog tiến trình tải 5 ảnh lên máy chủ
+                          showDialog(
+                            context: context,
+                            barrierDismissible: false,
+                            builder: (loadCtx) => const PopScope(
+                              canPop: false,
+                              child: CenterLoadingBox(
+                                message: 'Đang tải 5 ảnh lên máy chủ...',
+                              ),
+                            ),
+                          );
 
-                    // Ghi lịch sử kiểm tra xe 5 ảnh lên Backend API với URL máy chủ
-                    final String todayStr = DateTime.now().toIso8601String().substring(0, 10);
-                    final String img1 = serverUrls.isNotEmpty ? serverUrls[0] : '';
-                    final String img2 = serverUrls.length > 1 ? serverUrls[1] : '';
-                    final String img3 = serverUrls.length > 2 ? serverUrls[2] : '';
-                    final String img4 = serverUrls.length > 3 ? serverUrls[3] : '';
-                    final String img5 = serverUrls.length > 4 ? serverUrls[4] : '';
+                          final List<String> serverUrls = [];
+                          for (int i = 0; i < _capturedPhotos.length; i++) {
+                            // Ảnh bước 5 (Taplo) đã được tải lên & AI OCR xác thực trước đó -> tái sử dụng URL chính xác
+                            if (i == 4 && uploadedTaploUrl.isNotEmpty) {
+                              serverUrls.add(uploadedTaploUrl);
+                              continue;
+                            }
+                            final localPath = _capturedPhotos[i].imagePath;
+                            if (localPath.isNotEmpty) {
+                              try {
+                                final upRes =
+                                    await AdminService.uploadImage(localPath);
+                                if (upRes['success'] == true &&
+                                    upRes['url'] != null) {
+                                  serverUrls.add(upRes['url'].toString());
+                                } else {
+                                  serverUrls.add(localPath);
+                                }
+                              } catch (_) {
+                                serverUrls.add(localPath);
+                              }
+                            } else {
+                              serverUrls.add('');
+                            }
+                          }
 
-                    await AdminService.submitInspection(
-                      checkDate: todayStr,
-                      plateNumber: state.selectedPlate,
-                      imgFront: img1,
-                      imgRear: img2,
-                      imgLeft: img3,
-                      imgRight: img4,
-                      imgDashboard: img5,
-                      // Tọa độ chung lấy theo ảnh cuối, kèm GPS riêng của từng ảnh
-                      gpsLat: _capturedPhotos.last.latitude,
-                      gpsLng: _capturedPhotos.last.longitude,
-                      gpsAccuracy: _capturedPhotos.last.accuracy,
-                      deviceId: "DEV-VIVO-Y21-9982",
-                      kmOcr: _mockOcrKm,
-                      kmConfirmed: confirmed,
-                      photoGps: [
-                        for (int i = 0; i < _capturedPhotos.length; i++)
-                          {
-                            'step': i + 1,
-                            'name': _capturedPhotos[i].stepName,
-                            'lat': _capturedPhotos[i].latitude,
-                            'lng': _capturedPhotos[i].longitude,
-                            'accuracy': _capturedPhotos[i].accuracy,
-                            'captured_at': _capturedPhotos[i].timestamp.toIso8601String(),
-                          },
-                      ],
-                    );
+                          final String todayStr =
+                              DateTime.now().toIso8601String().substring(0, 10);
+                          final String img1 =
+                              serverUrls.isNotEmpty ? serverUrls[0] : '';
+                          final String img2 =
+                              serverUrls.length > 1 ? serverUrls[1] : '';
+                          final String img3 =
+                              serverUrls.length > 2 ? serverUrls[2] : '';
+                          final String img4 =
+                              serverUrls.length > 3 ? serverUrls[3] : '';
+                          final String img5 =
+                              serverUrls.length > 4
+                                  ? serverUrls[4]
+                                  : uploadedTaploUrl;
 
-                    if (mounted) {
-                      rootNavigator.pop(); // Đóng camera screen
-                      messenger.showSnackBar(
-                        const SnackBar(
-                          backgroundColor: Colors.blue,
-                          content: Text("Đã gửi đủ 5 ảnh! Đang chờ Điều phối viên kiểm tra và duyệt chuyến."),
-                        ),
-                      );
-                    }
-                  },
-                  child: const Text("Hoàn tất kiểm tra", style: TextStyle(color: Colors.white)),
+                          final submitRes = await AdminService.submitInspection(
+                            checkDate: todayStr,
+                            plateNumber: state.selectedPlate,
+                            imgFront: img1,
+                            imgRear: img2,
+                            imgLeft: img3,
+                            imgRight: img4,
+                            imgDashboard: img5,
+                            gpsLat: _capturedPhotos.last.latitude,
+                            gpsLng: _capturedPhotos.last.longitude,
+                            gpsAccuracy: _capturedPhotos.last.accuracy,
+                            deviceId: "DEV-ANDROID-DRIVER",
+                            kmOcr: finalKm,
+                            kmConfirmed: finalKm,
+                            photoGps: [
+                              for (int i = 0; i < _capturedPhotos.length; i++)
+                                {
+                                  'step': i + 1,
+                                  'name': _capturedPhotos[i].stepName,
+                                  'lat': _capturedPhotos[i].latitude,
+                                  'lng': _capturedPhotos[i].longitude,
+                                  'accuracy': _capturedPhotos[i].accuracy,
+                                  'captured_at': _capturedPhotos[i]
+                                      .timestamp
+                                      .toIso8601String(),
+                                },
+                            ],
+                          );
+
+                          if (rootNavigator.canPop()) {
+                            rootNavigator.pop();
+                          }
+
+                          if (submitRes['success'] != true) {
+                            if (mounted) {
+                              messenger.showSnackBar(
+                                SnackBar(
+                                  backgroundColor: Colors.red.shade700,
+                                  content: Text(
+                                    '${submitRes['message'] ?? 'Không thể gửi phiếu kiểm tra 5 ảnh. Vui lòng chụp lại Taplo và thử lại.'}',
+                                  ),
+                                ),
+                              );
+                              if (_capturedPhotos.length >= 5) {
+                                _capturedPhotos.removeLast();
+                              }
+                              setState(() => _currentStepIndex = 4);
+                            }
+                            return;
+                          }
+
+                          state.completeDailyInspection(
+                            photos: _capturedPhotos,
+                            ocrKm: finalKm,
+                            confirmedKm: finalKm,
+                            isKmFlagged: kmFlagged,
+                          );
+
+                          if (mounted) {
+                            rootNavigator.pop(); // Đóng camera screen
+                            messenger.showSnackBar(
+                              SnackBar(
+                                backgroundColor: Colors.blue.shade800,
+                                content: Text(
+                                  "Đã gửi đủ 5 ảnh (ODO: ${_formatKm(finalKm)} km)! Đang chờ Điều phối viên kiểm tra và duyệt chuyến.",
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                  child: const Text(
+                    "Hoàn tất kiểm tra",
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
                 ),
               ],
             );
@@ -581,12 +921,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
           IconButton(
             tooltip: "Báo hỏng khẩn cấp",
             icon: const Icon(Icons.warning_amber_rounded, color: Colors.deepOrangeAccent),
-            onPressed: () {
-              showDialog(
-                context: context,
-                builder: (ctx) => const BreakdownDialog(),
-              );
-            },
+            onPressed: _openBreakdownDialog,
           ),
         ],
       ),
@@ -701,12 +1036,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
 
                 // Nút Báo hỏng nhanh
                 IconButton(
-                  onPressed: () {
-                    showDialog(
-                      context: context,
-                      builder: (ctx) => const BreakdownDialog(),
-                    );
-                  },
+                  onPressed: _openBreakdownDialog,
                   icon: const Icon(Icons.build, color: Colors.orangeAccent, size: 28),
                 ),
               ],

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'center_loading_overlay.dart';
+import '../config/api_config.dart';
 import '../services/app_state.dart';
 import '../services/admin_service.dart';
 import '../models/breakdown_model.dart';
@@ -24,6 +25,7 @@ class _RealtimeHeaderNotificationBellState
   List<dynamic> _inspections = [];
   List<dynamic> _orders = [];
   List<dynamic> _fuelRequests = [];
+  List<dynamic> _breakdowns = [];
 
   late final AnimationController _animController;
   late final Animation<Offset> _slideAnim;
@@ -89,6 +91,7 @@ class _RealtimeHeaderNotificationBellState
         AdminService.fetchInspections(),
         AdminService.fetchOrders(),
         AdminService.fetchFuelRequests(limit: 50),
+        AdminService.fetchBreakdowns(limit: 80),
       ]);
       if (mounted) {
         final state = context.read<AppState>();
@@ -97,6 +100,7 @@ class _RealtimeHeaderNotificationBellState
           _inspections = results[0];
           _orders = results[1];
           _fuelRequests = results[2];
+          _breakdowns = results[3];
           _isLoading = false;
         });
         final collected = _collectReports(state);
@@ -127,13 +131,56 @@ class _RealtimeHeaderNotificationBellState
     return '$h:$m ($d/$mo)';
   }
 
+  bool _isManagementUser(AppState state) {
+    final username = (state.currentUsername ?? '').trim().toLowerCase();
+    if (username == 'admin') return true;
+    return state.userRoles.any(
+      (r) => ['admin', 'manager', 'dispatcher'].contains(r.toLowerCase()),
+    );
+  }
+
+  bool _matchesDriverScope(
+    AppState state, {
+    String plate = '',
+    dynamic driverId,
+    String driverUsername = '',
+  }) {
+    final myPlate = state.selectedPlate.trim().toUpperCase();
+    final itemPlate = plate.trim().toUpperCase();
+    if (myPlate.isNotEmpty && itemPlate.isNotEmpty && itemPlate == myPlate) {
+      return true;
+    }
+    final myId = state.currentUserId;
+    if (myId != null &&
+        driverId != null &&
+        int.tryParse(driverId.toString()) == myId) {
+      return true;
+    }
+    final myUsername = (state.currentUsername ?? '').trim().toLowerCase();
+    if (myUsername.isNotEmpty &&
+        driverUsername.trim().toLowerCase() == myUsername) {
+      return true;
+    }
+    return false;
+  }
+
   List<Map<String, dynamic>> _collectReports(AppState state) {
     final reports = <Map<String, dynamic>>[];
+    final bool isManager = _isManagementUser(state);
 
     // 1. Báo cáo Kiểm tra xe 5 ảnh
     for (final item in _inspections) {
       if (item is! Map) continue;
       final plate = (item['plate_number'] ?? 'Chưa rõ xe').toString();
+      if (!isManager &&
+          !_matchesDriverScope(
+            state,
+            plate: plate,
+            driverId: item['driver_id'],
+            driverUsername: (item['driver_username'] ?? '').toString(),
+          )) {
+        continue;
+      }
       final driverName =
           (item['driver_name'] ?? item['driver_username'] ?? 'Tài xế')
               .toString();
@@ -202,6 +249,14 @@ class _RealtimeHeaderNotificationBellState
       final plate = (o['assigned_vehicle_plate'] ?? '').toString();
       final driverName = (o['driver_name'] ?? '').toString();
       if (plate.isEmpty && driverName.isEmpty) continue;
+      if (!isManager &&
+          !_matchesDriverScope(
+            state,
+            plate: plate,
+            driverId: o['assigned_driver_id'],
+          )) {
+        continue;
+      }
 
       final status = (o['status'] ?? 'assigned').toString().toLowerCase();
       final product = (o['product_name'] ?? 'Vật liệu').toString();
@@ -332,8 +387,79 @@ class _RealtimeHeaderNotificationBellState
       }
     }
 
-    // 3. Báo cáo hỏng xe trong phiên AppState
+    // 3. Báo cáo hỏng xe từ máy chủ (bảng bao_hong) & dự phòng phiên cục bộ AppState
+    final Set<String> serverBreakdownPlatesPending = {};
+    for (final item in _breakdowns) {
+      if (item is! Map) continue;
+      final plate = (item['plate_number'] ?? 'Chưa rõ xe').toString();
+      if (!isManager &&
+          !_matchesDriverScope(
+            state,
+            plate: plate,
+            driverId: item['driver_id'],
+            driverUsername: (item['driver_username'] ?? '').toString(),
+          )) {
+        continue;
+      }
+      final bhId = item['id'];
+      final driverName =
+          (item['driver_name'] ?? item['driver_username'] ?? 'Tài xế')
+              .toString();
+      final phone = (item['driver_phone'] ?? '').toString();
+      final category = (item['category'] ?? 'Sự cố kỹ thuật').toString();
+      final description = (item['description'] ?? '').toString().trim();
+      final decision =
+          (item['decision'] ?? 'pending').toString().trim().toLowerCase();
+      final vehStatus =
+          (item['vehicle_status'] ?? '').toString().trim().toLowerCase();
+      final isResumed = decision == 'resumed' || decision == 'cho_chay';
+      final dt = _parseTime(
+        isResumed
+            ? (item['decided_at'] ?? item['created_at'])
+            : item['created_at'],
+      );
+      if (!isResumed) {
+        serverBreakdownPlatesPending.add(plate.trim().toUpperCase());
+      }
+
+      final String title = isResumed
+          ? 'Xe đã chạy lại sau báo hỏng ($category)'
+          : 'Báo hỏng xe: $category';
+      final String desc = isResumed
+          ? 'Xe $plate đã khắc phục xong sự cố ($category) và trở lại trạng thái Sẵn sàng hoạt động'
+          : (description.isNotEmpty
+              ? description
+              : 'Tài xế báo hỏng xe $plate ($category) • Xe đang tạm dừng');
+
+      reports.add({
+        'id': 'breakdown_srv_${bhId}_$decision',
+        'breakdown_id': bhId,
+        'breakdown_decision': decision,
+        'breakdown_vehicle_status': vehStatus,
+        'breakdown_category': category,
+        'breakdown_photo_url': (item['img_url'] ?? '').toString().trim(),
+        'breakdown_description': description,
+        'driver_name': driverName,
+        'phone': phone,
+        'plate': plate,
+        'title': title,
+        'description': desc,
+        'time_label': _formatClock(dt),
+        'timestamp': dt,
+        'color': isResumed ? Colors.green.shade700 : Colors.red.shade700,
+        'icon': isResumed
+            ? Icons.play_circle_filled_rounded
+            : Icons.car_crash_rounded,
+        'group': isResumed ? 'TRIP' : 'ALERT',
+        'type': 'BREAKDOWN',
+      });
+    }
+
     for (final b in state.breakdownReports) {
+      if (serverBreakdownPlatesPending
+          .contains(b.vehiclePlate.trim().toUpperCase())) {
+        continue;
+      }
       final dt = b.timestamp;
       reports.add({
         'id': 'breakdown_${b.id}_${b.decision}',
@@ -358,6 +484,15 @@ class _RealtimeHeaderNotificationBellState
       if (item is! Map) continue;
       final reqId = item['id'];
       final plate = (item['plate_number'] ?? 'Chưa rõ xe').toString();
+      if (!isManager &&
+          !_matchesDriverScope(
+            state,
+            plate: plate,
+            driverId: item['driver_id'],
+            driverUsername: (item['driver_username'] ?? '').toString(),
+          )) {
+        continue;
+      }
       final driverName =
           (item['resolved_driver_name'] ?? item['driver_name'] ?? 'Tài xế')
               .toString();
@@ -507,7 +642,7 @@ class _RealtimeHeaderNotificationBellState
       builder: (ctx) {
         final size = MediaQuery.of(ctx).size;
         final topOffset = _calculateTopOffset();
-        final panelWidth = size.width > 500 ? 450.0 : size.width * 0.92;
+        final panelWidth = size.width > 500 ? 400.0 : size.width * 0.92;
 
         return CallbackShortcuts(
           bindings: {
@@ -725,13 +860,223 @@ class _SlideNotificationPanelContent extends StatefulWidget {
 
 class _SlideNotificationPanelContentState
     extends State<_SlideNotificationPanelContent> {
-  String _filterGroup = 'ALL'; // ALL, UNREAD, ALERT, INSPECTION, TRIP
-  String _searchQuery = '';
+  String _filterGroup = 'ALL'; // ALL, UNREAD, ALERT
   bool _isRefreshing = false;
+
+  bool _canReviewFuel(AppState state) {
+    final username = (state.currentUsername ?? '').trim().toLowerCase();
+    if (username == 'admin') return true;
+    return state.userRoles.any(
+      (r) => ['admin', 'manager', 'dispatcher'].contains(r.toLowerCase()),
+    );
+  }
+
+  String _resolveFullPhotoUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return trimmed;
+    }
+    if (trimmed.startsWith('/')) {
+      return '${ApiConfig.host}$trimmed';
+    }
+    return '${ApiConfig.host}/$trimmed';
+  }
+
+  void _showBreakdownDetailDialog(
+    BuildContext context,
+    Map<String, dynamic> item, {
+    required bool canManage,
+  }) {
+    final plate = (item['plate'] ?? '').toString();
+    final driver = (item['driver_name'] ?? 'Tài xế').toString();
+    final phone = (item['phone'] ?? '').toString();
+    final category = (item['breakdown_category'] ?? 'Sự cố kỹ thuật').toString();
+    final desc = (item['breakdown_description'] ?? item['description'] ?? '')
+        .toString()
+        .trim();
+    final time = (item['time_label'] ?? '').toString();
+    final decision = (item['breakdown_decision'] ?? 'pending').toString();
+    final vehStatus = (item['breakdown_vehicle_status'] ?? '').toString();
+    final photoUrl = _resolveFullPhotoUrl(
+      (item['breakdown_photo_url'] ?? '').toString(),
+    );
+    final bool isStillBroken =
+        decision == 'pending' || vehStatus == 'maintenance';
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: Row(
+          children: [
+            Icon(
+              isStillBroken
+                  ? Icons.car_crash_rounded
+                  : Icons.play_circle_filled_rounded,
+              color:
+                  isStillBroken ? Colors.red.shade700 : Colors.green.shade700,
+              size: 20,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                isStillBroken
+                    ? 'Chi tiết Báo hỏng - Xe $plate'
+                    : 'Đã chạy lại sau báo hỏng - Xe $plate',
+                style: const TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: isStillBroken
+                        ? Colors.red.shade50
+                        : Colors.green.shade50,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                      color: isStillBroken
+                          ? Colors.red.shade200
+                          : Colors.green.shade200,
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Tài xế: $driver${phone.isNotEmpty ? ' ($phone)' : ''}',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Hạng mục sự cố: $category • Thời gian: $time',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.grey.shade800,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Trạng thái hiện tại: ${isStillBroken ? "Đang Báo hỏng / Sửa chữa" : "Đã chạy lại (Sẵn sàng hoạt động)"}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: isStillBroken
+                              ? Colors.red.shade800
+                              : Colors.green.shade800,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (desc.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  const Text(
+                    'Mô tả sự cố:',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(desc, style: const TextStyle(fontSize: 13)),
+                ],
+                if (photoUrl.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Ảnh hiện trường:',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      width: double.infinity,
+                      height: 220,
+                      color: Colors.black12,
+                      child: Image.network(
+                        photoUrl,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => const Center(
+                          child: Icon(Icons.broken_image_outlined, size: 40),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx),
+            child: const Text('Đóng'),
+          ),
+          if (canManage && isStillBroken && plate.isNotEmpty)
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.green.shade700,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              icon: const Icon(Icons.play_arrow_rounded, size: 16),
+              label: const Text('Kích hoạt Chạy lại'),
+              onPressed: () async {
+                final res = await AdminService.updateVehicle(plate, {
+                  'status': 'ready',
+                });
+                if (!dialogCtx.mounted) return;
+                Navigator.pop(dialogCtx);
+                if (!context.mounted) return;
+                if (res['success'] == true) {
+                  widget.onRefresh();
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      backgroundColor: Colors.green.shade700,
+                      content: Text(
+                        'Đã kích hoạt xe $plate trở lại trạng thái Sẵn sàng hoạt động',
+                      ),
+                    ),
+                  );
+                } else {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      backgroundColor: Colors.red.shade700,
+                      content: Text(
+                        (res['message'] ?? 'Không thể cập nhật trạng thái xe')
+                            .toString(),
+                      ),
+                    ),
+                  );
+                }
+              },
+            ),
+        ],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
+    final bool canReviewFuel = _canReviewFuel(state);
 
     return CenterLoadingOverlay(
       isLoading: _isRefreshing,
@@ -739,180 +1084,100 @@ class _SlideNotificationPanelContentState
       child: ValueListenableBuilder<List<Map<String, dynamic>>>(
         valueListenable: widget.reportsNotifier,
         builder: (ctx, allReports, _) {
-          final unreadAll = allReports
-              .where((r) => !state.isNotificationRead((r['id'] ?? '').toString()))
-              .toList();
-          final int unreadCount = unreadAll.length;
-          final int unreadAlertCount =
-              unreadAll.where((r) => r['group'] == 'ALERT').length;
-          final int totalAlerts =
+          final int unreadCount = allReports
+              .where(
+                (r) => !state.isNotificationRead((r['id'] ?? '').toString()),
+              )
+              .length;
+          final int alertCount =
               allReports.where((r) => r['group'] == 'ALERT').length;
-          final int inspectionCount =
-              allReports.where((r) => r['group'] == 'INSPECTION').length;
-          final int tripCount =
-              allReports.where((r) => r['group'] == 'TRIP').length;
 
           final filtered = allReports.where((r) {
             final id = (r['id'] ?? '').toString();
             final isRead = state.isNotificationRead(id);
-            if (_filterGroup == 'UNREAD' && isRead) return false;
-            if (_filterGroup != 'ALL' &&
-                _filterGroup != 'UNREAD' &&
-                r['group'] != _filterGroup) {
-              return false;
-            }
-            if (_searchQuery.isNotEmpty) {
-              final q = _searchQuery.toLowerCase();
-              final driver =
-                  (r['driver_name'] ?? '').toString().toLowerCase();
-              final plate = (r['plate'] ?? '').toString().toLowerCase();
-              final title = (r['title'] ?? '').toString().toLowerCase();
-              final desc =
-                  (r['description'] ?? '').toString().toLowerCase();
-              return driver.contains(q) ||
-                  plate.contains(q) ||
-                  title.contains(q) ||
-                  desc.contains(q);
-            }
+            if (_filterGroup == 'UNREAD') return !isRead;
+            if (_filterGroup == 'ALERT') return r['group'] == 'ALERT';
             return true;
           }).toList();
 
           return Column(
             children: [
-              // 1. Header Panel
+              // 1. Header đơn giản, gọn gàng
               Container(
-                padding: const EdgeInsets.fromLTRB(14, 11, 8, 11),
-                decoration: const BoxDecoration(
-                  color: Color(0xFF0F172A),
-                  borderRadius: BorderRadius.zero,
+                padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  border: Border(
+                    bottom: BorderSide(color: Colors.grey.shade300, width: 1),
+                  ),
                 ),
                 child: Row(
                   children: [
-                    Container(
-                      padding: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(
-                        color: Colors.blue.shade900.withValues(alpha: 0.5),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Icon(
-                        unreadCount > 0
-                            ? Icons.notifications_active_rounded
-                            : Icons.notifications_none_rounded,
-                        color: unreadCount > 0
-                            ? Colors.amberAccent
-                            : Colors.blueGrey.shade200,
-                        size: 20,
+                    const Text(
+                      'Báo cáo trạng thái',
+                      style: TextStyle(
+                        color: Color(0xFF0F172A),
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Báo cáo Realtime Trạng thái',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          unreadCount > 0
-                              ? RichText(
-                                  text: TextSpan(
-                                    style: TextStyle(
-                                      color: Colors.grey.shade400,
-                                      fontSize: 11.5,
-                                      fontFamily: 'Nunito',
-                                    ),
-                                    children: [
-                                      TextSpan(
-                                        text: '$unreadCount chưa đọc',
-                                        style: TextStyle(
-                                          color: unreadAlertCount > 0
-                                              ? Colors.redAccent.shade100
-                                              : Colors.amberAccent,
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                      if (unreadAlertCount > 0)
-                                        TextSpan(
-                                          text: ' ($unreadAlertCount cảnh báo)',
-                                          style: TextStyle(
-                                            color: Colors.redAccent.shade100,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      TextSpan(
-                                        text: ' • Tổng ${allReports.length}',
-                                      ),
-                                    ],
-                                  ),
-                                )
-                              : Text(
-                                  'Đã đọc tất cả • Tổng ${allReports.length} tin',
-                                  style: TextStyle(
-                                    color: Colors.green.shade300,
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                        ],
-                      ),
-                    ),
-                    // Nút Đánh dấu đã đọc tất cả (cao 30px chuẩn QUY_TAC_STYLE_APP.md)
-                    Tooltip(
-                      message: unreadCount > 0
-                          ? 'Đánh dấu tất cả $unreadCount tin chưa đọc thành Đã đọc'
-                          : 'Tất cả thông báo đều đã được đọc',
-                      child: TextButton.icon(
-                        onPressed: unreadCount > 0
-                            ? () {
-                                final allIds = allReports
-                                    .map((r) => (r['id'] ?? '').toString())
-                                    .where((id) => id.isNotEmpty);
-                                state.markAllNotificationsRead(allIds);
-                              }
-                            : null,
-                        icon: Icon(
-                          Icons.done_all_rounded,
-                          size: 15,
-                          color: unreadCount > 0
-                              ? Colors.white
-                              : Colors.blueGrey.shade600,
+                    if (unreadCount > 0) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
                         ),
-                        label: Text(
-                          unreadCount > 0 ? 'Đọc tất cả' : 'Đã đọc hết',
+                        decoration: BoxDecoration(
+                          color: Colors.blue.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.blue.shade200),
+                        ),
+                        child: Text(
+                          '$unreadCount mới',
                           style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: unreadCount > 0
-                                ? Colors.white
-                                : Colors.blueGrey.shade600,
+                            color: Colors.blue.shade800,
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
                           ),
                         ),
+                      ),
+                    ],
+                    const Spacer(),
+                    if (unreadCount > 0)
+                      TextButton(
+                        onPressed: () {
+                          final allIds = allReports
+                              .map((r) => (r['id'] ?? '').toString())
+                              .where((id) => id.isNotEmpty);
+                          state.markAllNotificationsRead(allIds);
+                        },
                         style: TextButton.styleFrom(
-                          backgroundColor: unreadCount > 0
-                              ? Colors.blue.shade700
-                              : Colors.white.withValues(alpha: 0.06),
-                          minimumSize: const Size(0, 30),
-                          fixedSize: const Size.fromHeight(30),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: Colors.blue.shade800,
+                          minimumSize: const Size(0, 32),
                           padding: const EdgeInsets.symmetric(horizontal: 8),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(4),
                           ),
                         ),
+                        child: const Text(
+                          'Đọc hết',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 2),
                     IconButton(
-                      icon: const Icon(Icons.refresh_rounded,
-                          color: Colors.white, size: 19),
-                      tooltip: 'Làm mới dữ liệu',
+                      icon: Icon(
+                        Icons.refresh_rounded,
+                        color: Colors.blueGrey.shade700,
+                        size: 20,
+                      ),
+                      tooltip: 'Làm mới',
                       constraints:
-                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                          const BoxConstraints(minWidth: 34, minHeight: 34),
                       padding: EdgeInsets.zero,
                       onPressed: () async {
                         setState(() => _isRefreshing = true);
@@ -921,11 +1186,14 @@ class _SlideNotificationPanelContentState
                       },
                     ),
                     IconButton(
-                      icon: const Icon(Icons.close_rounded,
-                          color: Colors.white, size: 19),
-                      tooltip: 'Đóng bảng (Esc)',
+                      icon: Icon(
+                        Icons.close_rounded,
+                        color: Colors.blueGrey.shade700,
+                        size: 20,
+                      ),
+                      tooltip: 'Đóng',
                       constraints:
-                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                          const BoxConstraints(minWidth: 34, minHeight: 34),
                       padding: EdgeInsets.zero,
                       onPressed: widget.onClose,
                     ),
@@ -933,683 +1201,366 @@ class _SlideNotificationPanelContentState
                 ),
               ),
 
-              // 2. Bộ lọc & Tìm kiếm
+              // 2. Bộ lọc tối giản 3 mục chia đều
               Container(
-                padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
                   color: Colors.grey.shade50,
-                  border:
-                      Border(bottom: BorderSide(color: Colors.grey.shade200)),
+                  border: Border(
+                    bottom: BorderSide(color: Colors.grey.shade200, width: 1),
+                  ),
                 ),
-                child: Column(
+                child: Row(
                   children: [
-                    SizedBox(
-                      height: 36,
-                      child: TextField(
-                        onChanged: (val) =>
-                            setState(() => _searchQuery = val),
-                        style: const TextStyle(fontSize: 12.5),
-                        decoration: InputDecoration(
-                          hintText: 'Tìm theo tên tài xế, biển số, mã đơn...',
-                          hintStyle: TextStyle(
-                              fontSize: 12, color: Colors.grey.shade500),
-                          prefixIcon: const Icon(Icons.search, size: 18),
-                          prefixIconConstraints: const BoxConstraints(
-                              minWidth: 34, minHeight: 36, maxHeight: 36),
-                          isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(
-                              vertical: 0, horizontal: 8),
-                          fillColor: Colors.white,
-                          filled: true,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(4),
-                            borderSide:
-                                BorderSide(color: Colors.grey.shade300),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(4),
-                            borderSide:
-                                BorderSide(color: Colors.grey.shade300),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(4),
-                            borderSide: BorderSide(
-                                color: Colors.blue.shade700, width: 1.5),
-                          ),
-                        ),
+                    Expanded(
+                      child: _buildFilterTab(
+                        key: 'ALL',
+                        label: 'Tất cả (${allReports.length})',
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          _buildFilterChip(
-                            key: 'ALL',
-                            label: 'Tất cả (${allReports.length})',
-                          ),
-                          const SizedBox(width: 6),
-                          _buildFilterChip(
-                            key: 'UNREAD',
-                            label: 'Chưa đọc ($unreadCount)',
-                            icon: Icons.mark_chat_unread_outlined,
-                            customColor: unreadAlertCount > 0
-                                ? Colors.red.shade700
-                                : Colors.blue.shade800,
-                            highlightUnread: unreadCount > 0,
-                          ),
-                          const SizedBox(width: 6),
-                          _buildFilterChip(
-                            key: 'ALERT',
-                            label: unreadAlertCount > 0
-                                ? 'Cảnh báo ($unreadAlertCount/$totalAlerts)'
-                                : 'Cảnh báo ($totalAlerts)',
-                            icon: Icons.warning_amber_rounded,
-                            customColor: Colors.red.shade700,
-                          ),
-                          const SizedBox(width: 6),
-                          _buildFilterChip(
-                            key: 'INSPECTION',
-                            label: '5 ảnh ($inspectionCount)',
-                            icon: Icons.photo_camera_outlined,
-                          ),
-                          const SizedBox(width: 6),
-                          _buildFilterChip(
-                            key: 'TRIP',
-                            label: 'Chuyến ($tripCount)',
-                            icon: Icons.local_shipping_outlined,
-                          ),
-                        ],
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: _buildFilterTab(
+                        key: 'UNREAD',
+                        label: 'Chưa đọc ($unreadCount)',
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: _buildFilterTab(
+                        key: 'ALERT',
+                        label: 'Cảnh báo ($alertCount)',
+                        isDanger: true,
                       ),
                     ),
                   ],
                 ),
               ),
 
-              // 3. Danh sách thông báo
+              // 3. Danh sách thông báo gọn, thoáng
               Expanded(
-                child: filtered.isEmpty
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              _filterGroup == 'UNREAD'
-                                  ? Icons.mark_email_read_outlined
-                                  : Icons.notifications_off_outlined,
-                              size: 44,
-                              color: _filterGroup == 'UNREAD'
-                                  ? Colors.green.shade400
-                                  : Colors.grey.shade400,
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                              _filterGroup == 'UNREAD'
-                                  ? 'Tuyệt vời! Bạn đã đọc hết tất cả thông báo.'
-                                  : 'Không có báo cáo trạng thái phù hợp',
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: Colors.grey.shade600,
-                                fontWeight: _filterGroup == 'UNREAD'
-                                    ? FontWeight.w600
-                                    : FontWeight.normal,
-                              ),
-                            ),
-                          ],
-                        ),
-                      )
-                    : ListView.separated(
-                        padding: const EdgeInsets.all(10),
-                        itemCount: filtered.length,
-                        separatorBuilder: (ctx, idx) =>
-                            const SizedBox(height: 8),
-                        itemBuilder: (context, idx) {
-                          final item = filtered[idx];
-                          final String notifId = (item['id'] ?? '').toString();
-                          final bool isRead =
-                              state.isNotificationRead(notifId);
-                          final Color baseColor =
-                              item['color'] ?? Colors.blue;
-                          final IconData icon = item['icon'] ?? Icons.info;
-                          final String driver = item['driver_name'] ?? '';
-                          final String plate = item['plate'] ?? '';
-                          final String title = item['title'] ?? '';
-                          final String desc = item['description'] ?? '';
-                          final String time = item['time_label'] ?? '';
-                          final bool isAlert = item['group'] == 'ALERT';
-
-                          // Màu sắc & độ tương phản tách biệt rõ rệt giữa CHƯA ĐỌC và ĐÃ ĐỌC
-                          final Color cardBgColor = !isRead
-                              ? (isAlert
-                                  ? Colors.red.shade50.withValues(alpha: 0.75)
-                                  : Colors.blue.shade50.withValues(alpha: 0.5))
-                              : Colors.grey.shade50;
-
-                          final Color borderColor = !isRead
-                              ? (isAlert
-                                  ? Colors.red.shade300
-                                  : Colors.blue.shade200)
-                              : Colors.grey.shade200;
-
-                          final Color leftAccentColor = isAlert
-                              ? Colors.red.shade600
-                              : Colors.blue.shade700;
-
-                          return Material(
-                            color: cardBgColor,
-                            borderRadius: BorderRadius.circular(4),
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(4),
-                              mouseCursor: SystemMouseCursors.click,
-                              hoverColor: Colors.blue.withValues(alpha: 0.04),
-                              onTap: () {
-                                if (!isRead) {
-                                  state.markNotificationRead(notifId);
-                                }
-                              },
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  borderRadius: BorderRadius.circular(4),
-                                  border: Border.all(
-                                    color: borderColor,
-                                    width: !isRead && isAlert ? 1.2 : 1,
+                child: SafeArea(
+                  top: false,
+                  child: filtered.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _filterGroup == 'UNREAD'
+                                      ? Icons.check_circle_outline_rounded
+                                      : Icons.notifications_none_rounded,
+                                  size: 38,
+                                  color: Colors.grey.shade400,
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  _filterGroup == 'UNREAD'
+                                      ? 'Đã đọc hết thông báo'
+                                      : 'Chưa có thông báo nào',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: Colors.grey.shade600,
                                   ),
                                 ),
-                                child: IntrinsicHeight(
+                              ],
+                            ),
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: EdgeInsets.zero,
+                          itemCount: filtered.length,
+                          separatorBuilder: (_, _) => Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: Colors.grey.shade200,
+                          ),
+                          itemBuilder: (context, idx) {
+                            final item = filtered[idx];
+                            final String notifId =
+                                (item['id'] ?? '').toString();
+                            final bool isRead =
+                                state.isNotificationRead(notifId);
+                            final Color baseColor =
+                                item['color'] ?? Colors.blue.shade700;
+                            final IconData icon = item['icon'] ?? Icons.info;
+                            final String driver =
+                                (item['driver_name'] ?? '').toString().trim();
+                            final String plate =
+                                (item['plate'] ?? '').toString().trim();
+                            final String title =
+                                (item['title'] ?? '').toString().trim();
+                            final String desc =
+                                (item['description'] ?? '').toString().trim();
+                            final String time =
+                                (item['time_label'] ?? '').toString().trim();
+                            final bool isAlert = item['group'] == 'ALERT';
+
+                            final String metaLine = [
+                              if (plate.isNotEmpty) plate,
+                              if (driver.isNotEmpty) driver,
+                            ].join(' • ');
+
+                            final Color rowBg = !isRead
+                                ? (isAlert
+                                    ? Colors.red.shade50.withValues(alpha: 0.55)
+                                    : Colors.blue.shade50
+                                        .withValues(alpha: 0.45))
+                                : Colors.white;
+
+                            return Material(
+                              color: rowBg,
+                              child: InkWell(
+                                mouseCursor: SystemMouseCursors.click,
+                                onTap: () {
+                                  if (!isRead) {
+                                    state.markNotificationRead(notifId);
+                                  }
+                                  if (item['type'] == 'BREAKDOWN') {
+                                    _showBreakdownDetailDialog(
+                                      context,
+                                      item,
+                                      canManage: canReviewFuel,
+                                    );
+                                  }
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
                                   child: Row(
                                     crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
+                                        CrossAxisAlignment.start,
                                     children: [
-                                      // Thanh chỉ báo bên trái cho tin CHƯA ĐỌC
-                                      if (!isRead)
-                                        Container(
-                                          width: 4,
-                                          decoration: BoxDecoration(
-                                            color: leftAccentColor,
-                                            borderRadius:
-                                                const BorderRadius.only(
-                                              topLeft: Radius.circular(3),
-                                              bottomLeft: Radius.circular(3),
+                                      // Icon trạng thái + chấm báo chưa đọc
+                                      Stack(
+                                        clipBehavior: Clip.none,
+                                        children: [
+                                          Container(
+                                            width: 32,
+                                            height: 32,
+                                            decoration: BoxDecoration(
+                                              color: baseColor.withValues(
+                                                alpha: isRead ? 0.08 : 0.14,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: Icon(
+                                              icon,
+                                              color: isRead
+                                                  ? baseColor.withValues(
+                                                      alpha: 0.65,
+                                                    )
+                                                  : baseColor,
+                                              size: 18,
                                             ),
                                           ),
-                                        ),
-                                      Expanded(
-                                        child: Padding(
-                                          padding: const EdgeInsets.all(10),
-                                          child: Row(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Opacity(
-                                                opacity: isRead ? 0.55 : 1.0,
-                                                child: Container(
-                                                  padding:
-                                                      const EdgeInsets.all(6),
-                                                  decoration: BoxDecoration(
-                                                    color: baseColor.withValues(
-                                                        alpha: 0.12),
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                            4),
+                                          if (!isRead)
+                                            Positioned(
+                                              top: -3,
+                                              right: -3,
+                                              child: Container(
+                                                width: 8,
+                                                height: 8,
+                                                decoration: BoxDecoration(
+                                                  color: isAlert
+                                                      ? Colors.red.shade600
+                                                      : Colors.blue.shade700,
+                                                  shape: BoxShape.circle,
+                                                  border: Border.all(
+                                                    color: Colors.white,
+                                                    width: 1.2,
                                                   ),
-                                                  child: Icon(icon,
-                                                      color: baseColor,
-                                                      size: 20),
                                                 ),
                                               ),
-                                              const SizedBox(width: 10),
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: [
-                                                    Row(
-                                                      crossAxisAlignment:
-                                                          CrossAxisAlignment
-                                                              .center,
-                                                      children: [
-                                                        if (!isRead) ...[
-                                                          Container(
-                                                            padding:
-                                                                const EdgeInsets
-                                                                    .symmetric(
-                                                              horizontal: 5,
-                                                              vertical: 1.5,
-                                                            ),
-                                                            margin:
-                                                                const EdgeInsets
-                                                                    .only(
-                                                                    right: 6),
-                                                            decoration:
-                                                                BoxDecoration(
-                                                              color:
-                                                                  leftAccentColor,
-                                                              borderRadius:
-                                                                  BorderRadius
-                                                                      .circular(
-                                                                          4),
-                                                            ),
-                                                            child: const Text(
-                                                              'MỚI',
-                                                              style: TextStyle(
-                                                                color: Colors
-                                                                    .white,
-                                                                fontSize: 9.5,
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .bold,
-                                                                letterSpacing:
-                                                                    0.3,
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                        Expanded(
-                                                          child: Text(
-                                                            title,
-                                                            style: TextStyle(
-                                                              fontWeight: !isRead
-                                                                  ? FontWeight
-                                                                      .w700
-                                                                  : FontWeight
-                                                                      .w500,
-                                                              fontSize: 13,
-                                                              color: !isRead
-                                                                  ? (isAlert
-                                                                      ? Colors
-                                                                          .red
-                                                                          .shade900
-                                                                      : const Color(
-                                                                          0xFF0F172A))
-                                                                  : Colors
-                                                                      .blueGrey
-                                                                      .shade600,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                        const SizedBox(
-                                                            width: 4),
-                                                        Container(
-                                                          padding:
-                                                              const EdgeInsets
-                                                                  .symmetric(
-                                                            horizontal: 5,
-                                                            vertical: 2,
-                                                          ),
-                                                          decoration:
-                                                              BoxDecoration(
-                                                            color: isRead
-                                                                ? Colors.grey
-                                                                    .shade100
-                                                                : Colors.white,
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .circular(
-                                                                        4),
-                                                            border: Border.all(
-                                                              color: Colors.grey
-                                                                  .shade300,
-                                                              width: 0.6,
-                                                            ),
-                                                          ),
-                                                          child: Text(
-                                                            time,
-                                                            style: TextStyle(
-                                                              fontSize: 10.5,
-                                                              color: isRead
-                                                                  ? Colors.grey
-                                                                      .shade500
-                                                                  : Colors.grey
-                                                                      .shade800,
-                                                              fontWeight: !isRead
-                                                                  ? FontWeight
-                                                                      .w700
-                                                                  : FontWeight
-                                                                      .normal,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ],
+                                            ),
+                                        ],
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Expanded(
+                                                  child: Text(
+                                                    title,
+                                                    style: TextStyle(
+                                                      fontSize: 13,
+                                                      fontWeight: !isRead
+                                                          ? FontWeight.w700
+                                                          : FontWeight.w500,
+                                                      color: !isRead
+                                                          ? (isAlert
+                                                              ? Colors
+                                                                  .red.shade900
+                                                              : const Color(
+                                                                  0xFF0F172A,
+                                                                ))
+                                                          : Colors
+                                                              .blueGrey.shade700,
                                                     ),
-                                                    const SizedBox(height: 5),
-                                                    Row(
-                                                      children: [
-                                                        if (plate.isNotEmpty)
-                                                          Opacity(
-                                                            opacity: isRead
-                                                                ? 0.72
-                                                                : 1.0,
-                                                            child: Container(
-                                                              padding:
-                                                                  const EdgeInsets
-                                                                      .symmetric(
-                                                                horizontal: 5,
-                                                                vertical: 1.5,
-                                                              ),
-                                                              margin:
-                                                                  const EdgeInsets
-                                                                      .only(
-                                                                      right: 6),
-                                                              decoration:
-                                                                  BoxDecoration(
-                                                                color: Colors
-                                                                    .amber
-                                                                    .shade100,
-                                                                borderRadius:
-                                                                    BorderRadius
-                                                                        .circular(
-                                                                            4),
-                                                                border:
-                                                                    Border.all(
-                                                                  color: Colors
-                                                                      .amber
-                                                                      .shade300,
-                                                                ),
-                                                              ),
-                                                              child: Text(
-                                                                plate,
-                                                                style:
-                                                                    TextStyle(
-                                                                  fontSize:
-                                                                      10.5,
-                                                                  fontWeight:
-                                                                      FontWeight
-                                                                          .bold,
-                                                                  color: Colors
-                                                                      .amber
-                                                                      .shade900,
-                                                                ),
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        if (driver.isNotEmpty)
-                                                          Expanded(
-                                                            child: Text(
-                                                              driver,
-                                                              overflow:
-                                                                  TextOverflow
-                                                                      .ellipsis,
-                                                              style: TextStyle(
-                                                                fontSize: 11.5,
-                                                                fontWeight:
-                                                                    !isRead
-                                                                        ? FontWeight
-                                                                            .w600
-                                                                        : FontWeight
-                                                                            .normal,
-                                                                color: isRead
-                                                                    ? Colors
-                                                                        .grey
-                                                                        .shade600
-                                                                    : Colors
-                                                                        .blueGrey
-                                                                        .shade800,
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        // Nút trạng thái Đã đọc / Chưa đọc trực quan trên từng tin
-                                                        Tooltip(
-                                                          message: isRead
-                                                              ? 'Đã đọc • Bấm để đánh dấu chưa đọc lại'
-                                                              : 'Chưa đọc • Bấm để đánh dấu đã đọc',
-                                                          child: InkWell(
-                                                            borderRadius:
-                                                                BorderRadius
-                                                                    .circular(
-                                                                        4),
-                                                            mouseCursor:
-                                                                SystemMouseCursors
-                                                                    .click,
-                                                            onTap: () {
-                                                              state
-                                                                  .toggleNotificationRead(
-                                                                      notifId);
-                                                            },
-                                                            child: Padding(
-                                                              padding:
-                                                                  const EdgeInsets
-                                                                      .symmetric(
-                                                                horizontal: 4,
-                                                                vertical: 2,
-                                                              ),
-                                                              child: Row(
-                                                                mainAxisSize:
-                                                                    MainAxisSize
-                                                                        .min,
-                                                                children: [
-                                                                  Icon(
-                                                                    isRead
-                                                                        ? Icons
-                                                                            .done_all_rounded
-                                                                        : Icons
-                                                                            .circle,
-                                                                    size: isRead
-                                                                        ? 13
-                                                                        : 8,
-                                                                    color: isRead
-                                                                        ? Colors
-                                                                            .grey
-                                                                            .shade500
-                                                                        : leftAccentColor,
-                                                                  ),
-                                                                  const SizedBox(
-                                                                      width: 3),
-                                                                  Text(
-                                                                    isRead
-                                                                        ? 'Đã đọc'
-                                                                        : 'Chưa đọc',
-                                                                    style:
-                                                                        TextStyle(
-                                                                      fontSize:
-                                                                          10.5,
-                                                                      fontWeight: isRead
-                                                                          ? FontWeight
-                                                                              .normal
-                                                                          : FontWeight
-                                                                              .w600,
-                                                                      color: isRead
-                                                                          ? Colors
-                                                                              .grey
-                                                                              .shade500
-                                                                          : leftAccentColor,
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ],
+                                                  ),
+                                                ),
+                                                if (time.isNotEmpty) ...[
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    time,
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      color:
+                                                          Colors.grey.shade600,
                                                     ),
-                                                    const SizedBox(height: 4),
-                                                    Text(
-                                                      desc,
-                                                      style: TextStyle(
-                                                        fontSize: 12,
-                                                        color: isRead
-                                                            ? Colors
-                                                                .grey.shade600
-                                                            : Colors.blueGrey
-                                                                .shade800,
-                                                        height: 1.32,
-                                                      ),
-                                                    ),
-                                                    if (item['type'] ==
-                                                            'FUEL_REQUEST' &&
-                                                        item['fuel_status'] ==
-                                                            'pending' &&
-                                                        item['fuel_request_id'] !=
-                                                            null) ...[
-                                                      const SizedBox(height: 8),
-                                                      Row(
-                                                        children: [
-                                                          SizedBox(
-                                                            height: 30,
-                                                            child:
-                                                                ElevatedButton
-                                                                    .icon(
-                                                              style: ElevatedButton
-                                                                  .styleFrom(
-                                                                backgroundColor:
-                                                                    Colors.green
-                                                                        .shade700,
-                                                                foregroundColor:
-                                                                    Colors
-                                                                        .white,
-                                                                elevation: 0,
-                                                                padding:
-                                                                    const EdgeInsets
-                                                                        .symmetric(
-                                                                  horizontal:
-                                                                      10,
-                                                                ),
-                                                                shape:
-                                                                    RoundedRectangleBorder(
-                                                                  borderRadius:
-                                                                      BorderRadius
-                                                                          .circular(
-                                                                              4),
-                                                                ),
-                                                              ),
-                                                              icon: const Icon(
-                                                                Icons
-                                                                    .check_circle_outline,
-                                                                size: 14,
-                                                              ),
-                                                              label: const Text(
-                                                                'Duyệt (OK) - Mở Mã QR 1 lần',
-                                                                style:
-                                                                    TextStyle(
-                                                                  fontSize:
-                                                                      11.5,
-                                                                  fontWeight:
-                                                                      FontWeight
-                                                                          .bold,
-                                                                ),
-                                                              ),
-                                                              onPressed:
-                                                                  () async {
-                                                                final int?
-                                                                    reqId = int
-                                                                        .tryParse(
-                                                                  item['fuel_request_id']
-                                                                      .toString(),
-                                                                );
-                                                                if (reqId ==
-                                                                    null) {
-                                                                  return;
-                                                                }
-                                                                final res = await AdminService
-                                                                    .reviewFuelRequest(
-                                                                  reqId,
-                                                                  action:
-                                                                      'approve',
-                                                                );
-                                                                if (!context
-                                                                    .mounted) {
-                                                                  return;
-                                                                }
-                                                                if (res['success'] ==
-                                                                    true) {
-                                                                  if (!isRead) {
-                                                                    state.toggleNotificationRead(
-                                                                        notifId);
-                                                                  }
-                                                                  widget
-                                                                      .onRefresh();
-                                                                  ScaffoldMessenger
-                                                                      .of(context)
-                                                                      .showSnackBar(
-                                                                    SnackBar(
-                                                                      backgroundColor:
-                                                                          Colors
-                                                                              .green
-                                                                              .shade700,
-                                                                      content:
-                                                                          Text(
-                                                                        'Đã duyệt đề xuất đổ dầu và mở Mã QR 1 lần cho xe $plate!',
-                                                                      ),
-                                                                    ),
-                                                                  );
-                                                                } else {
-                                                                  ScaffoldMessenger
-                                                                      .of(context)
-                                                                      .showSnackBar(
-                                                                    SnackBar(
-                                                                      backgroundColor:
-                                                                          Colors
-                                                                              .red
-                                                                              .shade700,
-                                                                      content:
-                                                                          Text(
-                                                                        (res['message'] ??
-                                                                                'Không thể duyệt đề xuất')
-                                                                            .toString(),
-                                                                      ),
-                                                                    ),
-                                                                  );
-                                                                }
-                                                              },
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                    ],
-                                                  ],
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            if (metaLine.isNotEmpty) ...[
+                                              const SizedBox(height: 2),
+                                              Text(
+                                                metaLine,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: isRead
+                                                      ? Colors.grey.shade600
+                                                      : Colors
+                                                          .blueGrey.shade800,
                                                 ),
                                               ),
                                             ],
-                                          ),
+                                            if (desc.isNotEmpty) ...[
+                                              const SizedBox(height: 3),
+                                              Text(
+                                                desc,
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  height: 1.3,
+                                                  color: Colors.grey.shade700,
+                                                ),
+                                              ),
+                                            ],
+                                            if (canReviewFuel &&
+                                                item['type'] ==
+                                                    'FUEL_REQUEST' &&
+                                                item['fuel_status'] ==
+                                                    'pending' &&
+                                                item['fuel_request_id'] !=
+                                                    null) ...[
+                                              const SizedBox(height: 8),
+                                              SizedBox(
+                                                height: 32,
+                                                child: ElevatedButton.icon(
+                                                  style:
+                                                      ElevatedButton.styleFrom(
+                                                    backgroundColor:
+                                                        Colors.green.shade700,
+                                                    foregroundColor:
+                                                        Colors.white,
+                                                    elevation: 0,
+                                                    padding: const EdgeInsets
+                                                        .symmetric(
+                                                      horizontal: 10,
+                                                    ),
+                                                    tapTargetSize:
+                                                        MaterialTapTargetSize
+                                                            .shrinkWrap,
+                                                    shape:
+                                                        RoundedRectangleBorder(
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                        4,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  icon: const Icon(
+                                                    Icons.check_circle_outline,
+                                                    size: 14,
+                                                  ),
+                                                  label: const Text(
+                                                    'Duyệt mở Mã QR',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                  onPressed: () async {
+                                                    final int? reqId =
+                                                        int.tryParse(
+                                                      item['fuel_request_id']
+                                                          .toString(),
+                                                    );
+                                                    if (reqId == null) return;
+                                                    final res = await AdminService
+                                                        .reviewFuelRequest(
+                                                      reqId,
+                                                      action: 'approve',
+                                                    );
+                                                    if (!context.mounted) {
+                                                      return;
+                                                    }
+                                                    if (res['success'] ==
+                                                        true) {
+                                                      if (!isRead) {
+                                                        state
+                                                            .markNotificationRead(
+                                                          notifId,
+                                                        );
+                                                      }
+                                                      widget.onRefresh();
+                                                      ScaffoldMessenger.of(
+                                                        context,
+                                                      ).showSnackBar(
+                                                        SnackBar(
+                                                          backgroundColor: Colors
+                                                              .green.shade700,
+                                                          content: Text(
+                                                            'Đã duyệt mở Mã QR đổ dầu cho xe $plate',
+                                                          ),
+                                                        ),
+                                                      );
+                                                    } else {
+                                                      ScaffoldMessenger.of(
+                                                        context,
+                                                      ).showSnackBar(
+                                                        SnackBar(
+                                                          backgroundColor: Colors
+                                                              .red.shade700,
+                                                          content: Text(
+                                                            (res['message'] ??
+                                                                    'Không thể duyệt đề xuất')
+                                                                .toString(),
+                                                          ),
+                                                        ),
+                                                      );
+                                                    }
+                                                  },
+                                                ),
+                                              ),
+                                            ],
+                                          ],
                                         ),
                                       ),
                                     ],
                                   ),
                                 ),
                               ),
-                            ),
-                          );
-                        },
-                      ),
-              ),
-
-              // 4. Footer trạng thái
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade100,
-                  border: Border(top: BorderSide(color: Colors.grey.shade200)),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: Colors.green.shade600,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        'Cập nhật mỗi 15s • Bấm vào tin để đánh dấu đã đọc',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: Colors.grey.shade600,
+                            );
+                          },
                         ),
-                      ),
-                    ),
-                    Text(
-                      'Esc để đóng',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        color: Colors.grey.shade500,
-                        fontStyle: FontStyle.italic,
-                      ),
-                    ),
-                  ],
                 ),
               ),
             ],
@@ -1619,69 +1570,45 @@ class _SlideNotificationPanelContentState
     );
   }
 
-  Widget _buildFilterChip({
+  Widget _buildFilterTab({
     required String key,
     required String label,
-    IconData? icon,
-    Color? customColor,
-    bool highlightUnread = false,
+    bool isDanger = false,
   }) {
-    final isSelected = _filterGroup == key;
-    final activeColor = customColor ?? Colors.blue.shade800;
+    final bool isSelected = _filterGroup == key;
+    final Color activeColor =
+        isDanger ? Colors.red.shade700 : Colors.blue.shade800;
 
-    return InkWell(
-      onTap: () => setState(() => _filterGroup = key),
-      borderRadius: BorderRadius.circular(4),
-      mouseCursor: SystemMouseCursors.click,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-        decoration: BoxDecoration(
-          color: isSelected
-              ? activeColor
-              : (highlightUnread
-                  ? activeColor.withValues(alpha: 0.08)
-                  : Colors.white),
-          borderRadius: BorderRadius.circular(4),
-          border: Border.all(
-            color: isSelected
-                ? activeColor
-                : (highlightUnread
-                    ? activeColor.withValues(alpha: 0.45)
-                    : Colors.grey.shade300),
-            width: 1,
+    return SizedBox(
+      height: 32,
+      child: InkWell(
+        onTap: () => setState(() => _filterGroup = key),
+        borderRadius: BorderRadius.circular(4),
+        mouseCursor: SystemMouseCursors.click,
+        child: Container(
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          decoration: BoxDecoration(
+            color: isSelected ? activeColor : Colors.white,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(
+              color: isSelected ? activeColor : Colors.grey.shade300,
+              width: 1,
+            ),
           ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (icon != null) ...[
-              Icon(
-                icon,
-                size: 13.5,
-                color: isSelected
-                    ? Colors.white
-                    : (highlightUnread
-                        ? activeColor
-                        : (customColor ?? Colors.blueGrey.shade700)),
-              ),
-              const SizedBox(width: 4),
-            ],
-            Text(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
               label,
               style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: isSelected || highlightUnread
-                    ? FontWeight.w600
-                    : FontWeight.normal,
+                fontSize: 12,
+                fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
                 color: isSelected
                     ? Colors.white
-                    : (highlightUnread
-                        ? activeColor
-                        : Colors.blueGrey.shade800),
+                    : (isDanger ? Colors.red.shade700 : Colors.blueGrey.shade800),
               ),
             ),
-          ],
+          ),
         ),
       ),
     );

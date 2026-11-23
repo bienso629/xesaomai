@@ -29,6 +29,12 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from jose import JWTError, jwt
 import bcrypt
+from vehicle_ai_module import (
+    ensure_vehicle_ai_tables,
+    trigger_fuel_ocr_background,
+    register_vehicle_ai_routes,
+    resolve_or_run_verified_taplo_odo,
+)
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "super-secret-taxi-logistics-key-2026")
 ALGORITHM = "HS256"
@@ -399,8 +405,8 @@ class InspectionSubmit(BaseModel):
     gps_lng: float
     gps_accuracy: float
     device_id: str
-    km_ocr: float
-    km_confirmed: float
+    km_ocr: Optional[float] = None
+    km_confirmed: Optional[float] = None
     # GPS riêng của từng ảnh: [{"step": 1, "lat":..., "lng":..., "accuracy":..., "captured_at": "..."}]
     photo_gps: Optional[List[dict]] = None
 
@@ -1059,6 +1065,7 @@ def _startup_ensure_customers():
     ensure_order_vehicle_free_text()
     ensure_gas_station_qr_codes_table()
     ensure_fuel_requests_table()
+    ensure_vehicle_ai_tables(get_db)
 
 # ----------------- REALTIME WEBSOCKET & DEVICE TOKEN (PUSH NOTIFICATION) -----------------
 
@@ -4090,7 +4097,7 @@ def get_vehicles(include_inactive: bool = False, current_user: dict = Depends(ge
     where = (
         "TRUE"
         if include_inactive
-        else "COALESCE(v.in_fleet, TRUE) = TRUE AND COALESCE(v.status, 'ready') NOT IN ('inactive', 'stopped')"
+        else "COALESCE(v.in_fleet, TRUE) = TRUE AND COALESCE(v.status, 'ready') NOT IN ('inactive', 'stopped', 'maintenance')"
     )
     cur.execute(f"""
         SELECT v.*, u.full_name as driver_name, u.username as driver_username, u.phone as driver_phone 
@@ -4306,10 +4313,22 @@ def update_vehicle(plate_number: str, v: VehicleUpdate, current_user: dict = Dep
                     "ready": "Sẵn sàng hoạt động",
                     "inactive": "Báo nghỉ",
                     "stopped": "Ngừng hoạt động",
-                    "maintenance": "Bảo trì",
+                    "maintenance": "Báo hỏng / Sửa chữa",
                 }
-                old_lb = status_labels.get(exist.get("status"), exist.get("status") or "Không rõ")
+                old_status = exist.get("status")
+                old_lb = status_labels.get(old_status, old_status or "Không rõ")
                 new_lb = status_labels.get(v.status, v.status or "Không rõ")
+                # Nếu xe chuyển từ Báo hỏng (maintenance) sang Sẵn sàng (ready):
+                # tự động đóng các bản ghi báo hỏng đang chờ xử lý của xe đó.
+                if old_status == VEHICLE_STATUS_MAINTENANCE and v.status == VEHICLE_STATUS_READY:
+                    cur.execute(
+                        """UPDATE bao_hong
+                           SET decision = 'resumed',
+                               decided_by = %s,
+                               decided_at = CURRENT_TIMESTAMP
+                           WHERE plate_number = %s AND decision = 'pending'""",
+                        (current_user.get("id"), plate_number),
+                    )
                 driver_id = updated.get("default_driver_id")
                 driver_user = None
                 if driver_id:
@@ -4317,17 +4336,23 @@ def update_vehicle(plate_number: str, v: VehicleUpdate, current_user: dict = Dep
                     driver_user = cur.fetchone()
                 if updated.get("default_driver_id") is None:
                     driver_id = None
+                if v.status == VEHICLE_STATUS_STOPPED:
+                    act_code = "NGUNG_HOAT_DONG"
+                elif v.status == VEHICLE_STATUS_INACTIVE:
+                    act_code = "BAO_NGHI"
+                elif v.status == VEHICLE_STATUS_MAINTENANCE:
+                    act_code = "BAO_HONG"
+                elif old_status == VEHICLE_STATUS_MAINTENANCE and v.status == VEHICLE_STATUS_READY:
+                    act_code = "CHAY_LAI"
+                else:
+                    act_code = "VEHOATDONG"
                 log_driver_activity(
                     cur,
                     user_id=driver_id,
                     username=driver_user["username"] if driver_user else None,
                     full_name=driver_user["full_name"] if driver_user else None,
                     role_code="driver",
-                    action=(
-                        "NGUNG_HOAT_DONG"
-                        if v.status == VEHICLE_STATUS_STOPPED
-                        else ("BAO_NGHI" if v.status == VEHICLE_STATUS_INACTIVE else "VEHOATDONG")
-                    ),
+                    action=act_code,
                     action_detail=(
                         f"{current_user.get('full_name') or current_user.get('username')} ({', '.join(current_user.get('roles', [])) or 'không rõ vai trò'}) "
                         f"đã cập nhật trạng thái phương tiện {plate_number} từ '{old_lb}' sang '{new_lb}'"
@@ -4335,6 +4360,15 @@ def update_vehicle(plate_number: str, v: VehicleUpdate, current_user: dict = Dep
                     plate=plate_number,
                 )
             conn.commit()
+            if v.status is not None and v.status != exist.get("status"):
+                _emit_event(
+                    "vehicle_status_updated",
+                    {
+                        "plate_number": plate_number,
+                        "status": v.status,
+                        "old_status": exist.get("status"),
+                    },
+                )
         else:
             updated = exist
 
@@ -4347,6 +4381,162 @@ def update_vehicle(plate_number: str, v: VehicleUpdate, current_user: dict = Dep
         conn.rollback()
         conn.close()
         raise HTTPException(status_code=400, detail=str(e))
+
+
+class BreakdownReportCreate(BaseModel):
+    plate_number: str
+    category: str
+    photo_url: str
+    description: Optional[str] = None
+
+
+@app.post("/api/v1/breakdowns", status_code=status.HTTP_201_CREATED)
+def report_vehicle_breakdown(
+    body: BreakdownReportCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    plate = _clean(body.plate_number)
+    category = _clean(body.category) or "Sự cố khác"
+    photo_url = _clean(body.photo_url)
+    description = _clean(body.description) or ""
+    if not plate:
+        raise HTTPException(status_code=400, detail="Thiếu biển số phương tiện báo hỏng")
+    if not photo_url:
+        raise HTTPException(status_code=400, detail="Vui lòng đính kèm ảnh chụp hiện trường sự cố")
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        exist = _find_vehicle(cur, plate)
+        if not exist:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy phương tiện {plate}")
+        canonical_plate = exist["plate_number"]
+
+        _u_roles = [str(r).lower() for r in current_user.get("roles", [])]
+        _is_staff = current_user.get("username") == "admin" or any(
+            r in ("admin", "manager", "dispatcher") for r in _u_roles
+        )
+        if not _is_staff:
+            _my_vehicle = (
+                exist.get("default_driver_id") is not None
+                and exist.get("default_driver_id") == current_user.get("id")
+            )
+            if not _my_vehicle:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Tài xế chỉ được báo hỏng phương tiện mình đang phụ trách",
+                )
+
+        cur.execute(
+            """INSERT INTO bao_hong (plate_number, driver_id, category, img_url, description, decision)
+               VALUES (%s, %s, %s, %s, %s, 'pending')
+               RETURNING *""",
+            (canonical_plate, current_user.get("id"), category, photo_url, description),
+        )
+        bh_row = cur.fetchone()
+
+        cur.execute(
+            """UPDATE vehicles
+               SET status = %s, updated_at = CURRENT_TIMESTAMP
+               WHERE plate_number = %s
+               RETURNING *""",
+            (VEHICLE_STATUS_MAINTENANCE, canonical_plate),
+        )
+        updated_vehicle = cur.fetchone()
+
+        actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+        detail_msg = f"Tài xế {actor_name} báo hỏng xe {canonical_plate} [{category}]"
+        if description:
+            detail_msg += f": {description}"
+        log_driver_activity(
+            cur,
+            user_id=current_user.get("id"),
+            username=current_user.get("username"),
+            full_name=actor_name,
+            role_code="driver",
+            action="BAO_HONG",
+            action_detail=detail_msg,
+            plate=canonical_plate,
+        )
+        conn.commit()
+        _emit_event(
+            "vehicle_breakdown_reported",
+            {
+                "breakdown_id": bh_row["id"],
+                "plate_number": canonical_plate,
+                "category": category,
+                "description": description,
+                "photo_url": photo_url,
+                "status": VEHICLE_STATUS_MAINTENANCE,
+                "driver_name": actor_name,
+            },
+        )
+        return {
+            "id": bh_row["id"],
+            "plate_number": canonical_plate,
+            "status": VEHICLE_STATUS_MAINTENANCE,
+            "breakdown": bh_row,
+            "vehicle": updated_vehicle,
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.get("/api/v1/breakdowns")
+def get_vehicle_breakdowns(
+    plate_number: Optional[str] = None,
+    decision: Optional[str] = None,
+    limit: int = 80,
+    current_user: dict = Depends(get_current_user),
+):
+    """Lấy danh sách báo hỏng xe (bao_hong) cho chuông thông báo realtime & bảng điều hành."""
+    roles = [str(r).strip().lower() for r in current_user.get("roles", [])]
+    username = (current_user.get("username") or "").strip().lower()
+    is_mgr = username == "admin" or any(r in ("admin", "manager", "dispatcher") for r in roles)
+    safe_limit = max(1, min(int(limit or 80), 300))
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        sql = """
+            SELECT b.*,
+                   COALESCE(u.full_name, u.username, 'Tài xế') AS driver_name,
+                   u.username AS driver_username,
+                   u.phone AS driver_phone,
+                   COALESCE(du.full_name, du.username) AS decided_by_name,
+                   v.status AS vehicle_status
+            FROM bao_hong b
+            LEFT JOIN users u ON b.driver_id = u.id
+            LEFT JOIN users du ON b.decided_by = du.id
+            LEFT JOIN vehicles v ON v.plate_number = b.plate_number
+            WHERE 1=1
+        """
+        params = []
+        if plate_number and plate_number.strip():
+            norm = _normalize_plate(plate_number)
+            sql += " AND REPLACE(REPLACE(REPLACE(UPPER(b.plate_number), '-', ''), '.', ''), ' ', '') = %s"
+            params.append(norm)
+        if decision and decision.strip().upper() != "ALL":
+            sql += " AND LOWER(COALESCE(b.decision, 'pending')) = %s"
+            params.append(decision.strip().lower())
+        if not is_mgr:
+            sql += " AND (b.driver_id = %s OR v.default_driver_id = %s)"
+            params.append(current_user.get("id"))
+            params.append(current_user.get("id"))
+        sql += " ORDER BY COALESCE(b.decided_at, b.created_at) DESC, b.id DESC LIMIT %s"
+        params.append(safe_limit)
+        cur.execute(sql, tuple(params))
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
 
 
 # ----------------- DỊCH VỤ GPS BÌNH ANH -----------------
@@ -4493,6 +4683,7 @@ def _fetch_binhanh_vehicles() -> list:
 VEHICLE_STATUS_READY = "ready"
 VEHICLE_STATUS_INACTIVE = "inactive"  # Báo nghỉ / Tạm ngừng hoạt động
 VEHICLE_STATUS_STOPPED = "stopped"    # Ngừng hoạt động
+VEHICLE_STATUS_MAINTENANCE = "maintenance"  # Báo hỏng / Sửa chữa
 
 DEFAULT_DRIVER_PASSWORD = "123456"  # Mật khẩu mặc định cho account Tài xế tự sinh (theo danh sách tài khoản dự án)
 
@@ -4668,7 +4859,7 @@ def sync_fleet_vehicles(force: bool = False):
                         stats["deactivated"].append({"plate_number": row["plate_number"], "provider": prov})
                     cur.execute(
                         """UPDATE vehicles SET in_fleet = FALSE,
-                               status = CASE WHEN status = 'stopped' THEN 'stopped' ELSE %s END
+                               status = CASE WHEN status IN ('stopped', 'maintenance') THEN status ELSE %s END
                            WHERE plate_number = %s""",
                         (VEHICLE_STATUS_INACTIVE, row["plate_number"]),
                     )
@@ -6420,6 +6611,9 @@ def _fetch_fuel_requests(
     status_filter: Optional[str] = None,
     gas_station_id: Optional[int] = None,
     driver_id: Optional[int] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    driver_scope_user_id: Optional[int] = None,
     limit: int = 100,
     include_qr_for_manager: bool = False,
 ):
@@ -6472,6 +6666,16 @@ def _fetch_fuel_requests(
     if driver_id is not None:
         sql += " AND fr.driver_id = %s"
         params.append(driver_id)
+    if driver_scope_user_id is not None:
+        sql += " AND (fr.driver_id = %s OR v.default_driver_id = %s)"
+        params.append(driver_scope_user_id)
+        params.append(driver_scope_user_id)
+    if date_from:
+        sql += " AND fr.requested_at >= %s"
+        params.append(date_from)
+    if date_to:
+        sql += " AND fr.requested_at <= %s"
+        params.append(date_to)
     sql += " ORDER BY CASE WHEN fr.status = 'pending' THEN 0 WHEN fr.status = 'approved' THEN 1 ELSE 2 END, fr.requested_at DESC, fr.id DESC LIMIT %s"
     params.append(max(1, min(limit, 500)))
     cur.execute(sql, tuple(params))
@@ -6484,6 +6688,9 @@ def get_fuel_requests(
     plate_number: Optional[str] = None,
     status: Optional[str] = None,
     gas_station_id: Optional[int] = None,
+    driver_id: Optional[int] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     limit: int = 100,
     current_user: dict = Depends(get_current_user),
 ):
@@ -6498,6 +6705,10 @@ def get_fuel_requests(
             plate_number=plate_number,
             status_filter=status,
             gas_station_id=gas_station_id,
+            driver_id=driver_id if is_mgr else None,
+            date_from=date_from,
+            date_to=date_to,
+            driver_scope_user_id=None if is_mgr else current_user.get("id"),
             limit=limit,
             include_qr_for_manager=is_mgr,
         )
@@ -6548,6 +6759,33 @@ def create_fuel_request(
             detail="Bắt buộc phải chụp ảnh Đồng hồ taplo trước khi gửi đề xuất đổ dầu",
         )
 
+    actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+    taplo_ocr = resolve_or_run_verified_taplo_odo(
+        get_db=get_db,
+        upload_dir=UPLOAD_DIR,
+        plate_number=plate,
+        photo_url=taplo_url,
+        context_label="đề xuất đổ dầu (trước khi đổ)",
+        triggered_by=actor_name,
+    )
+    if not taplo_ocr.get("success") or not taplo_ocr.get("odo_km"):
+        raise HTTPException(
+            status_code=400,
+            detail=taplo_ocr.get("message")
+            or "Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại ảnh Taplo rõ nét hơn.",
+        )
+
+    verified_before_odo = float(taplo_ocr["odo_km"])
+    ai_conf = taplo_ocr.get("confidence")
+    ai_summary = (
+        str(taplo_ocr.get("summary") or "").strip()
+        or f"AI đọc ODO trước đổ: {verified_before_odo:g} km"
+    )
+    ai_anomaly_flag = bool(taplo_ocr.get("anomaly"))
+    ai_anomaly_note = str(taplo_ocr.get("anomaly_note") or "").strip() or None
+    ai_raw_json = json.dumps(taplo_ocr.get("extracted") or {}, ensure_ascii=False)
+    ai_conv_id = taplo_ocr.get("conversation_id")
+
     conn = get_db()
     cur = conn.cursor()
     try:
@@ -6577,7 +6815,7 @@ def create_fuel_request(
                     status_code=400,
                     detail=f"Xe {canonical_plate} đang có lệnh đổ dầu đã được duyệt mở Mã QR. Vui lòng chụp Đồng hồ taplo + Phiếu nhận dầu để đóng lượt đổ hiện tại trước khi tạo đề xuất mới.",
                 )
-            # Nếu đang pending thì cập nhật lại ảnh taplo/thông tin mới nhất của đề xuất đó
+            # Nếu đang pending thì cập nhật lại ảnh taplo/thông tin mới nhất của đề xuất đó (ODO bắt buộc do AI đọc)
             station_id = body.gas_station_id
             station_name = None
             qr_match = _resolve_qr_for_vehicle_and_station(cur, canonical_plate, station_id)
@@ -6590,10 +6828,24 @@ def create_fuel_request(
                 if gs:
                     station_name = gs["name"]
 
+            cur.execute("SELECT id, full_name, username FROM users WHERE id = %s", (current_user["id"],))
+            u_upd = cur.fetchone()
+            upd_driver_id = u_upd["id"] if u_upd else current_user.get("id")
+            upd_driver_username = (u_upd.get("username") if u_upd else None) or current_user.get("username")
+            upd_driver_name = (u_upd.get("full_name") or u_upd.get("username") if u_upd else None) or current_user.get("username")
             cur.execute(
                 """UPDATE fuel_requests
                    SET before_taplo_photo_url = %s,
                        before_odo_km = %s,
+                       ai_before_odo_km = %s,
+                       ai_confidence = %s,
+                       ai_summary = %s,
+                       ai_anomaly_flag = %s,
+                       ai_anomaly_note = %s,
+                       ai_raw_json = %s::jsonb,
+                       ai_conversation_id = COALESCE(%s, ai_conversation_id),
+                       ai_ocr_status = 'done',
+                       ai_processed_at = CURRENT_TIMESTAMP,
                        gas_station_id = COALESCE(%s, gas_station_id),
                        gas_station_name = COALESCE(%s, gas_station_name),
                        request_note = %s,
@@ -6604,7 +6856,14 @@ def create_fuel_request(
                    WHERE id = %s RETURNING id""",
                 (
                     taplo_url,
-                    body.before_odo_km,
+                    verified_before_odo,
+                    verified_before_odo,
+                    ai_conf,
+                    ai_summary,
+                    ai_anomaly_flag,
+                    ai_anomaly_note,
+                    ai_raw_json,
+                    ai_conv_id,
                     station_id,
                     station_name,
                     _clean(body.request_note),
@@ -6612,6 +6871,22 @@ def create_fuel_request(
                     body.gps_lng,
                     existing_open["id"],
                 ),
+            )
+            detail_parts = [f"Tài xế {upd_driver_name} cập nhật đề xuất đổ dầu #{existing_open['id']} xe {canonical_plate}"]
+            if station_name:
+                detail_parts.append(f"Cây dầu: {station_name}")
+            detail_parts.append(f"ODO (AI): {verified_before_odo:g} km")
+            if _clean(body.request_note):
+                detail_parts.append(f"Ghi chú: {_clean(body.request_note)}")
+            log_driver_activity(
+                cur,
+                user_id=upd_driver_id,
+                username=upd_driver_username,
+                full_name=upd_driver_name,
+                role_code="driver",
+                action="DE_XUAT_DO_DAU",
+                action_detail=" | ".join(detail_parts),
+                plate=canonical_plate,
             )
             conn.commit()
             rows = _fetch_fuel_requests(cur, request_id=existing_open["id"], include_qr_for_manager=False)
@@ -6634,6 +6909,7 @@ def create_fuel_request(
         cur.execute("SELECT id, full_name, username FROM users WHERE id = %s", (current_user["id"],))
         u_row = cur.fetchone()
         driver_id = u_row["id"] if u_row else None
+        driver_username = (u_row.get("username") if u_row else None) or current_user.get("username")
         driver_name = (u_row.get("full_name") or u_row.get("username") if u_row else None) or current_user.get("username")
 
         cur.execute(
@@ -6642,11 +6918,14 @@ def create_fuel_request(
                    gas_station_id, gas_station_name,
                    order_id, order_code,
                    before_taplo_photo_url, before_odo_km,
+                   ai_before_odo_km, ai_confidence, ai_summary,
+                   ai_anomaly_flag, ai_anomaly_note, ai_raw_json,
+                   ai_conversation_id, ai_ocr_status, ai_processed_at,
                    request_note, request_gps_lat, request_gps_lng,
                    status, qr_code_id, qr_image_url, qr_code_label,
                    requested_at, updated_at
                )
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, 'done', CURRENT_TIMESTAMP, %s, %s, %s, 'pending', %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                RETURNING id""",
             (
                 canonical_plate,
@@ -6657,7 +6936,14 @@ def create_fuel_request(
                 body.order_id,
                 _clean(body.order_code),
                 taplo_url,
-                body.before_odo_km,
+                verified_before_odo,
+                verified_before_odo,
+                ai_conf,
+                ai_summary,
+                ai_anomaly_flag,
+                ai_anomaly_note,
+                ai_raw_json,
+                ai_conv_id,
                 _clean(body.request_note),
                 body.gps_lat,
                 body.gps_lng,
@@ -6667,6 +6953,22 @@ def create_fuel_request(
             ),
         )
         new_id = cur.fetchone()["id"]
+        detail_parts = [f"Tài xế {driver_name} gửi đề xuất đổ dầu #{new_id} xe {canonical_plate}"]
+        if station_name:
+            detail_parts.append(f"Cây dầu: {station_name}")
+        detail_parts.append(f"ODO (AI): {verified_before_odo:g} km")
+        if _clean(body.request_note):
+            detail_parts.append(f"Ghi chú: {_clean(body.request_note)}")
+        log_driver_activity(
+            cur,
+            user_id=driver_id,
+            username=driver_username,
+            full_name=driver_name,
+            role_code="driver",
+            action="DE_XUAT_DO_DAU",
+            action_detail=" | ".join(detail_parts),
+            plate=canonical_plate,
+        )
         conn.commit()
         rows = _fetch_fuel_requests(cur, request_id=new_id, include_qr_for_manager=False)
         result = rows[0] if rows else {"id": new_id}
@@ -6707,6 +7009,12 @@ def review_fuel_request(
         approver_id = u_row["id"] if u_row else None
         approver_name = (u_row.get("full_name") or u_row.get("username") if u_row else None) or current_user.get("username")
 
+        fr_driver_id = fr.get("driver_id")
+        fr_driver_user = None
+        if fr_driver_id:
+            cur.execute("SELECT username, full_name FROM users WHERE id = %s", (fr_driver_id,))
+            fr_driver_user = cur.fetchone()
+
         if act in ("reject", "rejected"):
             cur.execute(
                 """UPDATE fuel_requests
@@ -6718,6 +7026,19 @@ def review_fuel_request(
                        updated_at = CURRENT_TIMESTAMP
                    WHERE id = %s""",
                 (approver_id, approver_name, _clean(body.note), request_id),
+            )
+            rej_detail = f"{approver_name} đã từ chối đề xuất đổ dầu #{request_id} xe {fr['plate_number']}"
+            if _clean(body.note):
+                rej_detail += f" | Lý do: {_clean(body.note)}"
+            log_driver_activity(
+                cur,
+                user_id=fr_driver_id,
+                username=fr_driver_user["username"] if fr_driver_user else None,
+                full_name=(fr_driver_user["full_name"] if fr_driver_user else None) or fr.get("driver_name"),
+                role_code="driver",
+                action="TU_CHOI_DO_DAU",
+                action_detail=rej_detail,
+                plate=fr["plate_number"],
             )
             conn.commit()
             rows = _fetch_fuel_requests(cur, request_id=request_id, include_qr_for_manager=True)
@@ -6767,6 +7088,22 @@ def review_fuel_request(
                 request_id,
             ),
         )
+        app_detail = f"{approver_name} đã duyệt đề xuất đổ dầu #{request_id} xe {fr['plate_number']}"
+        if station_name:
+            app_detail += f" tại {station_name}"
+        app_detail += " (Mở Mã QR 1 lần)"
+        if _clean(body.note):
+            app_detail += f" | Ghi chú: {_clean(body.note)}"
+        log_driver_activity(
+            cur,
+            user_id=fr_driver_id,
+            username=fr_driver_user["username"] if fr_driver_user else None,
+            full_name=(fr_driver_user["full_name"] if fr_driver_user else None) or fr.get("driver_name"),
+            role_code="driver",
+            action="DUYET_DO_DAU",
+            action_detail=app_detail,
+            plate=fr["plate_number"],
+        )
         conn.commit()
         rows = _fetch_fuel_requests(cur, request_id=request_id, include_qr_for_manager=True)
         result = rows[0] if rows else {"id": request_id, "status": "approved"}
@@ -6797,6 +7134,61 @@ def complete_fuel_request(
             detail="Bắt buộc phải chụp đủ 02 ảnh: (1) Ảnh Đồng hồ taplo sau khi đổ và (2) Ảnh Phiếu nhận dầu để đóng lượt đổ dầu và ẩn Mã QR.",
         )
 
+    conn_check = get_db()
+    cur_check = conn_check.cursor()
+    try:
+        cur_check.execute("SELECT * FROM fuel_requests WHERE id = %s", (request_id,))
+        fr_check = cur_check.fetchone()
+    finally:
+        cur_check.close()
+        conn_check.close()
+
+    if not fr_check:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đề xuất đổ dầu")
+    if fr_check.get("status") != "approved":
+        raise HTTPException(
+            status_code=400,
+            detail="Chỉ có thể nghiệm thu đóng lượt đổ đối với đề xuất đã được Điều phối phê duyệt.",
+        )
+
+    actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+    taplo_ocr = resolve_or_run_verified_taplo_odo(
+        get_db=get_db,
+        upload_dir=UPLOAD_DIR,
+        plate_number=fr_check["plate_number"],
+        photo_url=after_taplo,
+        context_label="nghiệm thu sau khi đổ dầu",
+        triggered_by=actor_name,
+    )
+    if not taplo_ocr.get("success") or not taplo_ocr.get("odo_km"):
+        raise HTTPException(
+            status_code=400,
+            detail=taplo_ocr.get("message")
+            or "Ảnh Đồng hồ Taplo sau khi đổ chưa rõ số km. Vui lòng chụp lại ảnh Taplo rõ nét hơn.",
+        )
+
+    verified_after_odo = float(taplo_ocr["odo_km"])
+    after_anomaly_flag = bool(taplo_ocr.get("anomaly"))
+    after_notes = []
+    if str(taplo_ocr.get("anomaly_note") or "").strip():
+        after_notes.append(str(taplo_ocr.get("anomaly_note")).strip())
+    existing_before = fr_check.get("before_odo_km")
+    if existing_before is not None:
+        try:
+            before_val = float(existing_before)
+            if verified_after_odo < before_val:
+                after_anomaly_flag = True
+                after_notes.append(
+                    f"ODO sau đổ AI đọc ({verified_after_odo:g} km) nhỏ hơn ODO trước đổ ({before_val:g} km)."
+                )
+        except Exception:
+            pass
+    merged_note_parts = []
+    if str(fr_check.get("ai_anomaly_note") or "").strip():
+        merged_note_parts.append(str(fr_check.get("ai_anomaly_note")).strip())
+    merged_note_parts.extend(after_notes)
+    final_anomaly_note = " | ".join(dict.fromkeys(merged_note_parts)) or None
+
     conn = get_db()
     cur = conn.cursor()
     try:
@@ -6815,6 +7207,9 @@ def complete_fuel_request(
                SET status = 'completed',
                    after_taplo_photo_url = %s,
                    after_odo_km = %s,
+                   ai_after_odo_km = %s,
+                   ai_anomaly_flag = COALESCE(ai_anomaly_flag, FALSE) OR %s,
+                   ai_anomaly_note = COALESCE(%s, ai_anomaly_note),
                    fuel_receipt_photo_url = %s,
                    liters_filled = %s,
                    completion_note = %s,
@@ -6825,7 +7220,10 @@ def complete_fuel_request(
                WHERE id = %s""",
             (
                 after_taplo,
-                body.after_odo_km,
+                verified_after_odo,
+                verified_after_odo,
+                after_anomaly_flag,
+                final_anomaly_note,
                 receipt_photo,
                 body.liters_filled,
                 _clean(body.note),
@@ -6834,10 +7232,45 @@ def complete_fuel_request(
                 request_id,
             ),
         )
+        comp_driver_id = fr.get("driver_id") or current_user.get("id")
+        comp_driver_user = None
+        if comp_driver_id:
+            cur.execute("SELECT username, full_name FROM users WHERE id = %s", (comp_driver_id,))
+            comp_driver_user = cur.fetchone()
+        comp_name = (
+            (comp_driver_user["full_name"] if comp_driver_user else None)
+            or fr.get("driver_name")
+            or current_user.get("full_name")
+            or current_user.get("username")
+        )
+        comp_parts = [f"Tài xế {comp_name} hoàn tất nghiệm thu đổ dầu #{request_id} xe {fr['plate_number']}"]
+        comp_parts.append(f"ODO sau (AI): {verified_after_odo:g} km")
+        if body.liters_filled is not None:
+            comp_parts.append(f"Số lít: {body.liters_filled:g} lít")
+        if _clean(body.note):
+            comp_parts.append(f"Ghi chú: {_clean(body.note)}")
+        log_driver_activity(
+            cur,
+            user_id=comp_driver_id,
+            username=(comp_driver_user["username"] if comp_driver_user else None) or current_user.get("username"),
+            full_name=comp_name,
+            role_code="driver",
+            action="HOAN_TAT_DO_DAU",
+            action_detail=" | ".join(comp_parts),
+            plate=fr["plate_number"],
+        )
         conn.commit()
         rows = _fetch_fuel_requests(cur, request_id=request_id, include_qr_for_manager=False)
         result = rows[0] if rows else {"id": request_id, "status": "completed", "qr_visible": False}
         _emit_event("fuel_request_completed", result)
+        trigger_fuel_ocr_background(
+            get_db=get_db,
+            upload_dir=UPLOAD_DIR,
+            fetch_fuel_requests_fn=_fetch_fuel_requests,
+            emit_event_fn=_emit_event,
+            request_id=request_id,
+            stage="after",
+        )
         return result
     except HTTPException:
         conn.rollback()
@@ -6848,6 +7281,16 @@ def complete_fuel_request(
     finally:
         cur.close()
         conn.close()
+
+
+register_vehicle_ai_routes(
+    app,
+    get_db=get_db,
+    get_current_user=get_current_user,
+    upload_dir=UPLOAD_DIR,
+    fetch_fuel_requests_fn=_fetch_fuel_requests,
+    emit_event_fn=_emit_event,
+)
 
 @app.get("/api/v1/reports/summary")
 def get_reports_summary(current_user: dict = Depends(get_current_user)):
@@ -6911,12 +7354,16 @@ def _find_vehicle(cur, plate: Optional[str]) -> Optional[dict]:
     return None
 
 def _vehicle_is_resting(cur, plate: Optional[str]) -> bool:
-    """Xe đang 'Báo nghỉ' (inactive) hoặc 'Ngừng hoạt động' (stopped): tài xế không được nhận chuyến/đơn hàng."""
+    """Xe đang 'Báo nghỉ' (inactive), 'Ngừng hoạt động' (stopped) hoặc 'Báo hỏng' (maintenance): không được nhận chuyến/đơn hàng."""
     if not plate or not str(plate).strip():
         return False
     try:
         v = _find_vehicle(cur, plate)
-        if not v or v.get("status") not in (VEHICLE_STATUS_INACTIVE, VEHICLE_STATUS_STOPPED):
+        if not v or v.get("status") not in (
+            VEHICLE_STATUS_INACTIVE,
+            VEHICLE_STATUS_STOPPED,
+            VEHICLE_STATUS_MAINTENANCE,
+        ):
             return False
         return True
     except Exception:
@@ -6936,6 +7383,11 @@ def _vehicle_resting_reason(plate: str, cur=None) -> str:
         return (
             f"Xe {plate} đang ở trạng thái Ngừng hoạt động. "
             f"Không thể nhận chuyến/đơn hàng cho đến khi Quản lý hoặc Điều phối kích hoạt lại xe."
+        )
+    if st == VEHICLE_STATUS_MAINTENANCE:
+        return (
+            f"Xe {plate} đang ở trạng thái Báo hỏng / Sửa chữa. "
+            f"Không thể nhận chuyến/đơn hàng cho đến khi Tài xế bấm 'Chạy lại' hoặc Điều phối kích hoạt lại xe."
         )
     return (
         f"Xe {plate} đang ở trạng thái Tạm ngừng hoạt động (Báo nghỉ). "
@@ -7215,7 +7667,11 @@ def check_inspection_status(plate_number: str, current_user: dict = Depends(get_
     cur.execute("SELECT status FROM vehicles WHERE plate_number = %s", (plate_number,))
     veh = cur.fetchone()
     veh_status = (veh.get("status") or "") if veh else ""
-    if veh_status in (VEHICLE_STATUS_INACTIVE, VEHICLE_STATUS_STOPPED):
+    if veh_status in (
+        VEHICLE_STATUS_INACTIVE,
+        VEHICLE_STATUS_STOPPED,
+        VEHICLE_STATUS_MAINTENANCE,
+    ):
         cur.close()
         conn.close()
         return {
@@ -7227,7 +7683,11 @@ def check_inspection_status(plate_number: str, current_user: dict = Depends(get_
             "reason": (
                 "Xe đang ở trạng thái Ngừng hoạt động. Không thể nhận chuyến cho đến khi Quản lý/Điều phối kích hoạt lại xe."
                 if veh_status == VEHICLE_STATUS_STOPPED
-                else "Xe dang Tam ngung hoat dong (Bao nghi). Khong the nhan chuyen cho den khi Dieu phoi kich hoat lai xe hoac Duyet Nhan Chuyen"
+                else (
+                    "Xe đang ở trạng thái Báo hỏng / Sửa chữa. Tài xế bấm nút 'Chạy lại' khi xe khắc phục xong để nhận chuyến trở lại."
+                    if veh_status == VEHICLE_STATUS_MAINTENANCE
+                    else "Xe dang Tam ngung hoat dong (Bao nghi). Khong the nhan chuyen cho den khi Dieu phoi kich hoat lai xe hoac Duyet Nhan Chuyen"
+                )
             ),
         }
     cur.execute(
@@ -7260,9 +7720,33 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
         for idx, g in enumerate(insp.photo_gps, start=1):
             _validate_gps(g.get("lat"), g.get("lng"), f"Ảnh kiểm tra xe số {idx}")
         photo_gps = json.dumps(insp.photo_gps)
+    dashboard_url = _clean(insp.img_dashboard)
+    if not dashboard_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Vui lòng chụp ảnh Đồng hồ Taplo (bước 5/5).",
+        )
+
+    actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+    taplo_ocr = resolve_or_run_verified_taplo_odo(
+        get_db=get_db,
+        upload_dir=UPLOAD_DIR,
+        plate_number=insp.plate_number,
+        photo_url=dashboard_url,
+        context_label="kiểm tra xe 5 ảnh đầu ngày",
+        triggered_by=actor_name,
+    )
+    if not taplo_ocr.get("success") or not taplo_ocr.get("odo_km"):
+        raise HTTPException(
+            status_code=400,
+            detail=taplo_ocr.get("message")
+            or "Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại ảnh Taplo rõ nét hơn.",
+        )
+
+    verified_km = float(taplo_ocr["odo_km"])
+    flag_deviation = bool(taplo_ocr.get("anomaly"))
     conn = get_db()
     cur = conn.cursor()
-    flag_deviation = (abs(insp.km_confirmed - insp.km_ocr) > 20.0)
     try:
         cur.execute(
             """INSERT INTO kiem_tra_dau_ngay (check_date, plate_number, driver_id, completed_at,
@@ -7271,8 +7755,8 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
                                              photo_gps)
                VALUES (%s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) RETURNING *""",
             (insp.check_date, insp.plate_number, current_user["id"],
-             insp.img_front_underbody, insp.img_rear_underbody, insp.img_left_side, insp.img_right_side, insp.img_dashboard,
-             insp.gps_lat, insp.gps_lng, insp.gps_accuracy, insp.device_id, insp.km_ocr, insp.km_confirmed, flag_deviation,
+             insp.img_front_underbody, insp.img_rear_underbody, insp.img_left_side, insp.img_right_side, dashboard_url,
+             insp.gps_lat, insp.gps_lng, insp.gps_accuracy, insp.device_id, verified_km, verified_km, flag_deviation,
              photo_gps)
         )
         conn.commit()
