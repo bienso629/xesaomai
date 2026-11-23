@@ -120,6 +120,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   List<dynamic> _inspections = [];
   List<dynamic> _fuelRequests = [];
   List<dynamic> _breakdowns = [];
+  List<dynamic> _restRequests = [];
 
   // Bộ lọc & phân trang cho Block Báo cáo Realtime Trạng thái Tài xế
   String _realtimeReportFilter = 'ALL'; // ALL, TRIP, INSPECTION, ALERT
@@ -240,6 +241,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         AdminService.fetchFuelRequests(limit: 80),
         AdminService.fetchBreakdowns(limit: 80),
         AdminService.fetchSummary(),
+        AdminService.fetchRestRequests(limit: 80),
       ]);
       if (mounted) {
         setState(() {
@@ -250,6 +252,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           _fuelRequests = results[4] as List<dynamic>;
           _breakdowns = results[5] as List<dynamic>;
           _summary = results[6] as Map<String, dynamic>;
+          _restRequests = results[7] as List<dynamic>;
         });
       }
     } catch (_) {}
@@ -448,6 +451,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       AdminService.fetchDrivers(),
       AdminService.fetchFuelRequests(limit: 80),
       AdminService.fetchBreakdowns(limit: 80),
+      AdminService.fetchRestRequests(limit: 80),
     ]);
 
     if (mounted) {
@@ -465,6 +469,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         _drivers = results[10] as List<dynamic>;
         _fuelRequests = results[11] as List<dynamic>;
         _breakdowns = results[12] as List<dynamic>;
+        _restRequests = results[13] as List<dynamic>;
         _isLoading = false;
       });
     }
@@ -820,6 +825,10 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
 
           // KHỐI ĐỀ XUẤT ĐỔ DẦU, DUYỆT MỞ MÃ QR 1 LẦN & NGHIỆM THU (TASK T2)
           _buildFuelRequestsOverviewCard(state),
+          const SizedBox(height: 16),
+
+          // KHỐI YÊU CẦU BÁO NGHỈ CỦA TÀI XẾ (ĐIỀU PHỐI / QUẢN LÝ DUYỆT)
+          _buildRestRequestsOverviewCard(state),
           const SizedBox(height: 16),
 
           // KHỐI BÁO CÁO REALTIME TRẠNG THÁI TÀI XẾ (Đã loại bỏ theo yêu cầu, chuyển hoàn toàn sang Widget Notification Bell trên Header)
@@ -7351,6 +7360,712 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
             ),
           );
         },
+      ),
+    );
+  }
+
+  // ============ KHỐI & HỘP THOẠI DUYỆT YÊU CẦU BÁO NGHỈ CỦA TÀI XẾ ============
+
+  String _formatRestDateVn(dynamic raw) {
+    final s = (raw ?? '').toString().trim();
+    if (s.isEmpty) return '--/--/----';
+    final dt = DateTime.tryParse(s.length >= 10 ? s.substring(0, 10) : s);
+    if (dt == null) return s;
+    return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year}';
+  }
+
+  Future<void> _reviewRestRequestFromDashboard(
+    Map<String, dynamic> req, {
+    required bool approve,
+  }) async {
+    final int reqId = int.tryParse((req['id'] ?? '').toString()) ?? 0;
+    if (reqId <= 0) return;
+    final String plate = (req['plate_number'] ?? '').toString();
+    final String driver =
+        (req['resolved_driver_name'] ?? req['driver_name'] ?? 'Tài xế')
+            .toString();
+    final String startVn = (req['rest_start_date_vn'] ?? '').toString().isNotEmpty
+        ? req['rest_start_date_vn'].toString()
+        : _formatRestDateVn(req['rest_start_date']);
+    final String returnVn =
+        (req['return_work_date_vn'] ?? '').toString().isNotEmpty
+            ? req['return_work_date_vn'].toString()
+            : _formatRestDateVn(req['return_work_date']);
+
+    String note = '';
+    if (!approve) {
+      final noteCtrl = TextEditingController();
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+          title: Text(
+            'Từ chối yêu cầu Báo nghỉ — Xe $plate',
+            style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Tài xế: $driver • Xin nghỉ $startVn → làm lại $returnVn',
+                style: TextStyle(fontSize: 12.5, color: Colors.grey.shade800),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: noteCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'Lý do từ chối (tùy chọn)',
+                  hintText: 'Nhập lý do từ chối...',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Hủy'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.red.shade700,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Từ chối'),
+            ),
+          ],
+        ),
+      );
+      note = noteCtrl.text.trim();
+      noteCtrl.dispose();
+      if (ok != true || !mounted) return;
+    }
+
+    final res = await AdminService.reviewRestRequest(
+      reqId,
+      action: approve ? 'approve' : 'reject',
+      note: note,
+    );
+    if (!mounted) return;
+    if (res['success'] == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor:
+              approve ? Colors.green.shade700 : Colors.blueGrey.shade700,
+          content: Text(
+            approve
+                ? 'Đã duyệt Báo nghỉ cho xe $plate ($startVn → $returnVn).'
+                : 'Đã từ chối yêu cầu Báo nghỉ của xe $plate.',
+          ),
+        ),
+      );
+      await _refreshRealtimeReportsSilently();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.red.shade700,
+          content: Text(
+            (res['message'] ?? 'Không thể xử lý yêu cầu Báo nghỉ').toString(),
+          ),
+        ),
+      );
+    }
+  }
+
+  Widget _buildRestRequestsOverviewCard(AppState state) {
+    final pendingList = _restRequests
+        .where((r) => r is Map && (r['status'] ?? '') == 'pending')
+        .map((r) => Map<String, dynamic>.from(r as Map))
+        .toList();
+    final approvedList = _restRequests
+        .where((r) => r is Map && (r['status'] ?? '') == 'approved')
+        .map((r) => Map<String, dynamic>.from(r as Map))
+        .toList();
+
+    return Card(
+      elevation: 0,
+      color: Colors.white,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(4),
+        side: BorderSide(
+          color: pendingList.isNotEmpty
+              ? Colors.amber.shade600
+              : Colors.grey.shade300,
+          width: pendingList.isNotEmpty ? 1.5 : 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: pendingList.isNotEmpty
+                        ? Colors.amber.shade50
+                        : Colors.blueGrey.shade50,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Icon(
+                    Icons.event_busy_outlined,
+                    color: pendingList.isNotEmpty
+                        ? Colors.deepOrange.shade800
+                        : Colors.blueGrey.shade700,
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Flexible(
+                            child: Text(
+                              "Yêu Cầu Báo Nghỉ Của Tài Xế",
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          if (pendingList.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.red.shade600,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                "${pendingList.length} chờ duyệt",
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        "Tài xế chọn ngày nghỉ và ngày làm việc lại -> Điều phối hoặc Quản lý đồng ý mới chuyển xe sang trạng thái Báo nghỉ",
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey.shade600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  height: 36,
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.blueGrey.shade800,
+                      side: BorderSide(color: Colors.blueGrey.shade300),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                    icon: const Icon(Icons.history, size: 16),
+                    label: Text(
+                      "Danh sách (${_restRequests.length})",
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onPressed: _showRestRequestsManagerDialog,
+                  ),
+                ),
+              ],
+            ),
+            const Divider(height: 20),
+            if (pendingList.isEmpty && approvedList.isEmpty)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade50,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.grey.shade200),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.check_circle_outline,
+                      size: 18,
+                      color: Colors.green.shade700,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        "Hiện không có yêu cầu Báo nghỉ nào đang chờ duyệt.",
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.grey.shade700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else
+              Column(
+                children: [
+                  ...pendingList.take(5).map((req) {
+                    final String plate =
+                        (req['plate_number'] ?? 'N/A').toString();
+                    final String driver =
+                        (req['resolved_driver_name'] ??
+                                req['driver_name'] ??
+                                'Tài xế')
+                            .toString();
+                    final String phone = (req['driver_phone'] ?? '').toString();
+                    final String startVn =
+                        (req['rest_start_date_vn'] ?? '').toString().isNotEmpty
+                            ? req['rest_start_date_vn'].toString()
+                            : _formatRestDateVn(req['rest_start_date']);
+                    final String returnVn =
+                        (req['return_work_date_vn'] ?? '').toString().isNotEmpty
+                            ? req['return_work_date_vn'].toString()
+                            : _formatRestDateVn(req['return_work_date']);
+                    final restDays = req['rest_days'];
+                    final String reason =
+                        (req['reason'] ?? '').toString().trim();
+
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.shade50.withValues(alpha: 0.55),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.orange.shade300),
+                      ),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.blueGrey.shade800,
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      plate,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    driver,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  if (phone.isNotEmpty)
+                                    Text(
+                                      "• $phone",
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.grey.shade700,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                "Nghỉ từ $startVn → Làm việc lại $returnVn${restDays != null ? ' ($restDays ngày)' : ''}",
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.deepOrange.shade900,
+                                ),
+                              ),
+                              if (reason.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  "Lý do: $reason",
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.grey.shade800,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                height: 34,
+                                child: OutlinedButton(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.red.shade700,
+                                    side: BorderSide(
+                                      color: Colors.red.shade300,
+                                    ),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ),
+                                  onPressed: () =>
+                                      _reviewRestRequestFromDashboard(
+                                    req,
+                                    approve: false,
+                                  ),
+                                  child: const Text(
+                                    "Từ chối",
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              SizedBox(
+                                height: 34,
+                                child: ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: Colors.green.shade700,
+                                    foregroundColor: Colors.white,
+                                    elevation: 0,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ),
+                                  icon: const Icon(
+                                    Icons.check_circle_outline,
+                                    size: 15,
+                                  ),
+                                  label: const Text(
+                                    "Đồng ý",
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                  onPressed: () =>
+                                      _reviewRestRequestFromDashboard(
+                                    req,
+                                    approve: true,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  ...approvedList.take(3).map((req) {
+                    final String plate =
+                        (req['plate_number'] ?? 'N/A').toString();
+                    final String driver =
+                        (req['resolved_driver_name'] ??
+                                req['driver_name'] ??
+                                'Tài xế')
+                            .toString();
+                    final String startVn =
+                        (req['rest_start_date_vn'] ?? '').toString().isNotEmpty
+                            ? req['rest_start_date_vn'].toString()
+                            : _formatRestDateVn(req['rest_start_date']);
+                    final String returnVn =
+                        (req['return_work_date_vn'] ?? '').toString().isNotEmpty
+                            ? req['return_work_date_vn'].toString()
+                            : _formatRestDateVn(req['return_work_date']);
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.teal.shade50.withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.teal.shade200),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.event_available_outlined,
+                            size: 18,
+                            color: Colors.teal.shade700,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              "Xe $plate ($driver) đang Báo nghỉ: $startVn → làm việc lại $returnVn",
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: Colors.teal.shade900,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showRestRequestsManagerDialog() {
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: const Text(
+          "Danh Sách Yêu Cầu Báo Nghỉ",
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+        content: SizedBox(
+          width: 560,
+          height: 420,
+          child: _restRequests.isEmpty
+              ? Center(
+                  child: Text(
+                    "Chưa có yêu cầu Báo nghỉ nào.",
+                    style: TextStyle(color: Colors.grey.shade600),
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: _restRequests.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (_, idx) {
+                    final raw = _restRequests[idx];
+                    if (raw is! Map) return const SizedBox.shrink();
+                    final req = Map<String, dynamic>.from(raw);
+                    final st = (req['status'] ?? 'pending')
+                        .toString()
+                        .toLowerCase();
+                    final plate = (req['plate_number'] ?? '').toString();
+                    final driver =
+                        (req['resolved_driver_name'] ??
+                                req['driver_name'] ??
+                                'Tài xế')
+                            .toString();
+                    final startVn =
+                        (req['rest_start_date_vn'] ?? '').toString().isNotEmpty
+                            ? req['rest_start_date_vn'].toString()
+                            : _formatRestDateVn(req['rest_start_date']);
+                    final returnVn =
+                        (req['return_work_date_vn'] ?? '').toString().isNotEmpty
+                            ? req['return_work_date_vn'].toString()
+                            : _formatRestDateVn(req['return_work_date']);
+                    final reason = (req['reason'] ?? '').toString().trim();
+                    final note = (req['review_note'] ?? '').toString().trim();
+                    final reviewer =
+                        (req['reviewed_by_name'] ?? '').toString().trim();
+
+                    String badge = 'Chờ duyệt';
+                    Color badgeCol = Colors.deepOrange.shade700;
+                    if (st == 'approved') {
+                      badge = 'Đã duyệt';
+                      badgeCol = Colors.teal.shade700;
+                    } else if (st == 'rejected') {
+                      badge = 'Từ chối';
+                      badgeCol = Colors.red.shade700;
+                    } else if (st == 'completed') {
+                      badge = 'Đã chạy lại';
+                      badgeCol = Colors.green.shade700;
+                    } else if (st == 'cancelled') {
+                      badge = 'Đã hủy';
+                      badgeCol = Colors.grey.shade700;
+                    }
+
+                    return Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade50,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.grey.shade300),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Text(
+                                '$plate • $driver',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              const Spacer(),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: badgeCol.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: badgeCol.withValues(alpha: 0.4),
+                                  ),
+                                ),
+                                child: Text(
+                                  badge,
+                                  style: TextStyle(
+                                    color: badgeCol,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Nghỉ: $startVn → Làm lại: $returnVn',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (reason.isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              'Lý do: $reason',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.grey.shade800,
+                              ),
+                            ),
+                          ],
+                          if (reviewer.isNotEmpty || note.isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              [
+                                if (reviewer.isNotEmpty) 'Xử lý: $reviewer',
+                                if (note.isNotEmpty) 'Ghi chú: $note',
+                              ].join(' • '),
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: Colors.grey.shade700,
+                              ),
+                            ),
+                          ],
+                          if (st == 'pending') ...[
+                            const SizedBox(height: 8),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                OutlinedButton(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.red.shade700,
+                                    side: BorderSide(
+                                      color: Colors.red.shade300,
+                                    ),
+                                    minimumSize: const Size(0, 32),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ),
+                                  onPressed: () {
+                                    Navigator.pop(dialogCtx);
+                                    _reviewRestRequestFromDashboard(
+                                      req,
+                                      approve: false,
+                                    );
+                                  },
+                                  child: const Text('Từ chối'),
+                                ),
+                                const SizedBox(width: 8),
+                                ElevatedButton(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: Colors.green.shade700,
+                                    foregroundColor: Colors.white,
+                                    elevation: 0,
+                                    minimumSize: const Size(0, 32),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ),
+                                  onPressed: () {
+                                    Navigator.pop(dialogCtx);
+                                    _reviewRestRequestFromDashboard(
+                                      req,
+                                      approve: true,
+                                    );
+                                  },
+                                  child: const Text('Đồng ý'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx),
+            child: const Text("Đóng"),
+          ),
+        ],
       ),
     );
   }

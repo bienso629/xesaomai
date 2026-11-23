@@ -30,6 +30,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
   List<dynamic> _gasStations = [];
   Map<String, dynamic>? _activeFuelRequest;
   Map<String, dynamic>? _latestFuelRequest;
+  Map<String, dynamic>? _activeRestRequest;
+  Map<String, dynamic>? _latestRestRequest;
   Timer? _gpsRefreshTimer;
 
   @override
@@ -156,8 +158,15 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
 
       Map<String, dynamic>? activeFuelReq;
       Map<String, dynamic>? latestFuelReq;
+      Map<String, dynamic>? activeRestReq;
+      Map<String, dynamic>? latestRestReq;
       if (selected.trim().isNotEmpty) {
-        final fuelInfo = await AdminService.fetchActiveFuelRequest(selected);
+        final reqResults = await Future.wait([
+          AdminService.fetchActiveFuelRequest(selected),
+          AdminService.fetchActiveRestRequest(selected),
+        ]);
+        final fuelInfo = reqResults[0];
+        final restInfo = reqResults[1];
         if (fuelInfo != null) {
           if (fuelInfo['active_request'] is Map) {
             activeFuelReq = Map<String, dynamic>.from(
@@ -170,6 +179,18 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
             );
           }
         }
+        if (restInfo != null) {
+          if (restInfo['active_request'] is Map) {
+            activeRestReq = Map<String, dynamic>.from(
+              restInfo['active_request'] as Map,
+            );
+          }
+          if (restInfo['latest_request'] is Map) {
+            latestRestReq = Map<String, dynamic>.from(
+              restInfo['latest_request'] as Map,
+            );
+          }
+        }
       }
       if (!mounted) return;
 
@@ -177,6 +198,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
         _gasStations = allGasStations;
         _activeFuelRequest = activeFuelReq;
         _latestFuelRequest = latestFuelReq;
+        _activeRestRequest = activeRestReq;
+        _latestRestRequest = latestRestReq;
         _isResting = isResting;
         _isBrokenDown = isBrokenDown;
         _isLoadingData = false;
@@ -203,7 +226,6 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
 
     return Scaffold(
       backgroundColor: Colors.grey.shade50,
-      bottomNavigationBar: _buildDriverActionFooter(context, state),
       body: CenterLoadingOverlay(
         isLoading: _isLoadingData || _isSendingRest || _isUpdatingBreakdown,
         message: (_isSendingRest || _isUpdatingBreakdown)
@@ -217,57 +239,66 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
           },
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.all(12.0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // 1. Mục Kiểm tra xe đầu ngày (5 ảnh): chỉ hiển thị khi Điều phối CHƯA duyệt xe
-                if (!isApproved) ...[
-                  _buildDailyInspectionStatusCard(context, state),
-                  const SizedBox(height: 12),
-                ] else if (hasBreakdownLock) ...[
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: Colors.red.shade50,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: Colors.red.shade300),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.lock_outline,
-                          color: Colors.red.shade700,
-                          size: 18,
-                        ),
-                        const SizedBox(width: 8),
-                        const Expanded(
-                          child: Text(
-                            "Xe đang ở trạng thái Báo hỏng. Khi đã khắc phục xong, hãy bấm nút 'Chạy lại' ở thanh dưới cùng để đổi lại trạng thái xe.",
-                            style: TextStyle(
-                              color: Colors.red,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
+            padding: const EdgeInsets.fromLTRB(12.0, 12.0, 12.0, 20.0),
+            child: SafeArea(
+              top: false,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // 1. Mục Kiểm tra xe đầu ngày (5 ảnh): chỉ hiển thị khi Điều phối CHƯA duyệt xe
+                  if (!isApproved) ...[
+                    _buildDailyInspectionStatusCard(context, state),
+                    const SizedBox(height: 8),
+                    // Danh sách 3 chức năng (Báo hỏng / Chạy lại, Báo nghỉ, Đổ dầu) 1 cột full width ngay dưới block Kiểm tra xe đầu ngày
+                    _buildDriverActionList(context, state),
+                    const SizedBox(height: 12),
+                  ] else if (hasBreakdownLock) ...[
+                    Container(
+                      margin: const EdgeInsets.symmetric(horizontal: 4),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.red.shade300),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.lock_outline,
+                            color: Colors.red.shade700,
+                            size: 18,
+                          ),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              "Xe đang ở trạng thái Báo hỏng. Khi đã khắc phục xong, hãy bấm mục 'Chạy lại' bên dưới để đổi lại trạng thái xe.",
+                              style: TextStyle(
+                                color: Colors.red,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                ],
+                    const SizedBox(height: 12),
+                  ],
 
-                // 2. Nghiệp vụ Đổ dầu, Mở Mã QR Cây dầu 1 lần & Nghiệm thu (hiển thị khi có đề xuất đang xử lý)
-                if (_activeFuelRequest != null) ...[
-                  _buildFuelRequestAndQrCard(context, state),
-                  const SizedBox(height: 12),
-                ],
+                  // 2. Nghiệp vụ Đổ dầu, Mở Mã QR Cây dầu 1 lần & Nghiệm thu (hiển thị khi có đề xuất đang xử lý)
+                  if (_activeFuelRequest != null) ...[
+                    _buildFuelRequestAndQrCard(context, state),
+                    const SizedBox(height: 12),
+                  ],
 
-                // 3. Khi Điều phối đã duyệt 5 ảnh đầu ngày mới hiển thị Lịch Trình Chuyến
-                if (isApproved) ...[
-                  _buildActiveScheduleMilestonesCard(context, state, isLocked),
+                  // 3. Khi Điều phối đã duyệt 5 ảnh đầu ngày mới hiển thị Lịch Trình Chuyến và danh sách chức năng bên dưới
+                  if (isApproved) ...[
+                    _buildActiveScheduleMilestonesCard(context, state, isLocked),
+                    const SizedBox(height: 8),
+                    _buildDriverActionList(context, state),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),
@@ -275,8 +306,37 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     );
   }
 
+  String _formatDateIso(DateTime dt) {
+    final y = dt.year.toString().padLeft(4, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
+  }
+
+  String _formatDateVn(DateTime dt) {
+    final d = dt.day.toString().padLeft(2, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    return '$d/$m/${dt.year}';
+  }
+
+  String _formatIsoDateStringVn(dynamic raw) {
+    final s = (raw ?? '').toString().trim();
+    if (s.isEmpty) return '--/--/----';
+    final parsed = DateTime.tryParse(s.length >= 10 ? s.substring(0, 10) : s);
+    if (parsed == null) return s;
+    return _formatDateVn(parsed);
+  }
+
+  DateTime? _parseIsoDateOnly(dynamic raw) {
+    final s = (raw ?? '').toString().trim();
+    if (s.isEmpty) return null;
+    final parsed = DateTime.tryParse(s.length >= 10 ? s.substring(0, 10) : s);
+    if (parsed == null) return null;
+    return DateTime(parsed.year, parsed.month, parsed.day);
+  }
+
   Future<void> _toggleVehicleRest() async {
-    final String plate = context.read<AppState>().selectedPlate;
+    final String plate = context.read<AppState>().selectedPlate.trim();
     if (plate.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -286,75 +346,444 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
       );
       return;
     }
-    final bool goingRest = !_isResting;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-        title: Text(
-          goingRest ? 'Xác nhận Báo nghỉ' : 'Trở lại hoạt động',
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-        ),
-        content: Text(
-          goingRest
-              ? 'Chuyển phương tiện $plate sang trạng thái "Tạm ngừng hoạt động"?'
-              : 'Kích hoạt lại phương tiện $plate trở lại hoạt động bình thường?',
-          style: const TextStyle(fontSize: 13.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Hủy'),
+
+    // Trường hợp xe đã được duyệt Báo nghỉ (_isResting == true): cho phép tài xế kích hoạt trở lại hoạt động
+    if (_isResting) {
+      final String approvedReturnVn = _activeRestRequest != null
+          ? _formatIsoDateStringVn(_activeRestRequest!['return_work_date'])
+          : '';
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+          title: const Text(
+            'Trở lại hoạt động',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
           ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: goingRest
-                  ? Colors.red.shade700
-                  : Colors.green.shade600,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(4),
+          content: Text(
+            approvedReturnVn.isNotEmpty && approvedReturnVn != '--/--/----'
+                ? 'Xe $plate đang nghỉ (dự kiến làm lại $approvedReturnVn). Kích hoạt phương tiện trở lại hoạt động bình thường?'
+                : 'Kích hoạt lại phương tiện $plate trở lại hoạt động bình thường?',
+            style: const TextStyle(fontSize: 13.5),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Hủy'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.green.shade600,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Kích hoạt'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+
+      setState(() => _isSendingRest = true);
+      final res = await AdminService.updateVehicle(plate, {'status': 'ready'});
+      if (!mounted) return;
+      setState(() => _isSendingRest = false);
+
+      if (res['success'] == true) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Đã kích hoạt lại $plate trở lại hoạt động'),
+            backgroundColor: Colors.green.shade600,
+          ),
+        );
+        setState(() => _isResting = false);
+        if (mounted) await _loadDriverData(silent: true);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              res['message']?.toString() ?? 'Cập nhật trạng thái thất bại',
+            ),
+            backgroundColor: Colors.red.shade700,
+          ),
+        );
+      }
+      return;
+    }
+
+    // Trường hợp tài xế bấm Báo nghỉ: mở hộp thoại chọn ngày nghỉ + ngày làm việc lại để gửi Điều phối / Quản lý duyệt
+    final Map<String, dynamic>? existingPending =
+        (_activeRestRequest != null &&
+                (_activeRestRequest!['status'] ?? '')
+                        .toString()
+                        .toLowerCase() ==
+                    'pending')
+            ? _activeRestRequest
+            : null;
+    await _showRestRequestDialog(plate, existingPending: existingPending);
+  }
+
+  Future<void> _showRestRequestDialog(
+    String plate, {
+    Map<String, dynamic>? existingPending,
+  }) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    DateTime startDate =
+        _parseIsoDateOnly(existingPending?['rest_start_date']) ?? today;
+    if (startDate.isBefore(today)) {
+      startDate = today;
+    }
+    DateTime returnDate =
+        _parseIsoDateOnly(existingPending?['return_work_date']) ??
+            startDate.add(const Duration(days: 1));
+    if (!returnDate.isAfter(startDate)) {
+      returnDate = startDate.add(const Duration(days: 1));
+    }
+
+    final reasonCtrl = TextEditingController(
+      text: (existingPending?['reason'] ?? '').toString(),
+    );
+    bool isSubmitting = false;
+    final int? pendingId = existingPending != null
+        ? int.tryParse((existingPending['id'] ?? '').toString())
+        : null;
+
+    final String? actionResult = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final int restDays = returnDate.difference(startDate).inDays;
+
+          Widget buildDateField({
+            required Key fieldKey,
+            required String label,
+            required DateTime value,
+            required VoidCallback onTap,
+          }) {
+            return InkWell(
+              key: fieldKey,
+              onTap: isSubmitting ? null : onTap,
+              borderRadius: BorderRadius.circular(4),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.grey.shade400),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.calendar_today_outlined,
+                      size: 18,
+                      color: Colors.blue.shade800,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.grey.shade700,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _formatDateVn(value),
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.black87,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Icon(
+                      Icons.edit_calendar_outlined,
+                      size: 18,
+                      color: Colors.blueGrey.shade600,
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          return AlertDialog(
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(4),
+            ),
+            title: Row(
+              children: [
+                Icon(
+                  Icons.event_busy_outlined,
+                  color: Colors.blue.shade800,
+                  size: 20,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    existingPending != null
+                        ? 'Yêu cầu Báo nghỉ (Đang chờ duyệt)'
+                        : 'Gửi yêu cầu Báo nghỉ',
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.shade50,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.blue.shade200),
+                    ),
+                    child: Text(
+                      'Phương tiện: $plate • Trạng thái Báo nghỉ chỉ có hiệu lực sau khi Điều phối hoặc Quản lý đồng ý duyệt.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Colors.blue.shade900,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  buildDateField(
+                    fieldKey: const ValueKey('rest_start_date_picker'),
+                    label: 'Ngày bắt đầu nghỉ *',
+                    value: startDate,
+                    onTap: () async {
+                      final picked = await showDatePicker(
+                        context: ctx,
+                        initialDate: startDate,
+                        firstDate: today,
+                        lastDate: today.add(const Duration(days: 180)),
+                        helpText: 'Chọn ngày bắt đầu nghỉ',
+                      );
+                      if (picked != null) {
+                        setDialogState(() {
+                          startDate = DateTime(
+                            picked.year,
+                            picked.month,
+                            picked.day,
+                          );
+                          if (!returnDate.isAfter(startDate)) {
+                            returnDate = startDate.add(const Duration(days: 1));
+                          }
+                        });
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  buildDateField(
+                    fieldKey: const ValueKey('rest_return_date_picker'),
+                    label: 'Ngày làm việc lại *',
+                    value: returnDate,
+                    onTap: () async {
+                      final minReturn = startDate.add(const Duration(days: 1));
+                      final picked = await showDatePicker(
+                        context: ctx,
+                        initialDate: returnDate.isBefore(minReturn)
+                            ? minReturn
+                            : returnDate,
+                        firstDate: minReturn,
+                        lastDate: today.add(const Duration(days: 365)),
+                        helpText: 'Chọn ngày làm việc lại',
+                      );
+                      if (picked != null) {
+                        setDialogState(() {
+                          returnDate = DateTime(
+                            picked.year,
+                            picked.month,
+                            picked.day,
+                          );
+                        });
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.grey.shade100,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.grey.shade300),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.schedule_outlined,
+                          size: 16,
+                          color: Colors.blueGrey.shade700,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Số ngày nghỉ dự kiến: $restDays ngày (${_formatDateVn(startDate)} → ${_formatDateVn(returnDate)})',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.blueGrey.shade900,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    key: const ValueKey('rest_reason_input'),
+                    controller: reasonCtrl,
+                    enabled: !isSubmitting,
+                    maxLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'Lý do báo nghỉ (không bắt buộc)',
+                      hintText: 'Nhập lý do nghỉ phép / việc cá nhân...',
+                    ),
+                  ),
+                ],
               ),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(goingRest ? 'Báo nghỉ' : 'Kích hoạt'),
-          ),
-        ],
+            actions: [
+              TextButton(
+                onPressed: isSubmitting
+                    ? null
+                    : () => Navigator.pop(dialogCtx, null),
+                child: const Text('Đóng'),
+              ),
+              if (pendingId != null)
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.red.shade700,
+                    side: BorderSide(color: Colors.red.shade300),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  onPressed: isSubmitting
+                      ? null
+                      : () async {
+                          setDialogState(() => isSubmitting = true);
+                          final res =
+                              await AdminService.cancelRestRequest(pendingId);
+                          if (!dialogCtx.mounted) return;
+                          setDialogState(() => isSubmitting = false);
+                          if (res['success'] == true) {
+                            Navigator.pop(dialogCtx, 'cancelled');
+                          } else {
+                            ScaffoldMessenger.of(dialogCtx).showSnackBar(
+                              SnackBar(
+                                backgroundColor: Colors.red.shade700,
+                                content: Text(
+                                  (res['message'] ?? 'Không thể hủy yêu cầu')
+                                      .toString(),
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                  child: const Text('Hủy yêu cầu'),
+                ),
+              ElevatedButton(
+                key: const ValueKey('rest_submit_button'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.blue.shade800,
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+                onPressed: isSubmitting
+                    ? null
+                    : () async {
+                        setDialogState(() => isSubmitting = true);
+                        final res = await AdminService.createRestRequest(
+                          plateNumber: plate,
+                          restStartDate: _formatDateIso(startDate),
+                          returnWorkDate: _formatDateIso(returnDate),
+                          reason: reasonCtrl.text.trim(),
+                        );
+                        if (!dialogCtx.mounted) return;
+                        setDialogState(() => isSubmitting = false);
+                        if (res['success'] == true) {
+                          Navigator.pop(dialogCtx, 'submitted');
+                        } else {
+                          ScaffoldMessenger.of(dialogCtx).showSnackBar(
+                            SnackBar(
+                              backgroundColor: Colors.red.shade700,
+                              content: Text(
+                                (res['message'] ??
+                                        'Không thể gửi yêu cầu Báo nghỉ')
+                                    .toString(),
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                child: Text(
+                  isSubmitting
+                      ? 'Đang gửi...'
+                      : (existingPending != null
+                          ? 'Cập nhật yêu cầu'
+                          : 'Gửi yêu cầu Báo nghỉ'),
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
-    if (confirmed != true || !mounted) return;
 
-    setState(() => _isSendingRest = true);
-    final res = await AdminService.updateVehicle(plate, {
-      'status': goingRest ? 'inactive' : 'ready',
-    });
-    if (!mounted) return;
-    setState(() => _isSendingRest = false);
+    reasonCtrl.dispose();
+    if (!mounted || actionResult == null) return;
 
-    if (res['success'] == true) {
+    if (actionResult == 'submitted') {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
+          backgroundColor: Colors.blue.shade800,
           content: Text(
-            goingRest
-                ? 'Đã chuyển $plate sang "Tạm ngừng hoạt động"'
-                : 'Đã kích hoạt lại $plate trở lại hoạt động',
+            'Đã gửi yêu cầu Báo nghỉ (${_formatDateVn(startDate)} → ${_formatDateVn(returnDate)}). Đang chờ Điều phối / Quản lý duyệt.',
           ),
-          backgroundColor: goingRest
-              ? Colors.red.shade700
-              : Colors.green.shade600,
         ),
       );
-      setState(() => _isResting = goingRest);
-      if (mounted) await _loadDriverData(silent: true);
-    } else {
+      await _loadDriverData(silent: true);
+    } else if (actionResult == 'cancelled') {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            res['message']?.toString() ?? 'Cập nhật trạng thái thất bại',
-          ),
-          backgroundColor: Colors.red.shade700,
+          backgroundColor: Colors.blueGrey.shade700,
+          content: const Text('Đã hủy yêu cầu Báo nghỉ đang chờ duyệt.'),
         ),
       );
+      await _loadDriverData(silent: true);
     }
   }
 
@@ -443,217 +872,311 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     }
   }
 
-  Widget _buildDriverActionFooter(BuildContext context, AppState state) {
+  Widget _buildDriverActionList(BuildContext context, AppState state) {
     final activeStatus = (_activeFuelRequest?['status'] ?? '')
         .toString()
         .toLowerCase();
     final bool isBroken = _isBrokenDown || state.isVehicleLockedByBreakdown();
 
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        border: Border(
-          top: BorderSide(color: Colors.grey.shade300, width: 1),
+    final bool fuelApproved =
+        activeStatus == 'approved' && _activeFuelRequest != null;
+    final bool fuelPending =
+        activeStatus == 'pending' && _activeFuelRequest != null;
+
+    final String restStatus = (_activeRestRequest?['status'] ?? '')
+        .toString()
+        .toLowerCase();
+    final bool restPending =
+        !_isResting && restStatus == 'pending' && _activeRestRequest != null;
+    final String latestRestStatus = (_latestRestRequest?['status'] ?? '')
+        .toString()
+        .toLowerCase();
+    final bool restRecentlyRejected =
+        !_isResting && !restPending && latestRestStatus == 'rejected';
+    final String activeRestStartVn = _activeRestRequest != null
+        ? _formatIsoDateStringVn(_activeRestRequest!['rest_start_date'])
+        : '';
+    final String activeRestReturnVn = _activeRestRequest != null
+        ? _formatIsoDateStringVn(_activeRestRequest!['return_work_date'])
+        : '';
+    final String rejectedNote =
+        (_latestRestRequest?['review_note'] ?? '').toString().trim();
+
+    String restSubtitle;
+    if (_isResting) {
+      restSubtitle = (activeRestStartVn.isNotEmpty &&
+              activeRestStartVn != '--/--/----')
+          ? 'Nghỉ $activeRestStartVn → làm lại $activeRestReturnVn • Bấm để trở lại hoạt động'
+          : 'Xe đang tạm ngừng • Bấm để trở lại hoạt động';
+    } else if (restPending) {
+      restSubtitle =
+          'Chờ duyệt: nghỉ $activeRestStartVn → làm lại $activeRestReturnVn • Bấm để xem/sửa';
+    } else if (restRecentlyRejected) {
+      restSubtitle = rejectedNote.isNotEmpty
+          ? 'Yêu cầu trước bị từ chối ($rejectedNote) • Bấm để gửi lại'
+          : 'Yêu cầu báo nghỉ trước bị từ chối • Bấm để gửi lại';
+    } else {
+      restSubtitle =
+          'Chọn ngày nghỉ & ngày làm việc lại gửi Điều phối/Quản lý duyệt';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 1. Báo hỏng -> sau khi Báo hỏng xong sẽ đổi thành Chạy lại
+        _buildDriverActionListItem(
+          key: const ValueKey('driver_action_breakdown'),
+          icon: isBroken
+              ? Icons.play_arrow_rounded
+              : Icons.report_problem_outlined,
+          iconColor: isBroken ? Colors.white : Colors.red.shade700,
+          iconBgColor: isBroken ? Colors.green.shade700 : Colors.red.shade50,
+          title: isBroken ? 'Chạy lại' : 'Báo hỏng',
+          subtitle: isBroken
+              ? 'Xe đang báo hỏng • Bấm để chuyển lại trạng thái sẵn sàng'
+              : 'Báo sự cố xe đột xuất kèm ảnh hiện trường',
+          titleColor: isBroken ? Colors.green.shade900 : Colors.red.shade800,
+          subtitleColor:
+              isBroken ? Colors.green.shade800 : Colors.grey.shade600,
+          backgroundColor: isBroken ? Colors.green.shade50 : Colors.white,
+          borderColor: isBroken ? Colors.green.shade400 : Colors.red.shade200,
+          borderWidth: isBroken ? 1.3 : 1.0,
+          statusBadgeText: isBroken ? 'Đang báo hỏng' : null,
+          statusBadgeBgColor: Colors.red.shade50,
+          statusBadgeBorderColor: Colors.red.shade300,
+          statusBadgeTextColor: Colors.red.shade800,
+          trailingColor:
+              isBroken ? Colors.green.shade700 : Colors.grey.shade500,
+          onTap: _isUpdatingBreakdown
+              ? null
+              : (isBroken
+                  ? _resumeVehicleFromBreakdown
+                  : () async {
+                      final reported = await showDialog<bool>(
+                        context: context,
+                        barrierDismissible: false,
+                        builder: (ctx) => const BreakdownDialog(),
+                      );
+                      if (reported == true && mounted) {
+                        setState(() {
+                          _isBrokenDown = true;
+                          _isResting = false;
+                        });
+                        await _loadDriverData(silent: true);
+                      }
+                    }),
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.05),
-            blurRadius: 6,
-            offset: const Offset(0, -2),
-          ),
-        ],
+        const SizedBox(height: 8),
+        // 2. Báo nghỉ / Chờ duyệt báo nghỉ / Đang nghỉ
+        _buildDriverActionListItem(
+          key: const ValueKey('driver_action_rest'),
+          icon: _isResting
+              ? Icons.play_circle_outline
+              : (restPending
+                  ? Icons.hourglass_top_rounded
+                  : Icons.nightlight_outlined),
+          iconColor: _isResting
+              ? Colors.green.shade800
+              : (restPending
+                  ? Colors.blue.shade800
+                  : Colors.blueGrey.shade700),
+          iconBgColor: _isResting
+              ? Colors.green.shade100
+              : (restPending ? Colors.blue.shade100 : Colors.blueGrey.shade50),
+          title: _isResting ? 'Đang nghỉ' : 'Báo nghỉ',
+          subtitle: restSubtitle,
+          titleColor: _isResting
+              ? Colors.green.shade900
+              : (restPending
+                  ? Colors.blue.shade900
+                  : Colors.blueGrey.shade900),
+          subtitleColor: _isResting
+              ? Colors.green.shade800
+              : (restPending
+                  ? Colors.blue.shade800
+                  : (restRecentlyRejected
+                      ? Colors.red.shade700
+                      : Colors.grey.shade600)),
+          backgroundColor: _isResting
+              ? Colors.green.shade50
+              : (restPending
+                  ? Colors.blue.shade50.withValues(alpha: 0.5)
+                  : Colors.white),
+          borderColor: _isResting
+              ? Colors.green.shade400
+              : (restPending
+                  ? Colors.blue.shade300
+                  : (restRecentlyRejected
+                      ? Colors.red.shade200
+                      : Colors.grey.shade300)),
+          borderWidth: (_isResting || restPending) ? 1.3 : 1.0,
+          statusBadgeText: _isResting
+              ? 'Đã duyệt nghỉ'
+              : (restPending
+                  ? 'Chờ duyệt'
+                  : (restRecentlyRejected ? 'Từ chối' : null)),
+          statusBadgeBgColor: _isResting
+              ? Colors.white
+              : (restPending ? Colors.blue.shade50 : Colors.red.shade50),
+          statusBadgeBorderColor: _isResting
+              ? Colors.green.shade400
+              : (restPending ? Colors.blue.shade300 : Colors.red.shade300),
+          statusBadgeTextColor: _isResting
+              ? Colors.green.shade800
+              : (restPending ? Colors.blue.shade800 : Colors.red.shade800),
+          trailingColor: _isResting
+              ? Colors.green.shade700
+              : (restPending ? Colors.blue.shade700 : Colors.grey.shade500),
+          onTap: _isSendingRest ? null : _toggleVehicleRest,
+        ),
+        const SizedBox(height: 8),
+        // 3. Đổ dầu (Đề xuất đổ dầu / Nghiệm thu sau đổ dầu)
+        _buildDriverActionListItem(
+          key: const ValueKey('driver_action_fuel'),
+          icon: Icons.local_gas_station,
+          iconColor: Colors.orange.shade800,
+          iconBgColor: Colors.orange.shade50,
+          title: 'Đổ dầu',
+          subtitle: fuelApproved
+              ? 'Đã duyệt mã QR • Bấm để chụp ảnh nghiệm thu sau đổ dầu'
+              : (fuelPending
+                  ? 'Đã gửi đề xuất đổ dầu • Đang chờ điều phối duyệt'
+                  : 'Gửi đề xuất cấp nhiên liệu và mở mã QR cây dầu'),
+          titleColor: Colors.grey.shade900,
+          subtitleColor: Colors.grey.shade600,
+          backgroundColor: Colors.white,
+          borderColor: fuelApproved
+              ? Colors.green.shade400
+              : (fuelPending ? Colors.blue.shade300 : Colors.orange.shade200),
+          borderWidth: fuelApproved ? 1.3 : 1.0,
+          statusBadgeText: fuelApproved
+              ? 'Đã duyệt'
+              : (fuelPending ? 'Chờ duyệt' : null),
+          statusBadgeBgColor:
+              fuelApproved ? Colors.green.shade50 : Colors.blue.shade50,
+          statusBadgeBorderColor:
+              fuelApproved ? Colors.green.shade400 : Colors.blue.shade300,
+          statusBadgeTextColor:
+              fuelApproved ? Colors.green.shade800 : Colors.blue.shade800,
+          trailingColor: Colors.grey.shade500,
+          onTap: () {
+            if (fuelApproved) {
+              _showCompleteFuelRequestDialog(
+                _activeFuelRequest!,
+                state,
+              );
+            } else {
+              _showCreateFuelRequestDialog(
+                state,
+                existingRequest: fuelPending ? _activeFuelRequest : null,
+              );
+            }
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDriverActionListItem({
+    Key? key,
+    required IconData icon,
+    required Color iconColor,
+    required Color iconBgColor,
+    required String title,
+    required String subtitle,
+    required Color titleColor,
+    required Color subtitleColor,
+    required Color backgroundColor,
+    required Color borderColor,
+    double borderWidth = 1.0,
+    String? statusBadgeText,
+    Color? statusBadgeBgColor,
+    Color? statusBadgeBorderColor,
+    Color? statusBadgeTextColor,
+    required Color trailingColor,
+    required VoidCallback? onTap,
+  }) {
+    return Card(
+      key: key,
+      elevation: 0,
+      margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 0),
+      color: backgroundColor,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(4),
+        side: BorderSide(color: borderColor, width: borderWidth),
       ),
-      child: SafeArea(
-        top: false,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(4),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           child: Row(
             children: [
-              // 1. Nút Báo hỏng -> sau khi Báo hỏng xong sẽ đổi thành nút Chạy lại
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: iconBgColor,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Icon(icon, color: iconColor, size: 20),
+              ),
+              const SizedBox(width: 12),
               Expanded(
-                child: SizedBox(
-                  height: 40,
-                  child: isBroken
-                      ? ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.green.shade700,
-                            foregroundColor: Colors.white,
-                            elevation: 0,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          onPressed: _isUpdatingBreakdown
-                              ? null
-                              : _resumeVehicleFromBreakdown,
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: const [
-                                Icon(Icons.play_arrow_rounded, size: 18),
-                                SizedBox(width: 4),
-                                Text(
-                                  'Chạy lại',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12.5,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      : OutlinedButton(
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: Colors.red.shade700,
-                            backgroundColor: Colors.red.shade50,
-                            side: BorderSide(color: Colors.red.shade400),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          onPressed: _isUpdatingBreakdown
-                              ? null
-                              : () async {
-                                  final reported = await showDialog<bool>(
-                                    context: context,
-                                    barrierDismissible: false,
-                                    builder: (ctx) => const BreakdownDialog(),
-                                  );
-                                  if (reported == true && mounted) {
-                                    setState(() {
-                                      _isBrokenDown = true;
-                                      _isResting = false;
-                                    });
-                                    await _loadDriverData(silent: true);
-                                  }
-                                },
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: const [
-                                Icon(Icons.report_problem_outlined, size: 16),
-                                SizedBox(width: 4),
-                                Text(
-                                  'Báo hỏng',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 12.5,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 14,
+                        color: titleColor,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: subtitleColor,
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 8),
-              // 2. Nút Báo nghỉ
-              Expanded(
-                child: SizedBox(
-                  height: 40,
-                  child: OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: _isResting
-                          ? Colors.green.shade800
-                          : Colors.blueGrey.shade800,
-                      backgroundColor: _isResting
-                          ? Colors.green.shade50
-                          : Colors.blueGrey.shade50,
-                      side: BorderSide(
-                        color: _isResting
-                            ? Colors.green.shade400
-                            : Colors.blueGrey.shade300,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              if (statusBadgeText != null) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statusBadgeBgColor,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                      color: statusBadgeBorderColor ?? Colors.transparent,
                     ),
-                    onPressed: _isSendingRest ? null : _toggleVehicleRest,
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            _isResting
-                                ? Icons.play_circle_outline
-                                : Icons.nightlight_outlined,
-                            size: 16,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            _isResting ? 'Đang nghỉ' : 'Báo nghỉ',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                        ],
-                      ),
+                  ),
+                  child: Text(
+                    statusBadgeText,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: statusBadgeTextColor,
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              // 3. Nút Đề xuất đổ dầu
-              Expanded(
-                child: SizedBox(
-                  height: 40,
-                  child: ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.orange.shade800,
-                      foregroundColor: Colors.white,
-                      elevation: 0,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onPressed: () {
-                      if (activeStatus == 'approved' &&
-                          _activeFuelRequest != null) {
-                        _showCompleteFuelRequestDialog(
-                          _activeFuelRequest!,
-                          state,
-                        );
-                      } else {
-                        _showCreateFuelRequestDialog(
-                          state,
-                          existingRequest: activeStatus == 'pending'
-                              ? _activeFuelRequest
-                              : null,
-                        );
-                      }
-                    },
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: const [
-                          Icon(Icons.local_gas_station, size: 16),
-                          SizedBox(width: 4),
-                          Text(
-                            'Đề xuất đổ dầu',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+              ],
+              const SizedBox(width: 6),
+              Icon(
+                Icons.chevron_right,
+                color: trailingColor,
+                size: 20,
               ),
             ],
           ),
@@ -751,7 +1274,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     const SizedBox(width: 8),
                     const Expanded(
                       child: Text(
-                        "Xe đang ở trạng thái Báo hỏng. Khi đã khắc phục xong, hãy bấm nút 'Chạy lại' ở thanh dưới cùng để đổi lại trạng thái xe.",
+                        "Xe đang ở trạng thái Báo hỏng. Khi đã khắc phục xong, hãy bấm mục 'Chạy lại' bên dưới để đổi lại trạng thái xe.",
                         style: TextStyle(color: Colors.red, fontSize: 12, fontWeight: FontWeight.w600),
                       ),
                     ),
@@ -1182,16 +1705,6 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     return '${ApiConfig.host}/$trimmed';
   }
 
-  String _formatOdoKm(double val) {
-    final s = val.round().toString();
-    final buf = StringBuffer();
-    for (int i = 0; i < s.length; i++) {
-      if (i > 0 && (s.length - i) % 3 == 0) buf.write('.');
-      buf.write(s[i]);
-    }
-    return buf.toString();
-  }
-
   Widget _buildAiTaploOcrStatusBox({
     required String photoUrl,
     required bool isScanning,
@@ -1207,7 +1720,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     if (isScanning) {
       return Container(
         width: double.infinity,
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
           color: Colors.blue.shade50,
           borderRadius: BorderRadius.circular(4),
@@ -1216,8 +1729,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
         child: Row(
           children: [
             SizedBox(
-              width: 16,
-              height: 16,
+              width: 15,
+              height: 15,
               child: CircularProgressIndicator(
                 strokeWidth: 2,
                 color: Colors.blue.shade800,
@@ -1226,8 +1739,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
             const SizedBox(width: 10),
             const Expanded(
               child: Text(
-                'Đang xử lý ảnh Đồng hồ Taplo...',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                'Đang tự động đọc số km từ ảnh (có thể nhập tay bên dưới)...',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
               ),
             ),
           ],
@@ -1236,46 +1749,22 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     }
 
     if (aiOdoKm != null && aiOdoKm > 0) {
+      if (aiAnomalyNote.isEmpty) return const SizedBox.shrink();
       return Container(
         width: double.infinity,
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
-          color: Colors.blue.shade50,
+          color: Colors.amber.shade50,
           borderRadius: BorderRadius.circular(4),
-          border: Border.all(color: Colors.blue.shade300),
+          border: Border.all(color: Colors.amber.shade300),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              titleLabel,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: Colors.blueGrey.shade800,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              '${_formatOdoKm(aiOdoKm)} km',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
-                color: Colors.blue.shade900,
-              ),
-            ),
-            if (aiAnomalyNote.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Lưu ý: $aiAnomalyNote',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: Colors.orange.shade900,
-                ),
-              ),
-            ],
-          ],
+        child: Text(
+          'Lưu ý: $aiAnomalyNote',
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            color: Colors.orange.shade900,
+          ),
         ),
       );
     }
@@ -1283,40 +1772,39 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     if (photoUrl.isNotEmpty) {
       return Container(
         width: double.infinity,
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
-          color: Colors.red.shade50,
+          color: Colors.amber.shade50,
           borderRadius: BorderRadius.circular(4),
-          border: Border.all(color: Colors.red.shade300),
+          border: Border.all(color: Colors.amber.shade300),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        child: Row(
           children: [
-            Text(
-              aiErrorText.isNotEmpty
-                  ? aiErrorText
-                  : 'Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại rõ nét hơn.',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: Colors.red.shade900,
+            Expanded(
+              child: Text(
+                aiErrorText.isNotEmpty
+                    ? aiErrorText
+                    : 'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới hoặc chụp lại.',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Colors.amber.shade900,
+                ),
               ),
             ),
-            const SizedBox(height: 6),
-            OutlinedButton.icon(
+            const SizedBox(width: 8),
+            OutlinedButton(
               style: OutlinedButton.styleFrom(
                 foregroundColor: Colors.blue.shade800,
                 side: BorderSide(color: Colors.blue.shade300),
-                minimumSize: const Size(0, 30),
+                minimumSize: const Size(0, 28),
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(4),
                 ),
               ),
               onPressed: onRetryAi,
-              icon: const Icon(Icons.refresh, size: 14),
-              label: const Text('Thử lại', style: TextStyle(fontSize: 11.5)),
+              child: const Text('Đọc lại', style: TextStyle(fontSize: 11.5)),
             ),
           ],
         ),
@@ -1967,6 +2455,18 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     );
     String taploPhotoUrl =
         (existingRequest?['before_taplo_photo_url'] ?? '').toString();
+    final rawExistingOdo =
+        existingRequest?['before_odo_km'] ??
+        existingRequest?['ai_before_odo_km'];
+    final double? parsedExistingOdo = rawExistingOdo is num
+        ? rawExistingOdo.toDouble()
+        : double.tryParse('${rawExistingOdo ?? ''}');
+    final beforeOdoCtrl = TextEditingController(
+      text: (parsedExistingOdo != null && parsedExistingOdo > 0)
+          ? parsedExistingOdo.round().toString()
+          : '',
+    );
+    bool userEditedBeforeOdo = beforeOdoCtrl.text.trim().isNotEmpty;
     final rawExistingAiOdo = existingRequest?['ai_before_odo_km'];
     final double? parsedExistingAiOdo = rawExistingAiOdo is num
         ? rawExistingAiOdo.toDouble()
@@ -1990,6 +2490,17 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     bool isSubmitting = false;
     bool autoScanTriggered = false;
     String errorText = '';
+
+    double? parseBeforeOdoInput() {
+      final cleaned = beforeOdoCtrl.text
+          .trim()
+          .replaceAll(' ', '')
+          .replaceAll('.', '')
+          .replaceAll(',', '');
+      if (cleaned.isEmpty) return null;
+      final v = double.tryParse(cleaned);
+      return (v != null && v > 0) ? v : null;
+    }
 
     await showDialog(
       context: context,
@@ -2035,18 +2546,21 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                 aiRawText = '${res['raw_text'] ?? ''}'.trim();
                 aiSummary = '${res['summary'] ?? ''}'.trim();
                 aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
+                if (readable &&
+                    (!userEditedBeforeOdo ||
+                        beforeOdoCtrl.text.trim().isEmpty)) {
+                  beforeOdoCtrl.text = parsedOdo.round().toString();
+                }
                 aiErrorText = readable
                     ? ''
-                    : (aiAnomalyNote.isNotEmpty
-                        ? aiAnomalyNote
-                        : 'Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại rõ nét hơn.');
+                    : 'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới hoặc chụp lại.';
               });
             } else {
               setDialogState(() {
                 isScanningAi = false;
                 aiBeforeOdoKm = null;
                 aiErrorText =
-                    '${res['message'] ?? 'Không thể xử lý ảnh Đồng hồ Taplo lúc này. Vui lòng thử lại.'}';
+                    'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới.';
               });
             }
           }
@@ -2072,6 +2586,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                 isUploadingPhoto = false;
                 taploPhotoUrl = uploaded;
                 aiBeforeOdoKm = null;
+                userEditedBeforeOdo = false;
                 aiRawText = '';
                 aiSummary = '';
                 aiAnomalyNote = '';
@@ -2087,13 +2602,14 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
             }
           }
 
+          final double? effectiveBeforeOdo =
+              parseBeforeOdoInput() ?? aiBeforeOdoKm;
           final bool canSubmitFuelReq =
               !isSubmitting &&
               !isUploadingPhoto &&
-              !isScanningAi &&
               taploPhotoUrl.trim().isNotEmpty &&
-              aiBeforeOdoKm != null &&
-              aiBeforeOdoKm! > 0;
+              effectiveBeforeOdo != null &&
+              effectiveBeforeOdo > 0;
 
           return Dialog(
             backgroundColor: Colors.white,
@@ -2296,8 +2812,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                               isUploadingPhoto
                                   ? 'Đang tải ảnh...'
                                   : (taploPhotoUrl.isEmpty
-                                      ? 'Chụp Camera Taplo'
-                                      : 'Chụp lại Camera Taplo'),
+                                      ? 'Chụp Taplo'
+                                      : 'Chụp lại Taplo'),
                               style: const TextStyle(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.bold,
@@ -2314,7 +2830,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                   if (isScanningAi ||
                       taploPhotoUrl.isNotEmpty ||
                       aiBeforeOdoKm != null) ...[
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 10),
                     _buildAiTaploOcrStatusBox(
                       photoUrl: taploPhotoUrl,
                       isScanning: isScanningAi,
@@ -2328,6 +2844,25 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                       titleLabel: 'Số Km Đồng hồ Taplo (ODO):',
                     ),
                   ],
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: beforeOdoCtrl,
+                    keyboardType: TextInputType.number,
+                    onChanged: (_) {
+                      setDialogState(() {
+                        userEditedBeforeOdo = true;
+                      });
+                    },
+                    decoration: InputDecoration(
+                      labelText: 'Số km đồng hồ Taplo hiện tại (ODO) *',
+                      hintText: 'Nhập số km hiển thị trên đồng hồ',
+                      prefixIcon: const Icon(Icons.speed_outlined, size: 18),
+                      suffixText: 'km',
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                  ),
                   const SizedBox(height: 12),
                   TextField(
                     controller: noteCtrl,
@@ -2412,12 +2947,14 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                           onPressed: !canSubmitFuelReq
                               ? null
                               : () async {
+                                  final double? submitOdo =
+                                      parseBeforeOdoInput() ?? aiBeforeOdoKm;
                                   if (taploPhotoUrl.trim().isEmpty ||
-                                      aiBeforeOdoKm == null ||
-                                      aiBeforeOdoKm! <= 0) {
+                                      submitOdo == null ||
+                                      submitOdo <= 0) {
                                     setDialogState(() {
                                       errorText =
-                                          'Vui lòng chụp ảnh Đồng hồ taplo rõ số km trước khi gửi đề xuất!';
+                                          'Vui lòng chụp ảnh Đồng hồ taplo và nhập số km ODO hợp lệ trước khi gửi đề xuất!';
                                     });
                                     return;
                                   }
@@ -2429,7 +2966,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                                       await AdminService.createFuelRequest(
                                         plateNumber: plate,
                                         beforeTaploPhotoUrl: taploPhotoUrl,
-                                        beforeOdoKm: aiBeforeOdoKm,
+                                        beforeOdoKm: submitOdo,
                                         gasStationId: selectedStationId,
                                         orderId: state.currentTrip?.orderId,
                                         orderCode: state.currentTrip?.orderCode,
@@ -2470,6 +3007,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
         },
       ),
     );
+    beforeOdoCtrl.dispose();
+    noteCtrl.dispose();
   }
 
   Future<void> _showCompleteFuelRequestDialog(
@@ -2481,8 +3020,10 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     final String plate = (activeReq['plate_number'] ?? state.selectedPlate)
         .toString();
 
+    final afterOdoCtrl = TextEditingController();
     final litersCtrl = TextEditingController();
     final noteCtrl = TextEditingController();
+    bool userEditedAfterOdo = false;
     String afterTaploUrl = '';
     String receiptPhotoUrl = '';
     double? aiAfterOdoKm;
@@ -2496,6 +3037,17 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     bool isUploadingReceipt = false;
     bool isSubmitting = false;
     String errorText = '';
+
+    double? parseAfterOdoInput() {
+      final cleaned = afterOdoCtrl.text
+          .trim()
+          .replaceAll(' ', '')
+          .replaceAll('.', '')
+          .replaceAll(',', '');
+      if (cleaned.isEmpty) return null;
+      final v = double.tryParse(cleaned);
+      return (v != null && v > 0) ? v : null;
+    }
 
     await showDialog(
       context: context,
@@ -2541,18 +3093,20 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                 aiRawText = '${res['raw_text'] ?? ''}'.trim();
                 aiSummary = '${res['summary'] ?? ''}'.trim();
                 aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
+                if (readable &&
+                    (!userEditedAfterOdo || afterOdoCtrl.text.trim().isEmpty)) {
+                  afterOdoCtrl.text = parsedOdo.round().toString();
+                }
                 aiErrorText = readable
                     ? ''
-                    : (aiAnomalyNote.isNotEmpty
-                        ? aiAnomalyNote
-                        : 'Ảnh Đồng hồ Taplo sau khi đổ chưa rõ số km. Vui lòng chụp lại rõ nét hơn.');
+                    : 'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới hoặc chụp lại.';
               });
             } else {
               setDialogState(() {
                 isScanningAi = false;
                 aiAfterOdoKm = null;
                 aiErrorText =
-                    '${res['message'] ?? 'Không thể xử lý ảnh Đồng hồ Taplo lúc này. Vui lòng thử lại.'}';
+                    'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới.';
               });
             }
           }
@@ -2574,6 +3128,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                   isUploadingTaplo = false;
                   afterTaploUrl = uploaded;
                   aiAfterOdoKm = null;
+                  userEditedAfterOdo = false;
                   aiRawText = '';
                   aiSummary = '';
                   aiAnomalyNote = '';
@@ -2597,14 +3152,15 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
             }
           }
 
+          final double? effectiveAfterOdo =
+              parseAfterOdoInput() ?? aiAfterOdoKm;
           final bool canCompleteFuel =
               !isSubmitting &&
               !isUploadingTaplo &&
-              !isScanningAi &&
               !isUploadingReceipt &&
               afterTaploUrl.isNotEmpty &&
-              aiAfterOdoKm != null &&
-              aiAfterOdoKm! > 0 &&
+              effectiveAfterOdo != null &&
+              effectiveAfterOdo > 0 &&
               receiptPhotoUrl.isNotEmpty;
 
           return Dialog(
@@ -2676,8 +3232,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                       borderRadius: BorderRadius.circular(4),
                       border: Border.all(
                         color: (afterTaploUrl.isNotEmpty &&
-                                aiAfterOdoKm != null &&
-                                aiAfterOdoKm! > 0)
+                                effectiveAfterOdo != null &&
+                                effectiveAfterOdo > 0)
                             ? Colors.green.shade400
                             : Colors.grey.shade300,
                       ),
@@ -2689,13 +3245,13 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                           children: [
                             Icon(
                               (afterTaploUrl.isNotEmpty &&
-                                      aiAfterOdoKm != null &&
-                                      aiAfterOdoKm! > 0)
+                                      effectiveAfterOdo != null &&
+                                      effectiveAfterOdo > 0)
                                   ? Icons.check_circle
                                   : Icons.speed_outlined,
                               color: (afterTaploUrl.isNotEmpty &&
-                                      aiAfterOdoKm != null &&
-                                      aiAfterOdoKm! > 0)
+                                      effectiveAfterOdo != null &&
+                                      effectiveAfterOdo > 0)
                                   ? Colors.green.shade700
                                   : Colors.orange.shade800,
                               size: 20,
@@ -2780,6 +3336,28 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                             titleLabel: 'Số Km Taplo sau khi đổ:',
                           ),
                         ],
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: afterOdoCtrl,
+                          keyboardType: TextInputType.number,
+                          onChanged: (_) {
+                            setDialogState(() {
+                              userEditedAfterOdo = true;
+                            });
+                          },
+                          decoration: InputDecoration(
+                            labelText: 'Số km đồng hồ Taplo sau khi đổ (ODO) *',
+                            hintText: 'Nhập số km hiển thị trên đồng hồ',
+                            prefixIcon: const Icon(
+                              Icons.speed_outlined,
+                              size: 18,
+                            ),
+                            suffixText: 'km',
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -2951,13 +3529,15 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                           onPressed: !canCompleteFuel
                               ? null
                               : () async {
+                                  final double? submitAfterOdo =
+                                      parseAfterOdoInput() ?? aiAfterOdoKm;
                                   if (afterTaploUrl.isEmpty ||
-                                      aiAfterOdoKm == null ||
-                                      aiAfterOdoKm! <= 0 ||
+                                      submitAfterOdo == null ||
+                                      submitAfterOdo <= 0 ||
                                       receiptPhotoUrl.isEmpty) {
                                     setDialogState(() {
                                       errorText =
-                                          'Bắt buộc chụp đủ 02 ảnh (Đồng hồ taplo rõ số km sau khi đổ + Phiếu nhận dầu)!';
+                                          'Bắt buộc chụp đủ 02 ảnh (Đồng hồ taplo + Phiếu nhận dầu) và nhập số km ODO sau khi đổ hợp lệ!';
                                     });
                                     return;
                                   }
@@ -2974,7 +3554,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                                         reqId,
                                         afterTaploPhotoUrl: afterTaploUrl,
                                         fuelReceiptPhotoUrl: receiptPhotoUrl,
-                                        afterOdoKm: aiAfterOdoKm,
+                                        afterOdoKm: submitAfterOdo,
                                         litersFilled: double.tryParse(
                                           litersCtrl.text
                                               .trim()
@@ -3017,5 +3597,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
         },
       ),
     );
+    afterOdoCtrl.dispose();
+    litersCtrl.dispose();
+    noteCtrl.dispose();
   }
 }

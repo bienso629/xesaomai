@@ -304,6 +304,8 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
         ? _capturedPhotos.last.imagePath
         : '';
 
+    final TextEditingController kmCtrl = TextEditingController();
+    bool userEditedKm = false;
     bool started = false;
     bool isScanning = true;
     String uploadedTaploUrl = '';
@@ -312,6 +314,17 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
     bool aiAnomaly = false;
     String aiAnomalyNote = '';
     String aiErrorText = '';
+
+    double? parseManualKm() {
+      final cleaned = kmCtrl.text
+          .trim()
+          .replaceAll(' ', '')
+          .replaceAll('.', '')
+          .replaceAll(',', '');
+      if (cleaned.isEmpty) return null;
+      final val = double.tryParse(cleaned);
+      return (val != null && val > 0) ? val : null;
+    }
 
     showDialog(
       context: context,
@@ -338,8 +351,6 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                 });
               }
               try {
-                // Tải ảnh Taplo lên máy chủ trước để AI đọc trực tiếp trên tệp ảnh lưu trữ
-                // và gắn khóa xác thực ODO với đúng ảnh bước 5/5 khi gửi phiếu kiểm tra.
                 if (uploadedTaploUrl.isEmpty) {
                   final upRes = await AdminService.uploadImage(taploPath);
                   if (!dialogCtx.mounted) return;
@@ -351,7 +362,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                       isScanning = false;
                       aiOdoKm = null;
                       aiErrorText =
-                          'Không thể tải ảnh Taplo lên máy chủ (${upRes['message'] ?? 'lỗi mạng'}). Vui lòng bấm Thử lại hoặc Chụp lại Taplo.';
+                          'Chưa nhận diện tự động được lúc này. Bạn có thể tự nhập số km bên dưới.';
                     });
                     return;
                   }
@@ -387,10 +398,13 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                     aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
                     if (readable) {
                       aiErrorText = '';
+                      if (!userEditedKm || kmCtrl.text.trim().isEmpty) {
+                        kmCtrl.text = parsedOdo.round().toString();
+                      }
                     } else {
                       aiErrorText = aiAnomalyNote.isNotEmpty
-                          ? aiAnomalyNote
-                          : 'Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại ảnh rõ nét, không bị lóa.';
+                          ? '$aiAnomalyNote Bạn có thể tự nhập số km bên dưới.'
+                          : 'Chưa nhận diện rõ số km từ ảnh. Bạn có thể tự nhập tay hoặc chụp lại Taplo.';
                     }
                   });
                 } else {
@@ -398,15 +412,16 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                     isScanning = false;
                     aiOdoKm = null;
                     aiErrorText =
-                        '${res['message'] ?? 'Không thể kiểm tra ảnh Đồng hồ Taplo lúc này. Vui lòng thử lại.'}';
+                        'Chưa nhận diện tự động được số km. Bạn có thể tự nhập tay bên dưới.';
                   });
                 }
-              } catch (e) {
+              } catch (_) {
                 if (!dialogCtx.mounted) return;
                 setDialogState(() {
                   isScanning = false;
                   aiOdoKm = null;
-                  aiErrorText = 'Lỗi xử lý ảnh Taplo: $e';
+                  aiErrorText =
+                      'Chưa nhận diện tự động được số km. Bạn có thể tự nhập tay bên dưới.';
                 });
               }
             }
@@ -416,12 +431,9 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
               WidgetsBinding.instance.addPostFrameCallback((_) => runAiOcr());
             }
 
-            final double? effectiveKm = aiOdoKm;
-            final bool canComplete =
-                !isScanning &&
-                effectiveKm != null &&
-                effectiveKm > 0 &&
-                uploadedTaploUrl.isNotEmpty;
+            final double? manualKm = parseManualKm();
+            final double? effectiveKm = manualKm ?? aiOdoKm;
+            final bool canComplete = effectiveKm != null && effectiveKm > 0;
             final double? diffFromPrev =
                 (effectiveKm != null && previousKm != null)
                 ? (effectiveKm - previousKm!)
@@ -468,10 +480,33 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                           fit: BoxFit.cover,
                         ),
                       ),
+                    TextField(
+                      key: const ValueKey('taplo_odo_manual_input'),
+                      controller: kmCtrl,
+                      keyboardType: TextInputType.number,
+                      onChanged: (_) {
+                        setDialogState(() {
+                          userEditedKm = true;
+                        });
+                      },
+                      decoration: InputDecoration(
+                        labelText: "Số km đồng hồ Taplo (ODO) *",
+                        hintText: "Nhập số km hiển thị trên đồng hồ",
+                        prefixIcon: const Icon(Icons.speed_outlined, size: 18),
+                        suffixText: "km",
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     if (isScanning)
                       Container(
                         width: double.infinity,
-                        padding: const EdgeInsets.all(14),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
                         decoration: BoxDecoration(
                           color: Colors.blue.shade50,
                           borderRadius: BorderRadius.circular(4),
@@ -480,105 +515,70 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                         child: Row(
                           children: [
                             SizedBox(
-                              width: 20,
-                              height: 20,
+                              width: 15,
+                              height: 15,
                               child: CircularProgressIndicator(
-                                strokeWidth: 2.5,
+                                strokeWidth: 2,
                                 color: Colors.blue.shade800,
                               ),
                             ),
-                            const SizedBox(width: 12),
+                            const SizedBox(width: 10),
                             const Expanded(
                               child: Text(
-                                "Đang kiểm tra ảnh đồng hồ Taplo...",
+                                "Đang tự động đọc số km từ ảnh (bạn có thể nhập tay ngay)...",
                                 style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
                                 ),
                               ),
                             ),
                           ],
                         ),
                       )
-                    else if (aiOdoKm != null) ...[
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: Colors.blue.shade50,
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(color: Colors.blue.shade300),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              "Số km đồng hồ Taplo (ODO):",
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.blueGrey.shade800,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              "${_formatKm(aiOdoKm!)} km",
-                              style: TextStyle(
-                                fontSize: 24,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.blue.shade900,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ] else ...[
+                    else if (aiOdoKm == null && aiErrorText.isNotEmpty)
                       Container(
                         width: double.infinity,
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: Colors.red.shade50,
+                          color: Colors.amber.shade50,
                           borderRadius: BorderRadius.circular(4),
-                          border: Border.all(color: Colors.red.shade300),
+                          border: Border.all(color: Colors.amber.shade300),
                         ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
-                            Text(
-                              aiErrorText.isNotEmpty
-                                  ? aiErrorText
-                                  : "Ảnh Đồng hồ Taplo chưa rõ số km. Vui lòng chụp lại rõ nét hơn.",
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.red.shade900,
+                            Expanded(
+                              child: Text(
+                                aiErrorText,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.amber.shade900,
+                                ),
                               ),
                             ),
-                            const SizedBox(height: 8),
-                            OutlinedButton.icon(
+                            const SizedBox(width: 8),
+                            OutlinedButton(
                               style: OutlinedButton.styleFrom(
                                 foregroundColor: Colors.blue.shade800,
                                 side: BorderSide(color: Colors.blue.shade300),
-                                minimumSize: const Size(0, 32),
+                                minimumSize: const Size(0, 30),
                                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                 padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
+                                  horizontal: 8,
                                 ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                               ),
                               onPressed: runAiOcr,
-                              icon: const Icon(Icons.refresh, size: 15),
-                              label: const Text(
-                                "Thử lại",
-                                style: TextStyle(fontSize: 12),
+                              child: const Text(
+                                "Đọc lại",
+                                style: TextStyle(fontSize: 11.5),
                               ),
                             ),
                           ],
                         ),
                       ),
-                    ],
                     if (!isScanning && previousKm != null) ...[
                       const SizedBox(height: 10),
                       Container(
@@ -641,18 +641,16 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                       borderRadius: BorderRadius.circular(4),
                     ),
                   ),
-                  onPressed: isScanning
-                      ? null
-                      : () {
-                          // Xóa ảnh bước 5 vừa chụp để tài xế chụp lại ngay đồng hồ Taplo
-                          if (_capturedPhotos.length >= 5) {
-                            _capturedPhotos.removeLast();
-                          }
-                          Navigator.of(ctx).pop();
-                          if (mounted) {
-                            setState(() => _currentStepIndex = 4);
-                          }
-                        },
+                  onPressed: () {
+                    // Xóa ảnh bước 5 vừa chụp để tài xế chụp lại ngay đồng hồ Taplo
+                    if (_capturedPhotos.length >= 5) {
+                      _capturedPhotos.removeLast();
+                    }
+                    Navigator.of(ctx).pop();
+                    if (mounted) {
+                      setState(() => _currentStepIndex = 4);
+                    }
+                  },
                   icon: const Icon(Icons.camera_alt_outlined, size: 16),
                   label: const Text("Chụp lại Taplo"),
                 ),
@@ -669,6 +667,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                       ? null
                       : () async {
                           final double finalKm = effectiveKm;
+                          final double ocrKmVal = aiOdoKm ?? finalKm;
                           final bool kmFlagged = isNegativeDiff || aiAnomaly;
                           final rootNavigator = Navigator.of(context);
                           final messenger = ScaffoldMessenger.of(context);
@@ -689,7 +688,6 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
 
                           final List<String> serverUrls = [];
                           for (int i = 0; i < _capturedPhotos.length; i++) {
-                            // Ảnh bước 5 (Taplo) đã được tải lên & AI OCR xác thực trước đó -> tái sử dụng URL chính xác
                             if (i == 4 && uploadedTaploUrl.isNotEmpty) {
                               serverUrls.add(uploadedTaploUrl);
                               continue;
@@ -740,7 +738,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                             gpsLng: _capturedPhotos.last.longitude,
                             gpsAccuracy: _capturedPhotos.last.accuracy,
                             deviceId: "DEV-ANDROID-DRIVER",
-                            kmOcr: finalKm,
+                            kmOcr: ocrKmVal,
                             kmConfirmed: finalKm,
                             photoGps: [
                               for (int i = 0; i < _capturedPhotos.length; i++)
@@ -767,7 +765,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                                 SnackBar(
                                   backgroundColor: Colors.red.shade700,
                                   content: Text(
-                                    '${submitRes['message'] ?? 'Không thể gửi phiếu kiểm tra 5 ảnh. Vui lòng chụp lại Taplo và thử lại.'}',
+                                    '${submitRes['message'] ?? 'Không thể gửi phiếu kiểm tra 5 ảnh. Vui lòng kiểm tra lại và thử lại.'}',
                                   ),
                                 ),
                               );
@@ -781,7 +779,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
 
                           state.completeDailyInspection(
                             photos: _capturedPhotos,
-                            ocrKm: finalKm,
+                            ocrKm: ocrKmVal,
                             confirmedKm: finalKm,
                             isKmFlagged: kmFlagged,
                           );
@@ -811,7 +809,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
           },
         );
       },
-    );
+    ).whenComplete(kmCtrl.dispose);
   }
 
   Widget _buildCameraPreview() {

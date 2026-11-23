@@ -971,6 +971,165 @@ class AdminService {
     }
   }
 
+  // ============ YÊU CẦU BÁO NGHỈ TÀI XẾ (CHỜ ĐIỀU PHỐI / QUẢN LÝ DUYỆT) ============
+
+  /// Lấy danh sách yêu cầu Báo nghỉ (Điều phối / Quản lý xem tất cả; Tài xế xem của mình)
+  static Future<List<dynamic>> fetchRestRequests({
+    String? status,
+    String? plateNumber,
+    int? driverId,
+    int limit = 80,
+  }) async {
+    try {
+      final params = <String, String>{'limit': '$limit'};
+      if (status != null && status.trim().isNotEmpty && status != 'ALL') {
+        params['status_filter'] = status.trim();
+      }
+      if (plateNumber != null && plateNumber.trim().isNotEmpty) {
+        params['plate_number'] = plateNumber.trim();
+      }
+      if (driverId != null) {
+        params['driver_id'] = '$driverId';
+      }
+      final uri = Uri.parse(
+        '$baseUrl/rest-requests',
+      ).replace(queryParameters: params);
+      final res = await http
+          .get(uri, headers: await _headers())
+          .timeout(const Duration(seconds: 8));
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  /// Lấy yêu cầu Báo nghỉ đang hiệu lực (pending / approved) và yêu cầu gần nhất của phương tiện
+  static Future<Map<String, dynamic>?> fetchActiveRestRequest(
+    String plateNumber,
+  ) async {
+    try {
+      final encoded = Uri.encodeComponent(plateNumber.trim());
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/rest-requests/active/$encoded'),
+            headers: await _headers(),
+          )
+          .timeout(const Duration(seconds: 8));
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Tài xế gửi yêu cầu Báo nghỉ (chọn ngày bắt đầu nghỉ và ngày làm việc lại)
+  static Future<Map<String, dynamic>> createRestRequest({
+    required String plateNumber,
+    required String restStartDate,
+    required String returnWorkDate,
+    String? reason,
+  }) async {
+    try {
+      final body = jsonEncode({
+        'plate_number': plateNumber.trim(),
+        'rest_start_date': restStartDate.trim(),
+        'return_work_date': returnWorkDate.trim(),
+        if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+      });
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/rest-requests'),
+            headers: await _headers(),
+            body: body,
+          )
+          .timeout(const Duration(seconds: 10));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        return {'success': true, 'data': decoded};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message':
+            detail?.toString() ??
+            'Không thể gửi yêu cầu Báo nghỉ (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối API: $e'};
+    }
+  }
+
+  /// Điều phối / Quản lý đồng ý duyệt hoặc từ chối yêu cầu Báo nghỉ
+  static Future<Map<String, dynamic>> reviewRestRequest(
+    int requestId, {
+    required String action,
+    String? note,
+  }) async {
+    try {
+      final body = jsonEncode({
+        'action': action,
+        if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+      });
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/rest-requests/$requestId/review'),
+            headers: await _headers(),
+            body: body,
+          )
+          .timeout(const Duration(seconds: 10));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200) {
+        return {'success': true, 'data': decoded};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message':
+            detail?.toString() ??
+            'Không thể xử lý yêu cầu Báo nghỉ (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối API: $e'};
+    }
+  }
+
+  /// Tài xế (hoặc Điều phối / Quản lý) hủy yêu cầu Báo nghỉ đang chờ duyệt
+  static Future<Map<String, dynamic>> cancelRestRequest(int requestId) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/rest-requests/$requestId/cancel'),
+            headers: await _headers(),
+          )
+          .timeout(const Duration(seconds: 10));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200) {
+        return {'success': true, 'data': decoded};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message':
+            detail?.toString() ??
+            'Không thể hủy yêu cầu Báo nghỉ (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối API: $e'};
+    }
+  }
+
   /// Tài xế gửi 02 ảnh nghiệm thu (Ảnh Đồng hồ taplo sau khi đổ + Ảnh Phiếu nhận dầu) để đóng lượt đổ và ẩn Mã QR
   static Future<Map<String, dynamic>> completeFuelRequest(
     int requestId, {

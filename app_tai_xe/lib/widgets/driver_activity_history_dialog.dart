@@ -58,7 +58,10 @@ class _DriverActivityHistoryDialogState
     'DUYET_DO_DAU': 'Duyệt đề xuất đổ dầu',
     'TU_CHOI_DO_DAU': 'Từ chối đề xuất đổ dầu',
     'HOAN_TAT_DO_DAU': 'Nghiệm thu đổ dầu',
-    'BAO_NGHI': 'Báo nghỉ',
+    'DE_XUAT_BAO_NGHI': 'Gửi yêu cầu báo nghỉ',
+    'BAO_NGHI': 'Duyệt báo nghỉ',
+    'TU_CHOI_BAO_NGHI': 'Từ chối báo nghỉ',
+    'HUY_DE_XUAT_BAO_NGHI': 'Hủy yêu cầu báo nghỉ',
     'BAO_HONG': 'Báo hỏng xe',
     'CHAY_LAI': 'Chạy lại sau báo hỏng',
     'NGUNG_HOAT_DONG': 'Ngừng hoạt động',
@@ -101,16 +104,20 @@ class _DriverActivityHistoryDialogState
   MaterialColor _actionColor(String action) {
     switch (action) {
       case 'DE_XUAT_DO_DAU':
+      case 'DE_XUAT_BAO_NGHI':
         return Colors.orange;
       case 'DUYET_DO_DAU':
         return Colors.teal;
       case 'HOAN_TAT_DO_DAU':
         return Colors.green;
       case 'TU_CHOI_DO_DAU':
+      case 'TU_CHOI_BAO_NGHI':
       case 'BAO_NGHI':
       case 'BAO_HONG':
       case 'NGUNG_HOAT_DONG':
         return Colors.red;
+      case 'HUY_DE_XUAT_BAO_NGHI':
+        return Colors.blueGrey;
       case 'VEHOATDONG':
       case 'CHAY_LAI':
         return Colors.green;

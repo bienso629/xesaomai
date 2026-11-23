@@ -26,6 +26,7 @@ class _RealtimeHeaderNotificationBellState
   List<dynamic> _orders = [];
   List<dynamic> _fuelRequests = [];
   List<dynamic> _breakdowns = [];
+  List<dynamic> _restRequests = [];
 
   late final AnimationController _animController;
   late final Animation<Offset> _slideAnim;
@@ -92,6 +93,7 @@ class _RealtimeHeaderNotificationBellState
         AdminService.fetchOrders(),
         AdminService.fetchFuelRequests(limit: 50),
         AdminService.fetchBreakdowns(limit: 80),
+        AdminService.fetchRestRequests(limit: 50),
       ]);
       if (mounted) {
         final state = context.read<AppState>();
@@ -101,6 +103,7 @@ class _RealtimeHeaderNotificationBellState
           _orders = results[1];
           _fuelRequests = results[2];
           _breakdowns = results[3];
+          _restRequests = results[4];
           _isLoading = false;
         });
         final collected = _collectReports(state);
@@ -564,6 +567,113 @@ class _RealtimeHeaderNotificationBellState
         'icon': iconData,
         'group': groupKey,
         'type': 'FUEL_REQUEST',
+      });
+    }
+
+    // 5. Yêu cầu Báo nghỉ của Tài xế (chờ Điều phối / Quản lý đồng ý)
+    String formatRestDateVn(dynamic raw) {
+      final s = (raw ?? '').toString().trim();
+      if (s.isEmpty) return '--/--/----';
+      final dt = DateTime.tryParse(s.length >= 10 ? s.substring(0, 10) : s);
+      if (dt == null) return s;
+      return '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year}';
+    }
+
+    for (final item in _restRequests) {
+      if (item is! Map) continue;
+      final reqId = item['id'];
+      final plate = (item['plate_number'] ?? 'Chưa rõ xe').toString();
+      if (!isManager &&
+          !_matchesDriverScope(
+            state,
+            plate: plate,
+            driverId: item['driver_id'],
+            driverUsername:
+                (item['resolved_driver_username'] ??
+                        item['driver_username'] ??
+                        '')
+                    .toString(),
+          )) {
+        continue;
+      }
+      final st = (item['status'] ?? 'pending').toString().trim().toLowerCase();
+      if (st == 'cancelled') continue;
+      final driverName =
+          (item['resolved_driver_name'] ?? item['driver_name'] ?? 'Tài xế')
+              .toString();
+      final phone = (item['driver_phone'] ?? '').toString();
+      final startVn = (item['rest_start_date_vn'] ?? '').toString().isNotEmpty
+          ? item['rest_start_date_vn'].toString()
+          : formatRestDateVn(item['rest_start_date']);
+      final returnVn = (item['return_work_date_vn'] ?? '').toString().isNotEmpty
+          ? item['return_work_date_vn'].toString()
+          : formatRestDateVn(item['return_work_date']);
+      final restDays = item['rest_days'];
+      final reason = (item['reason'] ?? '').toString().trim();
+      final reviewNote = (item['review_note'] ?? '').toString().trim();
+      final reviewedBy = (item['reviewed_by_name'] ?? '').toString().trim();
+      final dt = _parseTime(
+        item['reviewed_at'] ?? item['updated_at'] ?? item['created_at'],
+      );
+      final notifId = 'rest_${reqId}_$st';
+
+      String title;
+      String desc;
+      Color badgeColor;
+      IconData iconData;
+      String groupKey;
+      final daysText = restDays != null ? ' ($restDays ngày)' : '';
+
+      if (st == 'pending') {
+        title = 'Yêu cầu Báo nghỉ • Chờ duyệt';
+        desc =
+            'Xe $plate xin nghỉ $startVn → làm lại $returnVn$daysText${reason.isNotEmpty ? ' • Lý do: $reason' : ''}';
+        badgeColor = Colors.deepOrange.shade700;
+        iconData = Icons.event_busy_rounded;
+        groupKey = 'ALERT';
+      } else if (st == 'approved') {
+        title = 'Đã duyệt Báo nghỉ';
+        desc =
+            'Xe $plate nghỉ từ $startVn, làm việc lại $returnVn$daysText${reviewedBy.isNotEmpty ? ' • Duyệt bởi: $reviewedBy' : ''}';
+        badgeColor = Colors.teal.shade700;
+        iconData = Icons.event_available_rounded;
+        groupKey = 'TRIP';
+      } else if (st == 'completed') {
+        title = 'Đã kết thúc Báo nghỉ (Chạy lại)';
+        desc = 'Xe $plate đã trở lại hoạt động (lịch nghỉ $startVn → $returnVn)';
+        badgeColor = Colors.green.shade700;
+        iconData = Icons.play_circle_filled_rounded;
+        groupKey = 'TRIP';
+      } else {
+        title = 'Từ chối yêu cầu Báo nghỉ';
+        desc =
+            'Xe $plate ($startVn → $returnVn)${reviewNote.isNotEmpty ? ' • Lý do: $reviewNote' : ''}';
+        badgeColor = Colors.red.shade700;
+        iconData = Icons.cancel_outlined;
+        groupKey = 'ALERT';
+      }
+
+      reports.add({
+        'id': notifId,
+        'rest_request_id': reqId,
+        'rest_status': st,
+        'rest_start_vn': startVn,
+        'rest_return_vn': returnVn,
+        'rest_days': restDays,
+        'rest_reason': reason,
+        'rest_review_note': reviewNote,
+        'rest_reviewed_by': reviewedBy,
+        'driver_name': driverName,
+        'phone': phone,
+        'plate': plate,
+        'title': title,
+        'description': desc,
+        'time_label': _formatClock(dt),
+        'timestamp': dt,
+        'color': badgeColor,
+        'icon': iconData,
+        'group': groupKey,
+        'type': 'REST_REQUEST',
       });
     }
 
@@ -1073,6 +1183,299 @@ class _SlideNotificationPanelContentState
     );
   }
 
+  Future<void> _handleReviewRestRequest(
+    BuildContext context, {
+    required int reqId,
+    required String plate,
+    required String action,
+    String? note,
+    String? notifId,
+    bool isRead = false,
+  }) async {
+    final res = await AdminService.reviewRestRequest(
+      reqId,
+      action: action,
+      note: note,
+    );
+    if (!context.mounted) return;
+    if (res['success'] == true) {
+      if (notifId != null && !isRead) {
+        context.read<AppState>().markNotificationRead(notifId);
+      }
+      widget.onRefresh();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor:
+              action == 'approve' ? Colors.green.shade700 : Colors.blueGrey.shade700,
+          content: Text(
+            action == 'approve'
+                ? 'Đã duyệt Báo nghỉ cho xe $plate. Trạng thái xe đã chuyển sang Báo nghỉ.'
+                : 'Đã từ chối yêu cầu Báo nghỉ của xe $plate.',
+          ),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.red.shade700,
+          content: Text(
+            (res['message'] ?? 'Không thể xử lý yêu cầu Báo nghỉ').toString(),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _promptRejectRestRequest(
+    BuildContext context, {
+    required int reqId,
+    required String plate,
+    String? notifId,
+    bool isRead = false,
+  }) async {
+    final noteCtrl = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: Text(
+          'Từ chối Báo nghỉ — Xe $plate',
+          style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold),
+        ),
+        content: TextField(
+          controller: noteCtrl,
+          maxLines: 2,
+          decoration: const InputDecoration(
+            labelText: 'Lý do từ chối (tùy chọn)',
+            hintText: 'Nhập lý do từ chối yêu cầu báo nghỉ...',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Hủy'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: const Text('Từ chối'),
+          ),
+        ],
+      ),
+    );
+    final note = noteCtrl.text.trim();
+    noteCtrl.dispose();
+    if (confirmed != true || !context.mounted) return;
+    await _handleReviewRestRequest(
+      context,
+      reqId: reqId,
+      plate: plate,
+      action: 'reject',
+      note: note,
+      notifId: notifId,
+      isRead: isRead,
+    );
+  }
+
+  void _showRestRequestDetailDialog(
+    BuildContext context,
+    Map<String, dynamic> item, {
+    required bool canManage,
+  }) {
+    final int? reqId = int.tryParse((item['rest_request_id'] ?? '').toString());
+    final plate = (item['plate'] ?? '').toString();
+    final driver = (item['driver_name'] ?? 'Tài xế').toString();
+    final phone = (item['phone'] ?? '').toString();
+    final st = (item['rest_status'] ?? 'pending').toString();
+    final startVn = (item['rest_start_vn'] ?? '--/--/----').toString();
+    final returnVn = (item['rest_return_vn'] ?? '--/--/----').toString();
+    final restDays = item['rest_days'];
+    final reason = (item['rest_reason'] ?? '').toString().trim();
+    final reviewNote = (item['rest_review_note'] ?? '').toString().trim();
+    final reviewedBy = (item['rest_reviewed_by'] ?? '').toString().trim();
+    final bool isPending = st == 'pending';
+
+    String statusText = 'Đang chờ duyệt';
+    Color statusColor = Colors.deepOrange.shade800;
+    if (st == 'approved') {
+      statusText = 'Đã duyệt Báo nghỉ';
+      statusColor = Colors.teal.shade800;
+    } else if (st == 'rejected') {
+      statusText = 'Đã từ chối';
+      statusColor = Colors.red.shade800;
+    } else if (st == 'completed') {
+      statusText = 'Đã kết thúc (Chạy lại)';
+      statusColor = Colors.green.shade800;
+    }
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: Row(
+          children: [
+            Icon(
+              isPending
+                  ? Icons.event_busy_rounded
+                  : Icons.event_available_rounded,
+              color: statusColor,
+              size: 20,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Yêu cầu Báo nghỉ — Xe $plate',
+                style: const TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade50,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.grey.shade300),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Tài xế: $driver${phone.isNotEmpty ? ' ($phone)' : ''}',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Ngày bắt đầu nghỉ: $startVn',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Ngày làm việc lại: $returnVn${restDays != null ? ' ($restDays ngày nghỉ)' : ''}',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Trạng thái: $statusText',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.bold,
+                        color: statusColor,
+                      ),
+                    ),
+                    if (reviewedBy.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        'Người duyệt: $reviewedBy',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey.shade700,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (reason.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                const Text(
+                  'Lý do báo nghỉ:',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                Text(reason, style: const TextStyle(fontSize: 13)),
+              ],
+              if (reviewNote.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                const Text(
+                  'Ghi chú duyệt / từ chối:',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                Text(reviewNote, style: const TextStyle(fontSize: 13)),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx),
+            child: const Text('Đóng'),
+          ),
+          if (canManage && isPending && reqId != null) ...[
+            OutlinedButton(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: Colors.red.shade700,
+                side: BorderSide(color: Colors.red.shade300),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              onPressed: () {
+                Navigator.pop(dialogCtx);
+                _promptRejectRestRequest(
+                  context,
+                  reqId: reqId,
+                  plate: plate,
+                  notifId: (item['id'] ?? '').toString(),
+                );
+              },
+              child: const Text('Từ chối'),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.green.shade700,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              icon: const Icon(Icons.check_circle_outline, size: 16),
+              label: const Text('Đồng ý Báo nghỉ'),
+              onPressed: () async {
+                Navigator.pop(dialogCtx);
+                await _handleReviewRestRequest(
+                  context,
+                  reqId: reqId,
+                  plate: plate,
+                  action: 'approve',
+                  notifId: (item['id'] ?? '').toString(),
+                );
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
@@ -1324,6 +1727,12 @@ class _SlideNotificationPanelContentState
                                       item,
                                       canManage: canReviewFuel,
                                     );
+                                  } else if (item['type'] == 'REST_REQUEST') {
+                                    _showRestRequestDetailDialog(
+                                      context,
+                                      item,
+                                      canManage: canReviewFuel,
+                                    );
                                   }
                                 },
                                 child: Padding(
@@ -1549,6 +1958,131 @@ class _SlideNotificationPanelContentState
                                                     }
                                                   },
                                                 ),
+                                              ),
+                                            ],
+                                            if (canReviewFuel &&
+                                                item['type'] ==
+                                                    'REST_REQUEST' &&
+                                                item['rest_status'] ==
+                                                    'pending' &&
+                                                item['rest_request_id'] !=
+                                                    null) ...[
+                                              const SizedBox(height: 8),
+                                              Row(
+                                                children: [
+                                                  SizedBox(
+                                                    height: 32,
+                                                    child: ElevatedButton.icon(
+                                                      style: ElevatedButton
+                                                          .styleFrom(
+                                                        backgroundColor: Colors
+                                                            .green.shade700,
+                                                        foregroundColor:
+                                                            Colors.white,
+                                                        elevation: 0,
+                                                        padding:
+                                                            const EdgeInsets
+                                                                .symmetric(
+                                                          horizontal: 10,
+                                                        ),
+                                                        tapTargetSize:
+                                                            MaterialTapTargetSize
+                                                                .shrinkWrap,
+                                                        shape:
+                                                            RoundedRectangleBorder(
+                                                          borderRadius:
+                                                              BorderRadius
+                                                                  .circular(4),
+                                                        ),
+                                                      ),
+                                                      icon: const Icon(
+                                                        Icons
+                                                            .check_circle_outline,
+                                                        size: 14,
+                                                      ),
+                                                      label: const Text(
+                                                        'Đồng ý',
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                      onPressed: () async {
+                                                        final int? reqId =
+                                                            int.tryParse(
+                                                          item['rest_request_id']
+                                                              .toString(),
+                                                        );
+                                                        if (reqId == null) {
+                                                          return;
+                                                        }
+                                                        await _handleReviewRestRequest(
+                                                          context,
+                                                          reqId: reqId,
+                                                          plate: plate,
+                                                          action: 'approve',
+                                                          notifId: notifId,
+                                                          isRead: isRead,
+                                                        );
+                                                      },
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  SizedBox(
+                                                    height: 32,
+                                                    child: OutlinedButton(
+                                                      style: OutlinedButton
+                                                          .styleFrom(
+                                                        foregroundColor: Colors
+                                                            .red.shade700,
+                                                        side: BorderSide(
+                                                          color: Colors
+                                                              .red.shade300,
+                                                        ),
+                                                        padding:
+                                                            const EdgeInsets
+                                                                .symmetric(
+                                                          horizontal: 10,
+                                                        ),
+                                                        tapTargetSize:
+                                                            MaterialTapTargetSize
+                                                                .shrinkWrap,
+                                                        shape:
+                                                            RoundedRectangleBorder(
+                                                          borderRadius:
+                                                              BorderRadius
+                                                                  .circular(4),
+                                                        ),
+                                                      ),
+                                                      onPressed: () async {
+                                                        final int? reqId =
+                                                            int.tryParse(
+                                                          item['rest_request_id']
+                                                              .toString(),
+                                                        );
+                                                        if (reqId == null) {
+                                                          return;
+                                                        }
+                                                        await _promptRejectRestRequest(
+                                                          context,
+                                                          reqId: reqId,
+                                                          plate: plate,
+                                                          notifId: notifId,
+                                                          isRead: isRead,
+                                                        );
+                                                      },
+                                                      child: const Text(
+                                                        'Từ chối',
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
                                             ],
                                           ],
