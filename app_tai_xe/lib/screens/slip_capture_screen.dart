@@ -11,13 +11,13 @@ import '../services/app_state.dart';
 import '../services/admin_service.dart';
 import '../services/gps_service.dart';
 
-/// Màn hình chụp ảnh chứng từ & sự cố gắn vào Đơn hàng vận tải:
-/// - 'pump_before'   : Ảnh bơm hàng TRƯỚC KHI BƠM (tài khoản Tài xế chụp, bắt buộc)
-/// - 'weigh'         : Phiếu cân (tài khoản Tài xế chụp ở Bước 2)
-/// - 'arrival'       : Ảnh Đến điểm giao (tài khoản Tài xế chụp ở Bước 3, kèm GPS)
-/// - 'delivery'      : Phiếu giao hàng (tài khoản Tài xế chụp ở Bước 4)
-/// - 'breakdown'     : Báo hỏng xe trong lúc vận chuyển (tài khoản Tài xế chụp)
-/// - 'repair'        : Báo cáo tình trạng sửa chữa xe (tài khoản Kỹ thuật chụp)
+/// Màn hình chụp ảnh chứng từ & sự cố gắn vào Đơn hàng vận tải theo quy trình 4 bước:
+/// - 'pump_slip_before' : B1. Vào nhà máy — chụp Đồng hồ taplo (kèm GPS & ODO)
+/// - 'weigh_slip'       : B2. Ra nhà máy — chụp Phiếu cân (kèm GPS & khối lượng)
+/// - 'arrival_photo'    : B3. Đến công trình — chụp Đồng hồ taplo (kèm GPS & ODO)
+/// - 'delivery_slip'    : B4. Giao hàng xong — chụp Biên bản giao hàng (kèm GPS)
+/// - 'breakdown'        : Báo hỏng xe trong lúc vận chuyển (tài khoản Tài xế chụp)
+/// - 'repair'           : Báo cáo tình trạng sửa chữa xe (tài khoản Kỹ thuật chụp)
 ///
 /// Bo góc 4px theo QUY_TAC_STYLE_APP.md, nút bấm chuẩn 30-36px.
 class SlipCaptureScreen extends StatefulWidget {
@@ -75,22 +75,37 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
   final TextEditingController _noteController = TextEditingController();
   final TextEditingController _tonnageController = TextEditingController();
   final TextEditingController _codeController = TextEditingController();
+  final TextEditingController _odoController = TextEditingController();
   final TextEditingController _locationController = TextEditingController();
   String _repairStatus = 'fixed';
+  bool _userEditedOdo = false;
+  bool _isScanningOdo = false;
 
   String get _normalizedType {
-    switch (widget.slipType) {
+    switch (widget.slipType.trim().toLowerCase()) {
       case 'pump_before':
       case 'pump_slip_before':
+      case 'factory_in':
+      case 'enter_factory':
+      case 'b1':
         return 'pump_slip_before';
       case 'weigh':
       case 'weigh_slip':
+      case 'factory_out':
+      case 'leave_factory':
+      case 'b2':
         return 'weigh_slip';
       case 'arrival':
       case 'arrival_photo':
+      case 'site_arrival':
+      case 'arrive_site':
+      case 'b3':
         return 'arrival_photo';
       case 'delivery':
       case 'delivery_slip':
+      case 'delivery_done':
+      case 'handover':
+      case 'b4':
         return 'delivery_slip';
       case 'breakdown':
         return 'breakdown';
@@ -101,16 +116,20 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     }
   }
 
+  bool get _isTaploStep =>
+      _normalizedType == 'pump_slip_before' ||
+      _normalizedType == 'arrival_photo';
+
   String get _screenTitle {
     switch (_normalizedType) {
       case 'pump_slip_before':
-        return "Chụp Ảnh Bơm Hàng - Trước Khi Bơm";
+        return "B1. Vào nhà máy — Chụp Taplo";
       case 'weigh_slip':
-        return "Chụp Phiếu Cân (Bước 1)";
+        return "B2. Ra nhà máy — Chụp Phiếu cân";
       case 'arrival_photo':
-        return "Chụp Ảnh Đến Điểm Giao Hàng (Bước 2)";
+        return "B3. Đến công trình — Chụp Taplo";
       case 'delivery_slip':
-        return "Chụp Phiếu Giao Hàng (Bước 3)";
+        return "B4. Giao hàng xong — Biên bản giao";
       case 'breakdown':
         return "Chụp Ảnh & Báo Hỏng Xe";
       case 'repair':
@@ -123,13 +142,13 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
   String get _guideText {
     switch (_normalizedType) {
       case 'pump_slip_before':
-        return "Căn chỉnh đồng hồ cây dầu / vòi bơm TRƯỚC KHI BƠM vào khung (hiển thị số 0 hoặc số ban đầu).";
+        return "Chụp rõ mặt Đồng hồ Taplo (số Km ODO) khi xe vào nhà máy.";
       case 'weigh_slip':
-        return "Căn chỉnh giấy Phiếu cân vào khung, đảm bảo đọc rõ khối lượng và mã lệnh.";
+        return "Căn chỉnh giấy Phiếu cân khi ra nhà máy vào khung, đảm bảo đọc rõ khối lượng và mã phiếu.";
       case 'arrival_photo':
-        return "Chụp rõ cổng/biển số/hiện trạng xe khi xe ĐÃ ĐẾN ĐIỂM GIAO HÀNG (kèm tọa độ GPS tự động).";
+        return "Chụp rõ mặt Đồng hồ Taplo (số Km ODO) khi xe đến công trình giao hàng.";
       case 'delivery_slip':
-        return "Căn chỉnh Phiếu giao hàng (biên bản giao nhận) vào khung, đảm bảo rõ chữ ký và khối lượng.";
+        return "Căn chỉnh Biên bản giao hàng vào khung, đảm bảo rõ chữ ký xác nhận và khối lượng.";
       case 'breakdown':
         return "Chụp rõ vị trí/bộ phận xe gặp sự cố hỏng hóc trong quá trình vận chuyển.";
       case 'repair':
@@ -259,6 +278,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     _noteController.dispose();
     _tonnageController.dispose();
     _codeController.dispose();
+    _odoController.dispose();
     _locationController.dispose();
     super.dispose();
   }
@@ -319,6 +339,54 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     }
   }
 
+  double? _parseManualOdoKm() {
+    final cleaned = _odoController.text
+        .trim()
+        .replaceAll(' ', '')
+        .replaceAll('.', '')
+        .replaceAll(',', '');
+    if (cleaned.isEmpty) return null;
+    final val = double.tryParse(cleaned);
+    return (val != null && val > 0) ? val : null;
+  }
+
+  Future<void> _runBackgroundTaploOcr(String filePath) async {
+    if (!_isTaploStep || !mounted) return;
+    final state = context.read<AppState>();
+    final plate = (widget.vehiclePlate ?? '').trim().isNotEmpty
+        ? widget.vehiclePlate!.trim()
+        : state.selectedPlate.trim();
+    if (plate.isEmpty) return;
+
+    setState(() => _isScanningOdo = true);
+    try {
+      final bytes = await File(filePath).readAsBytes();
+      final res = await AdminService.ocrTaploPhoto(
+        plateNumber: plate,
+        photoBytes: bytes,
+        filename: 'taplo_${_normalizedType}_${DateTime.now().millisecondsSinceEpoch}.jpg',
+        contextLabel: _normalizedType == 'pump_slip_before'
+            ? 'B1. Vào nhà máy'
+            : 'B3. Đến công trình',
+      );
+      if (!mounted || _capturedPath != filePath) return;
+      if (res['success'] == true && res['readable'] == true) {
+        final rawOdo = res['odo_km'];
+        final parsed = rawOdo is num
+            ? rawOdo.toDouble()
+            : double.tryParse('${rawOdo ?? ''}');
+        if (parsed != null &&
+            parsed > 0 &&
+            (!_userEditedOdo || _odoController.text.trim().isEmpty)) {
+          _odoController.text = parsed.round().toString();
+        }
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) setState(() => _isScanningOdo = false);
+    }
+  }
+
   Future<void> _takePicture() async {
     final controller = _cameraController;
     if (controller == null ||
@@ -335,8 +403,14 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
       } catch (_) {}
       final file = await controller.takePicture();
       if (!mounted) return;
-      setState(() => _capturedPath = file.path);
+      setState(() {
+        _capturedPath = file.path;
+        _userEditedOdo = false;
+      });
       _captureGpsFix();
+      if (_isTaploStep) {
+        _runBackgroundTaploOcr(file.path);
+      }
     } on CameraException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -404,13 +478,18 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
             children: [
               Icon(Icons.warning_amber_rounded, color: Colors.orange, size: 24),
               SizedBox(width: 8),
-              Text("Cảnh báo vị trí chụp", style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              Expanded(
+                child: Text(
+                  "Thông báo vị trí chụp",
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                ),
+              ),
             ],
           ),
           content: Text(
-            "Vị trí GPS hiện tại nằm ngoài bán kính cho phép của đơn hàng:\n\n"
+            "Vị trí GPS hiện tại đang vượt quá bán kính cho phép của đơn hàng:\n\n"
             "${_radiusSummary ?? ''}\n\n"
-            "Máy chủ có thể từ chối ghi nhận nếu vị trí không hợp lệ. Bạn có muốn tiếp tục gửi không?",
+            "Hệ thống vẫn lưu ảnh để bạn tiếp tục các bước tiếp theo (kèm thông báo cảnh báo vị trí cho Điều phối).",
             style: const TextStyle(fontSize: 13),
           ),
           actions: [
@@ -419,7 +498,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
               ),
               onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text("Kiểm tra lại vị trí"),
+              child: const Text("Kiểm tra lại"),
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
@@ -427,7 +506,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
               ),
               onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text("Vẫn gửi ảnh", style: TextStyle(color: Colors.white)),
+              child: const Text("Tiếp tục gửi", style: TextStyle(color: Colors.white)),
             ),
           ],
         ),
@@ -445,6 +524,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
       final tonnageVal = double.tryParse(
         _tonnageController.text.trim().replaceAll(',', '.'),
       );
+      final odoVal = _isTaploStep ? _parseManualOdoKm() : null;
 
       {
         final res = await AdminService.submitOrderAttachment(
@@ -454,6 +534,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
           note: _noteController.text.trim(),
           tonnage: tonnageVal,
           slipCode: _codeController.text.trim(),
+          odoKm: odoVal,
           location: _locationController.text.trim(),
           gpsLat: gps.lat,
           gpsLng: gps.lng,
@@ -479,8 +560,10 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
         updatedOrder = res;
       }
 
-      final remoteUrl =
-          updatedOrder['${_normalizedType}_photo_url']?.toString() ?? path;
+      final String photoUrlKey = _normalizedType == 'arrival_photo'
+          ? 'arrival_photo_url'
+          : '${_normalizedType}_photo_url';
+      final remoteUrl = updatedOrder[photoUrlKey]?.toString() ?? path;
 
       if (_normalizedType == 'weigh_slip') {
         final serverTon = updatedOrder['weigh_slip_tonnage'];
@@ -496,9 +579,19 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
       } else if (_normalizedType == 'delivery_slip') {
         state.recordDeliverySlip(photoUrl: remoteUrl);
       } else if (_normalizedType == 'arrival_photo') {
-        state.recordArrivalPhoto(photoUrl: remoteUrl);
+        final serverOdo = updatedOrder['arrival_photo_odo_km'];
+        final double? resolvedOdo = odoVal ??
+            (serverOdo is num
+                ? serverOdo.toDouble()
+                : double.tryParse('${serverOdo ?? ''}'));
+        state.recordArrivalPhoto(photoUrl: remoteUrl, odoKm: resolvedOdo);
       } else if (_normalizedType == 'pump_slip_before') {
-        state.recordPumpBeforePhoto(photoUrl: remoteUrl);
+        final serverOdo = updatedOrder['pump_slip_before_odo_km'];
+        final double? resolvedOdo = odoVal ??
+            (serverOdo is num
+                ? serverOdo.toDouble()
+                : double.tryParse('${serverOdo ?? ''}'));
+        state.recordPumpBeforePhoto(photoUrl: remoteUrl, odoKm: resolvedOdo);
       } else if (_normalizedType == 'breakdown') {
         if (state.currentTrip != null) {
           state.currentTrip!.hasBreakdown = true;
@@ -518,19 +611,19 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     switch (_normalizedType) {
       case 'pump_slip_before':
         successMsg =
-            "Đã gửi ảnh TRƯỚC KHI BƠM cho Điều phối (đơn ${widget.orderCode ?? ''})!";
+            "Đã hoàn thành B1. Vào nhà máy (Taplo) cho đơn ${widget.orderCode ?? ''}!";
         break;
       case 'weigh_slip':
         successMsg =
-            "Đã chụp và lưu Phiếu Cân vào đơn hàng ${widget.orderCode ?? ''}!";
+            "Đã hoàn thành B2. Ra nhà máy (Phiếu cân) cho đơn ${widget.orderCode ?? ''}!";
         break;
       case 'arrival_photo':
         successMsg =
-            "Đã ghi nhận ảnh ĐẾN ĐIỂM GIAO cho đơn ${widget.orderCode ?? ''}!";
+            "Đã hoàn thành B3. Đến công trình (Taplo) cho đơn ${widget.orderCode ?? ''}!";
         break;
       case 'delivery_slip':
         successMsg =
-            "Đã gửi Phiếu Giao Hàng cho đơn ${widget.orderCode ?? ''}! Chờ Điều phối kiểm tra và xác nhận hoàn thành.";
+            "Đã hoàn thành B4. Giao hàng xong (Biên bản giao hàng) cho đơn ${widget.orderCode ?? ''}!";
         break;
       case 'breakdown':
         successMsg =
@@ -543,10 +636,19 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
       default:
         successMsg = "Đã lưu hình chụp thành công!";
     }
+    final serverGeoWarning =
+        (updatedOrder?['geo_warning'] ?? '').toString().trim();
+    final hasRadiusWarning =
+        serverGeoWarning.isNotEmpty || _isWithinRadius == false;
+    final finalMsg = hasRadiusWarning
+        ? "$successMsg Lưu ý: ${serverGeoWarning.isNotEmpty ? serverGeoWarning : (_radiusSummary ?? 'vị trí chụp vượt quá bán kính cho phép')}."
+        : successMsg;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        backgroundColor: Colors.green.shade700,
-        content: Text(successMsg),
+        backgroundColor:
+            hasRadiusWarning ? Colors.orange.shade800 : Colors.green.shade700,
+        duration: Duration(seconds: hasRadiusWarning ? 5 : 3),
+        content: Text(finalMsg),
       ),
     );
   }
@@ -718,16 +820,49 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
                 ),
               ],
             ),
-          ] else if (_normalizedType == 'pump_slip_before') ...[
-            _buildDarkTextField(
-              controller: _noteController,
-              label: "Ghi chú trước khi bơm (nếu có)",
-              hint: "VD: Bồn rỗng, đồng hồ về 0...",
+          ] else if (_normalizedType == 'pump_slip_before' ||
+              _normalizedType == 'arrival_photo') ...[
+            Row(
+              children: [
+                Expanded(
+                  child: _buildDarkTextField(
+                    controller: _odoController,
+                    label: "Số Km đồng hồ Taplo (km)",
+                    hint: "VD: 125480",
+                    keyboardType: TextInputType.number,
+                    onChanged: (_) => _userEditedOdo = true,
+                    suffixIcon: _isScanningOdo
+                        ? const Center(
+                            widthFactor: 1,
+                            heightFactor: 1,
+                            child: SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.8,
+                                color: Colors.white70,
+                              ),
+                            ),
+                          )
+                        : null,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _buildDarkTextField(
+                    controller: _noteController,
+                    label: "Ghi chú (nếu có)",
+                    hint: _normalizedType == 'pump_slip_before'
+                        ? "VD: Đã vào cổng nhà máy..."
+                        : "VD: Đã đến cổng công trình...",
+                  ),
+                ),
+              ],
             ),
           ] else if (_normalizedType == 'delivery_slip') ...[
             _buildDarkTextField(
               controller: _noteController,
-              label: "Ghi chú giao hàng (nếu có)",
+              label: "Ghi chú biên bản giao hàng (nếu có)",
               hint: "VD: Khách hàng đã ký nhận đủ...",
             ),
           ] else if (_normalizedType == 'breakdown') ...[
@@ -803,23 +938,34 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     required String label,
     required String hint,
     TextInputType keyboardType = TextInputType.text,
+    ValueChanged<String>? onChanged,
+    Widget? suffixIcon,
   }) {
     return SizedBox(
-      height: 40,
+      height: 42,
       child: TextField(
         controller: controller,
         keyboardType: keyboardType,
+        onChanged: onChanged,
         style: const TextStyle(color: Colors.white, fontSize: 12.5),
         decoration: InputDecoration(
+          isDense: true,
           labelText: label,
           hintText: hint,
+          suffixIcon: suffixIcon,
+          suffixIconConstraints: const BoxConstraints(
+            minWidth: 32,
+            minHeight: 32,
+            maxWidth: 32,
+            maxHeight: 32,
+          ),
           labelStyle: const TextStyle(color: Colors.white70, fontSize: 11.5),
           hintStyle: const TextStyle(color: Colors.white38, fontSize: 11.5),
           filled: true,
           fillColor: Colors.white10,
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 10,
-            vertical: 8,
+            vertical: 10,
           ),
           enabledBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(4),
@@ -1046,6 +1192,9 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
                           _capturedPath = null;
                           _gpsFix = null;
                           _gpsError = null;
+                          _isScanningOdo = false;
+                          _userEditedOdo = false;
+                          _odoController.clear();
                         }),
                   icon: const Icon(
                     Icons.refresh,

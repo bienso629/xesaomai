@@ -529,10 +529,15 @@ class AdminService {
       final uri = Uri.parse('$baseUrl/zalo-oa/$path');
       final headers = await _headers();
       if (body != null) headers['Content-Type'] = 'application/json';
-      final res = await (method == 'POST'
-              ? http.post(uri, headers: headers, body: body != null ? jsonEncode(body) : null)
-              : http.get(uri, headers: headers))
-          .timeout(Duration(seconds: timeoutSeconds));
+      final Future<http.Response> req;
+      if (method == 'POST') {
+        req = http.post(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
+      } else if (method == 'PUT') {
+        req = http.put(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
+      } else {
+        req = http.get(uri, headers: headers);
+      }
+      final res = await req.timeout(Duration(seconds: timeoutSeconds));
       await _checkUnauthorized(res);
       final decoded = res.bodyBytes.isEmpty
           ? null
@@ -557,6 +562,12 @@ class AdminService {
   /// Trạng thái kết nối & tiến độ đồng bộ Zalo OA
   static Future<Map<String, dynamic>> fetchZaloOaStatus() =>
       _zaloCall('GET', 'status');
+
+  /// Bật / tắt tính năng kết nối Zalo OA (chỉ Admin, Quản lý, Điều phối)
+  static Future<Map<String, dynamic>> updateZaloOaConfig({
+    required bool enabled,
+  }) =>
+      _zaloCall('PUT', 'config', body: {'enabled': enabled});
 
   /// Xin đường link cấp quyền Zalo OA (mở bằng trình duyệt)
   static Future<Map<String, dynamic>> requestZaloOaAuthorizeUrl() =>
@@ -1908,7 +1919,12 @@ class AdminService {
   }
 
   /// Gửi hình chụp chứng từ / sự cố gắn vào đơn hàng vận tải:
-  /// photoType: 'pump_slip_before' | 'weigh_slip' | 'arrival_photo' | 'delivery_slip' | 'breakdown' | 'repair'
+  /// photoType:
+  ///   - 'pump_slip_before' : B1. Vào nhà máy (Đồng hồ taplo, có thể kèm odoKm)
+  ///   - 'weigh_slip'       : B2. Ra nhà máy (Phiếu cân)
+  ///   - 'arrival_photo'    : B3. Đến công trình (Đồng hồ taplo, có thể kèm odoKm)
+  ///   - 'delivery_slip'    : B4. Giao hàng xong (Biên bản giao hàng)
+  ///   - 'breakdown' | 'repair'
   /// Mọi ảnh của tài xế đều kèm tọa độ GPS lúc chụp (gps_lat, gps_lng, gps_accuracy, gps_captured_at).
   static Future<Map<String, dynamic>?> submitOrderAttachment({
     required int orderId,
@@ -1917,6 +1933,7 @@ class AdminService {
     String? note,
     double? tonnage,
     String? slipCode,
+    double? odoKm,
     String? location,
     double? gpsLat,
     double? gpsLng,
@@ -1932,6 +1949,7 @@ class AdminService {
         if (tonnage != null) 'tonnage': tonnage,
         if (slipCode != null && slipCode.trim().isNotEmpty)
           'slip_code': slipCode.trim(),
+        if (odoKm != null && odoKm > 0) 'odo_km': odoKm,
         if (location != null && location.trim().isNotEmpty)
           'location': location.trim(),
         if (gpsLat != null) 'gps_lat': gpsLat,
@@ -1947,7 +1965,7 @@ class AdminService {
             headers: await _headers(),
             body: jsonEncode(body),
           )
-          .timeout(const Duration(seconds: 15));
+          .timeout(const Duration(seconds: 20));
       await _checkUnauthorized(res);
       if (res.statusCode == 200 || res.statusCode == 201) {
         return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
@@ -1961,6 +1979,36 @@ class AdminService {
       }
     } catch (e) {
       return {'_error': 'Không thể kết nối máy chủ: $e'};
+    }
+  }
+
+  /// Đẩy lại thông báo kèm ảnh của một bước giao hàng về nhóm Zalo OA (Điều phối / Quản lý)
+  static Future<Map<String, dynamic>> resendOrderStepToZalo({
+    required int orderId,
+    required String photoType,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/orders/$orderId/zalo-resend'),
+            headers: await _headers(),
+            body: jsonEncode({'photo_type': photoType}),
+          )
+          .timeout(const Duration(seconds: 25));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {'success': true, ...Map<String, dynamic>.from(decoded)};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message': detail?.toString() ?? 'Lỗi đẩy lại Zalo OA (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Không thể kết nối API: $e'};
     }
   }
 

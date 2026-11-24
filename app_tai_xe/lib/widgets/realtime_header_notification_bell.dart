@@ -269,6 +269,8 @@ class _RealtimeHeaderNotificationBellState
       final dt = _parseTime(o['updated_at'] ?? o['created_at']);
       final rawOrderId =
           o['id'] ?? (orderCode.isNotEmpty ? orderCode : dt.millisecondsSinceEpoch);
+      final bool hasFactoryIn =
+          (o['pump_slip_before_photo_url'] ?? '').toString().trim().isNotEmpty;
       final bool hasDeliverySlip =
           (o['delivery_slip_photo_url'] ?? '').toString().trim().isNotEmpty;
       final bool hasArrivalPhoto =
@@ -276,7 +278,7 @@ class _RealtimeHeaderNotificationBellState
       final bool hasWeighSlip =
           (o['weigh_slip_photo_url'] ?? '').toString().trim().isNotEmpty;
       final String photoMilestoneTag =
-          '${hasWeighSlip ? 'w' : ''}${hasArrivalPhoto ? 'a' : ''}${hasDeliverySlip ? 'd' : ''}';
+          '${hasFactoryIn ? 'f' : ''}${hasWeighSlip ? 'w' : ''}${hasArrivalPhoto ? 'a' : ''}${hasDeliverySlip ? 'd' : ''}';
       final orderNotifId = 'order_${rawOrderId}_${status}_$photoMilestoneTag';
 
       String statusLabel;
@@ -304,13 +306,21 @@ class _RealtimeHeaderNotificationBellState
         case 'delivering':
         case 'moving':
           if (hasDeliverySlip) {
-            statusLabel = 'Đã gửi Phiếu giao • Chờ duyệt hoàn thành';
+            statusLabel = 'B4. Đã giao hàng xong • Chờ duyệt hoàn thành';
             badgeColor = Colors.teal.shade700;
             iconData = Icons.fact_check_rounded;
           } else if (hasArrivalPhoto) {
-            statusLabel = 'Đã đến điểm giao hàng';
+            statusLabel = 'B3. Đã đến công trình (Taplo)';
             badgeColor = Colors.teal.shade700;
             iconData = Icons.location_on_rounded;
+          } else if (hasWeighSlip) {
+            statusLabel = 'B2. Đã ra nhà máy (Phiếu cân)';
+            badgeColor = Colors.blue.shade700;
+            iconData = Icons.local_shipping_rounded;
+          } else if (hasFactoryIn) {
+            statusLabel = 'B1. Đã vào nhà máy (Taplo)';
+            badgeColor = Colors.lightBlue.shade700;
+            iconData = Icons.speed_outlined;
           } else {
             statusLabel = 'Đang vận chuyển trên đường';
             badgeColor = Colors.blue.shade700;
@@ -690,13 +700,13 @@ class _RealtimeHeaderNotificationBellState
   String _getPhotoTypeName(String key) {
     switch (key) {
       case 'pump_slip_before':
-        return 'Trước khi bơm';
+        return 'B1. Vào nhà máy (Taplo)';
       case 'weigh_slip':
-        return 'Phiếu cân';
+        return 'B2. Ra nhà máy (Phiếu cân)';
       case 'arrival_photo':
-        return 'Đến điểm giao';
+        return 'B3. Đến công trình (Taplo)';
       case 'delivery_slip':
-        return 'Phiếu giao hàng';
+        return 'B4. Giao hàng xong (BB giao hàng)';
       default:
         return 'Giao nhận ca';
     }

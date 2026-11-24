@@ -59,15 +59,15 @@ void main() {
       expect(find.text('Báo nghỉ'), findsOneWidget);
       expect(find.text('Đổ dầu'), findsOneWidget);
 
-      // Kiểm tra bố cục 1 cột full width nằm dưới block Kiểm tra xe đầu ngày
+      // Kiểm tra bố cục 1 cột full width nằm dưới block Kiểm tra xe đầu ngày: Đổ dầu trên Báo hỏng và Báo nghỉ
       final inspectionRect = tester.getRect(inspectionCard);
+      final fuelRect = tester.getRect(fuelItem);
       final breakdownRect = tester.getRect(breakdownItem);
       final restRect = tester.getRect(restItem);
-      final fuelRect = tester.getRect(fuelItem);
 
-      expect(breakdownRect.top, greaterThanOrEqualTo(inspectionRect.bottom));
+      expect(fuelRect.top, greaterThanOrEqualTo(inspectionRect.bottom));
+      expect(breakdownRect.top, greaterThanOrEqualTo(fuelRect.bottom));
       expect(restRect.top, greaterThanOrEqualTo(breakdownRect.bottom));
-      expect(fuelRect.top, greaterThanOrEqualTo(restRect.bottom));
 
       // Cùng mép trái và cùng bề rộng full width với block Kiểm tra xe đầu ngày
       expect(breakdownRect.left, closeTo(inspectionRect.left, 0.5));

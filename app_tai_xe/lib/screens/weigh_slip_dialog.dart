@@ -86,7 +86,7 @@ class _WeighSlipDialogState extends State<WeighSlipDialog> {
                   SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      "Sau khi lưu, app lưu vào Ma_so_nha_may và tự động gửi vào nhóm Zalo OA khách hàng khi đủ điều kiện.",
+                      "Sau khi lưu, app sẽ ghi nhận thông tin phiếu cân vào đơn hàng.",
                       style: TextStyle(fontSize: 12.5, color: Colors.blueGrey),
                     ),
                   ),
@@ -114,7 +114,7 @@ class _WeighSlipDialogState extends State<WeighSlipDialog> {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 backgroundColor: Colors.indigo,
-                content: Text("Đã lưu Phiếu Cân & tự động đẩy nhóm Zalo OA khách hàng!"),
+                content: Text("Đã lưu Phiếu Cân thành công!"),
               ),
             );
           },

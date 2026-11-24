@@ -811,6 +811,31 @@ def _get_previous_vehicle_odo(cur, plate_number: str) -> Optional[float]:
             candidates.append((ts2.timestamp() if hasattr(ts2, "timestamp") else 0.0, float(r2["odo_val"])))
     except Exception:
         pass
+    try:
+        cur.execute(
+            """SELECT odo_val, ts FROM (
+                   SELECT pump_slip_before_odo_km AS odo_val,
+                          COALESCE(pump_slip_before_time, updated_at, created_at) AS ts
+                   FROM orders
+                   WHERE REPLACE(REPLACE(REPLACE(UPPER(COALESCE(assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s
+                     AND COALESCE(pump_slip_before_odo_km, 0) > 0
+                   UNION ALL
+                   SELECT arrival_photo_odo_km AS odo_val,
+                          COALESCE(arrival_photo_time, updated_at, created_at) AS ts
+                   FROM orders
+                   WHERE REPLACE(REPLACE(REPLACE(UPPER(COALESCE(assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s
+                     AND COALESCE(arrival_photo_odo_km, 0) > 0
+               ) t
+               ORDER BY ts DESC
+               LIMIT 1""",
+            (norm, norm),
+        )
+        r3 = cur.fetchone()
+        if r3 and r3.get("odo_val") is not None:
+            ts3 = r3.get("ts")
+            candidates.append((ts3.timestamp() if hasattr(ts3, "timestamp") else 0.0, float(r3["odo_val"])))
+    except Exception:
+        pass
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)

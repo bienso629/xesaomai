@@ -1,6 +1,7 @@
 import 'customers_screen.dart';
 import 'locations_screen.dart';
 import 'fuel_request_history_screen.dart';
+import 'zalo_oa_config_screen.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -726,6 +727,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           return _buildOverviewTab(state);
         }
         return LocationsScreen(onCountChanged: widget.onLocationCountChanged);
+      case 11:
+        if (!ZaloOaConfigScreen.canAccess(state)) {
+          return _buildOverviewTab(state);
+        }
+        return const ZaloOaConfigScreen();
       default:
         return _buildOverviewTab(state);
     }
@@ -1950,19 +1956,19 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     )
                   : VirtualizedDataTable(
                       headingRowHeight: 44,
-                      rowHeight: 64,
+                      rowHeight: 72,
                       horizontalMargin: 16,
-                      columnSpacing: 20,
-                      minTableWidth: 1320,
+                      columnSpacing: 16,
+                      minTableWidth: 1400,
                       columnFlexes: [
-                        15,
                         14,
-                        22,
-                        18,
+                        12,
+                        20,
+                        17,
+                        11,
+                        24,
                         13,
-                        15,
-                        13,
-                        if (canManageOrders) 18,
+                        if (canManageOrders) 17,
                       ],
                       hasMore: endIndex < totalItems,
                       onLoadMore: () {
@@ -10594,6 +10600,10 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           (o['delivery_slip_photo_url'] ?? '').toString().trim().isNotEmpty;
       final hasArrivalPhoto =
           (o['arrival_photo_url'] ?? '').toString().trim().isNotEmpty;
+      final hasWeighSlip =
+          (o['weigh_slip_photo_url'] ?? '').toString().trim().isNotEmpty;
+      final hasFactoryIn =
+          (o['pump_slip_before_photo_url'] ?? '').toString().trim().isNotEmpty;
 
       switch (status) {
         case 'in_progress':
@@ -10601,13 +10611,21 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         case 'delivering':
         case 'moving':
           if (hasDeliverySlip) {
-            statusLabel = 'Đã gửi Phiếu giao • Chờ duyệt hoàn thành';
+            statusLabel = 'B4. Đã giao hàng xong • Chờ duyệt hoàn thành';
             badgeColor = Colors.teal.shade700;
             iconData = Icons.fact_check_rounded;
           } else if (hasArrivalPhoto) {
-            statusLabel = 'Đã đến điểm giao hàng';
+            statusLabel = 'B3. Đã đến công trình (Taplo)';
             badgeColor = Colors.teal.shade700;
             iconData = Icons.location_on_rounded;
+          } else if (hasWeighSlip) {
+            statusLabel = 'B2. Đã ra nhà máy (Phiếu cân)';
+            badgeColor = Colors.blue.shade700;
+            iconData = Icons.local_shipping_rounded;
+          } else if (hasFactoryIn) {
+            statusLabel = 'B1. Đã vào nhà máy (Taplo)';
+            badgeColor = Colors.lightBlue.shade700;
+            iconData = Icons.factory_outlined;
           } else {
             statusLabel = 'Đang vận chuyển trên đường';
             badgeColor = Colors.blue.shade700;
@@ -16495,15 +16513,18 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final orderCode = (o['order_code'] ?? '').toString();
 
     if (newStatus == 'completed') {
+      final factoryInUrl =
+          (o['pump_slip_before_photo_url'] ?? '').toString().trim();
       final weighUrl = (o['weigh_slip_photo_url'] ?? '').toString().trim();
       final arrivalUrl = (o['arrival_photo_url'] ?? '').toString().trim();
       final delivUrl = (o['delivery_slip_photo_url'] ?? '').toString().trim();
       final plate = (o['assigned_vehicle_plate'] ?? '').toString().trim();
       final driverName = (o['driver_name'] ?? '').toString().trim();
       final missingDocs = <String>[
-        if (weighUrl.isEmpty) 'Cân',
-        if (arrivalUrl.isEmpty) 'Đến giao',
-        if (delivUrl.isEmpty) 'Giao',
+        if (factoryInUrl.isEmpty) 'B1. Vào nhà máy (Taplo)',
+        if (weighUrl.isEmpty) 'B2. Ra nhà máy (Phiếu cân)',
+        if (arrivalUrl.isEmpty) 'B3. Đến công trình (Taplo)',
+        if (delivUrl.isEmpty) 'B4. Giao hàng xong (Biên bản giao)',
       ];
       final hasAllThreePhotos = missingDocs.isEmpty;
 
@@ -16637,7 +16658,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     ),
                   ),
                 const Text(
-                  'Điều kiện bắt buộc (đủ 3 hình chụp của tài xế):',
+                  'Điều kiện bắt buộc (đủ 4 bước giao hàng của tài xế):',
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
@@ -16646,7 +16667,16 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 ),
                 const SizedBox(height: 8),
                 buildDocRow(
-                  label: '1. Phiếu cân hàng (Cân)',
+                  label: 'B1. Vào nhà máy (Đồng hồ taplo)',
+                  url: factoryInUrl,
+                  ptype: 'pump_slip_before',
+                  latKey: 'pump_slip_before_gps_lat',
+                  lngKey: 'pump_slip_before_gps_lng',
+                  accKey: 'pump_slip_before_gps_accuracy',
+                  timeKey: 'pump_slip_before_gps_captured_at',
+                ),
+                buildDocRow(
+                  label: 'B2. Ra nhà máy (Phiếu cân)',
                   url: weighUrl,
                   ptype: 'weigh_slip',
                   latKey: 'weigh_slip_gps_lat',
@@ -16655,7 +16685,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   timeKey: 'weigh_slip_gps_captured_at',
                 ),
                 buildDocRow(
-                  label: '2. Ảnh đến điểm giao (Đến giao)',
+                  label: 'B3. Đến công trình (Đồng hồ taplo)',
                   url: arrivalUrl,
                   ptype: 'arrival_photo',
                   latKey: 'arrival_photo_gps_lat',
@@ -16664,7 +16694,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   timeKey: 'arrival_photo_gps_captured_at',
                 ),
                 buildDocRow(
-                  label: '3. Phiếu giao hàng (Giao)',
+                  label: 'B4. Giao hàng xong (Biên bản giao hàng)',
                   url: delivUrl,
                   ptype: 'delivery_slip',
                   latKey: 'delivery_slip_gps_lat',
@@ -16688,8 +16718,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   ),
                   child: Text(
                     hasAllThreePhotos
-                        ? 'Tài xế đã chụp đủ 3 hình (Cân, Đến giao, Giao). Sau khi xác nhận Hoàn thành, đơn hàng sẽ đóng trên lịch trình của tài xế. Điều phối và Quản lý vẫn có thể đổi lại trạng thái đơn hàng khi cần.'
-                        : 'Chưa thể chuyển đơn hàng sang Hoàn thành vì tài xế chưa chụp đủ 3 hình bắt buộc (hiện còn thiếu: ${missingDocs.join(", ")}). Vui lòng yêu cầu tài xế chụp bổ sung đầy đủ.',
+                        ? 'Tài xế đã chụp đủ 4 bước giao hàng (Vào nhà máy, Ra nhà máy, Đến công trình, Giao hàng xong). Sau khi xác nhận Hoàn thành, đơn hàng sẽ đóng trên lịch trình của tài xế. Điều phối và Quản lý vẫn có thể đổi lại trạng thái đơn hàng khi cần.'
+                        : 'Chưa thể chuyển đơn hàng sang Hoàn thành vì tài xế chưa chụp đủ 4 bước giao hàng bắt buộc (hiện còn thiếu: ${missingDocs.join(", ")}). Vui lòng yêu cầu tài xế chụp bổ sung đầy đủ.',
                     style: TextStyle(
                       fontSize: 12,
                       height: 1.4,
@@ -16877,7 +16907,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       );
     }
 
-    final hasAllThreePhotos =
+    final hasAllFourPhotos =
+        (o['pump_slip_before_photo_url'] ?? '').toString().trim().isNotEmpty &&
         (o['weigh_slip_photo_url'] ?? '').toString().trim().isNotEmpty &&
         (o['arrival_photo_url'] ?? '').toString().trim().isNotEmpty &&
         (o['delivery_slip_photo_url'] ?? '').toString().trim().isNotEmpty;
@@ -16917,7 +16948,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
             final val = st['val'] as String;
             final label = st['label'] as String;
             final bool lockedCompletion =
-                val == 'completed' && !hasAllThreePhotos && current != 'completed';
+                val == 'completed' && !hasAllFourPhotos && current != 'completed';
             final c = lockedCompletion
                 ? const Color(0xFF94A3B8)
                 : (st['color'] as Color);
@@ -17008,6 +17039,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final o = orderData is Map
         ? Map<String, dynamic>.from(orderData)
         : <String, dynamic>{};
+    final factoryInUrl =
+        (o['pump_slip_before_photo_url'] ?? '').toString().trim();
     final weighUrl = (o['weigh_slip_photo_url'] ?? '').toString().trim();
     final arrivalUrl = (o['arrival_photo_url'] ?? '').toString().trim();
     final delivUrl = (o['delivery_slip_photo_url'] ?? '').toString().trim();
@@ -17067,21 +17100,26 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               ),
             ),
             child: Row(
-              mainAxisSize: MainAxisSize.min,
+              mainAxisSize: MainAxisSize.max,
               children: [
-                Icon(icon, size: 12, color: c),
-                const SizedBox(width: 3),
-                Text(
-                  shortLabel,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: has ? FontWeight.bold : FontWeight.w500,
-                    color: has ? activeColor : Colors.grey.shade600,
+                Icon(icon, size: 11.5, color: c),
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Text(
+                    shortLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      height: 1.15,
+                      fontWeight: has ? FontWeight.bold : FontWeight.w500,
+                      color: has ? activeColor : Colors.grey.shade600,
+                    ),
                   ),
                 ),
                 if (has) ...[
                   const SizedBox(width: 2),
-                  Icon(Icons.check_circle, size: 10, color: activeColor),
+                  Icon(Icons.check_circle, size: 10.5, color: activeColor),
                 ],
               ],
             ),
@@ -17090,71 +17128,113 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       );
     }
 
-    return Wrap(
-      spacing: 4,
-      runSpacing: 4,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    final b1Badge = badge(
+      shortLabel: "B1. Vào NM",
+      fullTitle: "B1. Vào nhà máy — Đồng hồ taplo",
+      url: factoryInUrl,
+      icon: Icons.speed_outlined,
+      activeColor: const Color(0xFF0284C7),
+      gpsLat: _asDouble(o['pump_slip_before_gps_lat']),
+      gpsLng: _asDouble(o['pump_slip_before_gps_lng']),
+      gpsAccuracy: _asDouble(o['pump_slip_before_gps_accuracy']),
+      gpsCapturedAt: (o['pump_slip_before_gps_captured_at'] ?? '').toString(),
+      photoGeoLabel: _geoSummary(o, 'pump_slip_before'),
+    );
+    final b2Badge = badge(
+      shortLabel: "B2. Phiếu cân",
+      fullTitle: "B2. Ra nhà máy — Phiếu cân",
+      url: weighUrl,
+      icon: Icons.scale_outlined,
+      activeColor: const Color(0xFF2563EB),
+      gpsLat: _asDouble(o['weigh_slip_gps_lat']),
+      gpsLng: _asDouble(o['weigh_slip_gps_lng']),
+      gpsAccuracy: _asDouble(o['weigh_slip_gps_accuracy']),
+      gpsCapturedAt: (o['weigh_slip_gps_captured_at'] ?? '').toString(),
+      photoGeoLabel: _geoSummary(o, 'weigh_slip'),
+    );
+    final b3Badge = badge(
+      shortLabel: "B3. Công trình",
+      fullTitle: "B3. Đến công trình — Đồng hồ taplo",
+      url: arrivalUrl,
+      icon: Icons.where_to_vote_outlined,
+      activeColor: const Color(0xFF7C3AED),
+      gpsLat: _asDouble(o['arrival_photo_gps_lat']),
+      gpsLng: _asDouble(o['arrival_photo_gps_lng']),
+      gpsAccuracy: _asDouble(o['arrival_photo_gps_accuracy']),
+      gpsCapturedAt: (o['arrival_photo_gps_captured_at'] ?? '').toString(),
+      photoGeoLabel: _geoSummary(o, 'arrival_photo'),
+    );
+    final b4Badge = badge(
+      shortLabel: "B4. BB giao",
+      fullTitle: "B4. Giao hàng xong — Biên bản giao hàng",
+      url: delivUrl,
+      icon: Icons.assignment_turned_in_outlined,
+      activeColor: const Color(0xFF15803D),
+      gpsLat: _asDouble(o['delivery_slip_gps_lat']),
+      gpsLng: _asDouble(o['delivery_slip_gps_lng']),
+      gpsAccuracy: _asDouble(o['delivery_slip_gps_accuracy']),
+      gpsCapturedAt: (o['delivery_slip_gps_captured_at'] ?? '').toString(),
+      photoGeoLabel: _geoSummary(o, 'delivery_slip'),
+    );
+
+    final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        badge(
-          shortLabel: "Cân",
-          fullTitle: "Phiếu cân hàng (Tài xế)",
-          url: weighUrl,
-          icon: Icons.scale_outlined,
-          activeColor: const Color(0xFF2563EB),
-          gpsLat: _asDouble(o['weigh_slip_gps_lat']),
-          gpsLng: _asDouble(o['weigh_slip_gps_lng']),
-          gpsAccuracy: _asDouble(o['weigh_slip_gps_accuracy']),
-          gpsCapturedAt: (o['weigh_slip_gps_captured_at'] ?? '').toString(),
-          photoGeoLabel: _geoSummary(o, 'weigh_slip'),
+        Row(
+          children: [
+            Expanded(child: b1Badge),
+            const SizedBox(width: 4),
+            Expanded(child: b2Badge),
+          ],
         ),
-        badge(
-          shortLabel: "Đến giao",
-          fullTitle: "Ảnh Đến điểm giao hàng (Tài xế)",
-          url: arrivalUrl,
-          icon: Icons.where_to_vote_outlined,
-          activeColor: const Color(0xFF7C3AED),
-          gpsLat: _asDouble(o['arrival_photo_gps_lat']),
-          gpsLng: _asDouble(o['arrival_photo_gps_lng']),
-          gpsAccuracy: _asDouble(o['arrival_photo_gps_accuracy']),
-          gpsCapturedAt: (o['arrival_photo_gps_captured_at'] ?? '').toString(),
-          photoGeoLabel: _geoSummary(o, 'arrival_photo'),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            Expanded(child: b3Badge),
+            const SizedBox(width: 4),
+            Expanded(child: b4Badge),
+          ],
         ),
-        badge(
-          shortLabel: "Giao",
-          fullTitle: "Phiếu giao hàng (Tài xế)",
-          url: delivUrl,
-          icon: Icons.assignment_turned_in_outlined,
-          activeColor: const Color(0xFF15803D),
-          gpsLat: _asDouble(o['delivery_slip_gps_lat']),
-          gpsLng: _asDouble(o['delivery_slip_gps_lng']),
-          gpsAccuracy: _asDouble(o['delivery_slip_gps_accuracy']),
-          gpsCapturedAt: (o['delivery_slip_gps_captured_at'] ?? '').toString(),
-          photoGeoLabel: _geoSummary(o, 'delivery_slip'),
-        ),
-        if (hasBreakdown)
-          badge(
-            shortLabel: "Báo hỏng",
-            fullTitle: "Ảnh Báo hỏng xe (Tài xế)",
-            url: breakUrl,
-            icon: Icons.car_crash_outlined,
-            activeColor: const Color(0xFFDC2626),
-            gpsLat: _asDouble(o['breakdown_gps_lat']),
-            gpsLng: _asDouble(o['breakdown_gps_lng']),
-            gpsAccuracy: _asDouble(o['breakdown_gps_accuracy']),
-            gpsCapturedAt: (o['breakdown_gps_captured_at'] ?? '').toString(),
+        if (hasExtraIncident) ...[
+          const SizedBox(height: 3),
+          Row(
+            children: [
+              if (hasBreakdown)
+                Expanded(
+                  child: badge(
+                    shortLabel: "Báo hỏng",
+                    fullTitle: "Ảnh Báo hỏng xe (Tài xế)",
+                    url: breakUrl,
+                    icon: Icons.car_crash_outlined,
+                    activeColor: const Color(0xFFDC2626),
+                    gpsLat: _asDouble(o['breakdown_gps_lat']),
+                    gpsLng: _asDouble(o['breakdown_gps_lng']),
+                    gpsAccuracy: _asDouble(o['breakdown_gps_accuracy']),
+                    gpsCapturedAt: (o['breakdown_gps_captured_at'] ?? '').toString(),
+                  ),
+                ),
+              if (hasBreakdown && (hasBreakdown || repairUrl.isNotEmpty))
+                const SizedBox(width: 4),
+              if (hasBreakdown || repairUrl.isNotEmpty)
+                Expanded(
+                  child: badge(
+                    shortLabel: "Sửa KT",
+                    fullTitle: "Báo cáo Sửa chữa (Kỹ thuật)",
+                    url: repairUrl,
+                    icon: Icons.build_circle_outlined,
+                    activeColor: const Color(0xFFD97706),
+                    gpsLat: _asDouble(o['repair_gps_lat']),
+                    gpsLng: _asDouble(o['repair_gps_lng']),
+                    gpsAccuracy: _asDouble(o['repair_gps_accuracy']),
+                    gpsCapturedAt: (o['repair_gps_captured_at'] ?? '').toString(),
+                  ),
+                ),
+            ],
           ),
-        if (hasBreakdown || repairUrl.isNotEmpty)
-          badge(
-            shortLabel: "Sửa KT",
-            fullTitle: "Báo cáo Sửa chữa (Kỹ thuật)",
-            url: repairUrl,
-            icon: Icons.build_circle_outlined,
-            activeColor: const Color(0xFFD97706),
-            gpsLat: _asDouble(o['repair_gps_lat']),
-            gpsLng: _asDouble(o['repair_gps_lng']),
-            gpsAccuracy: _asDouble(o['repair_gps_accuracy']),
-            gpsCapturedAt: (o['repair_gps_captured_at'] ?? '').toString(),
-          ),
+        ],
       ],
     );
   }

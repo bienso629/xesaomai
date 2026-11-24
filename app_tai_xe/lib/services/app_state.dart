@@ -287,27 +287,33 @@ class AppState extends ChangeNotifier {
         currentTrip!.orderId = oid;
       }
     }
+    double? parseDouble(dynamic raw) {
+      if (raw is num) return raw.toDouble();
+      return double.tryParse('${raw ?? ''}'.trim());
+    }
+
     final pBefore = (order['pump_slip_before_photo_url'] ?? '').toString().trim();
-    if (pBefore.isNotEmpty) currentTrip!.pumpBeforePhotoUrl = pBefore;
+    currentTrip!.pumpBeforePhotoUrl = pBefore.isNotEmpty ? pBefore : null;
+    currentTrip!.pumpBeforeOdoKm = parseDouble(order['pump_slip_before_odo_km']);
+    final pZalo = (order['pump_slip_before_zalo_status'] ?? '').toString().trim();
+    currentTrip!.pumpBeforeZaloStatus = pZalo.isNotEmpty ? pZalo : null;
+
     final wPhoto = (order['weigh_slip_photo_url'] ?? '').toString().trim();
-    if (wPhoto.isNotEmpty) {
-      currentTrip!.weighSlipPhotoUrl = wPhoto;
-      final wTon = order['weigh_slip_tonnage'];
-      if (wTon is num) {
-        currentTrip!.weighTonnage = wTon.toDouble();
-      } else {
-        final parsedTon = double.tryParse('${wTon ?? ''}');
-        if (parsedTon != null) currentTrip!.weighTonnage = parsedTon;
-      }
-    }
+    currentTrip!.weighSlipPhotoUrl = wPhoto.isNotEmpty ? wPhoto : null;
+    currentTrip!.weighTonnage = parseDouble(order['weigh_slip_tonnage']);
+    final wZalo = (order['weigh_slip_zalo_status'] ?? '').toString().trim();
+    currentTrip!.weighOrderStatus = wZalo.isNotEmpty ? wZalo : null;
+
     final aPhoto = (order['arrival_photo_url'] ?? '').toString().trim();
-    if (aPhoto.isNotEmpty) {
-      currentTrip!.arrivalPhotoUrl = aPhoto;
-    }
+    currentTrip!.arrivalPhotoUrl = aPhoto.isNotEmpty ? aPhoto : null;
+    currentTrip!.arrivalOdoKm = parseDouble(order['arrival_photo_odo_km']);
+    final aZalo = (order['arrival_photo_zalo_status'] ?? '').toString().trim();
+    currentTrip!.arrivalZaloStatus = aZalo.isNotEmpty ? aZalo : null;
+
     final dPhoto = (order['delivery_slip_photo_url'] ?? '').toString().trim();
-    if (dPhoto.isNotEmpty) {
-      currentTrip!.deliverySlipPhotoUrl = dPhoto;
-    }
+    currentTrip!.deliverySlipPhotoUrl = dPhoto.isNotEmpty ? dPhoto : null;
+    final dZalo = (order['delivery_slip_zalo_status'] ?? '').toString().trim();
+    currentTrip!.deliveryZaloStatus = dZalo.isNotEmpty ? dZalo : null;
     if (order['has_breakdown'] == true) {
       currentTrip!.hasBreakdown = true;
       currentTrip!.breakdownReason = (order['breakdown_reason'] ?? '').toString();
@@ -508,14 +514,18 @@ class AppState extends ChangeNotifier {
     return true;
   }
 
-  // Ảnh bơm hàng TRƯỚC KHI BƠM (Tài xế chụp, có GPS)
-  void recordPumpBeforePhoto({required String photoUrl}) {
+  // B1. Vào nhà máy: chụp Đồng hồ taplo (kèm GPS & ODO)
+  void recordPumpBeforePhoto({required String photoUrl, double? odoKm}) {
     if (currentTrip == null) return;
     currentTrip!.pumpBeforePhotoUrl = photoUrl;
+    if (odoKm != null && odoKm > 0) {
+      currentTrip!.pumpBeforeOdoKm = odoKm;
+    }
+    currentTrip!.pumpBeforeTime = DateTime.now();
     notifyListeners();
   }
 
-  // Gửi Phiếu Cân (OCR mã, tấn, giờ cân)
+  // B2. Ra nhà máy: chụp Phiếu cân (kèm GPS, mã, tấn)
   void recordWeighSlip({
     required String photoUrl,
     double? tonnage,
@@ -527,24 +537,27 @@ class AppState extends ChangeNotifier {
       currentTrip!.weighTonnage = tonnage;
     }
     currentTrip!.weighTime = weighTime;
-    currentTrip!.weighOrderStatus = "da gui Zalo";
+    currentTrip!.weighOrderStatus = "pending";
     notifyListeners();
   }
 
-  // Ảnh ĐẾN ĐIỂM GIAO (Tài xế chụp kèm GPS, bước 3 luồng mới)
-  void recordArrivalPhoto({required String photoUrl}) {
+  // B3. Đến công trình: chụp Đồng hồ taplo (kèm GPS & ODO)
+  void recordArrivalPhoto({required String photoUrl, double? odoKm}) {
     if (currentTrip == null) return;
     currentTrip!.arrivalPhotoUrl = photoUrl;
+    if (odoKm != null && odoKm > 0) {
+      currentTrip!.arrivalOdoKm = odoKm;
+    }
     currentTrip!.arrivalTime = DateTime.now();
     notifyListeners();
   }
 
-  // Gửi Phiếu Giao Hàng (Tự động đẩy Zalo OA group)
+  // B4. Giao hàng xong: chụp Biên bản giao hàng (Tự động đẩy Zalo OA group)
   void recordDeliverySlip({required String photoUrl}) {
     if (currentTrip == null) return;
     currentTrip!.deliverySlipPhotoUrl = photoUrl;
     currentTrip!.deliveryTime = DateTime.now();
-    currentTrip!.deliveryZaloStatus = "da gui Zalo OA";
+    currentTrip!.deliveryZaloStatus = "pending";
     notifyListeners();
   }
 

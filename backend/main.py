@@ -14,7 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import unicodedata
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 import requests
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional, List, Any
@@ -451,13 +451,18 @@ class MilestonePumpDone(BaseModel):
 
 class OrderAttachmentSubmit(BaseModel):
     # Hình chụp chứng từ / sự cố gắn vào đơn hàng (POST /api/v1/orders/{order_id}/attachment)
-    # DUY NHẤT 4 trạng thái: pump_slip_before (Trước bơm) | weigh_slip (Phiếu cân) |
-    # arrival_photo (Đến điểm giao) | delivery_slip (Phiếu giao) — ngoài lề: breakdown, repair
+    # 4 bước giao hàng bắt buộc theo trình tự:
+    #   B1. pump_slip_before : Vào nhà máy (chụp Đồng hồ taplo, có thể kèm odo_km)
+    #   B2. weigh_slip       : Ra nhà máy (chụp Phiếu cân)
+    #   B3. arrival_photo    : Đến công trình (chụp Đồng hồ taplo, có thể kèm odo_km)
+    #   B4. delivery_slip    : Giao hàng xong (chụp Biên bản giao hàng)
+    # Ngoài lề: breakdown (Báo hỏng), repair (Sửa chữa)
     photo_type: str
     photo_base64: str
     note: Optional[str] = None
     tonnage: Optional[float] = None
     slip_code: Optional[str] = None
+    odo_km: Optional[float] = None
     location: Optional[str] = None
     repair_status: Optional[str] = None  # fixed | repairing
     # Tọa độ GPS thực tế của thiết bị lúc chụp ảnh
@@ -628,22 +633,79 @@ ZALO_OA_DDL = [
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (group_id, zalo_user_id)
     )""",
+    # Bảng cấu hình hệ thống (vd: bật/tắt kết nối Zalo OA)
+    """CREATE TABLE IF NOT EXISTS system_settings (
+        key VARCHAR(100) PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_by VARCHAR(150),
+        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    )""",
 ]
 
 # Loại ảnh gắn vào đơn hàng -> tiền tố cột trong bảng orders
-# DUY NHẤT 4 trạng thái chụp hình của Tài xế theo luồng nghiệp vụ:
-#   1. Trước bơm        -> so GPS với Nơi nhận hàng
-#   2. Phiếu cân        -> so GPS với Nơi nhận hàng
-#   3. Đến điểm giao    -> so GPS với Điểm giao hàng
-#   4. Phiếu giao       -> so GPS với Điểm giao hàng
+# Chuẩn hóa 4 bước giao hàng bắt buộc theo đúng trình tự chuyến:
+#   B1. Vào nhà máy      (pump_slip_before) -> chụp Đồng hồ taplo, so GPS với Nơi nhận hàng
+#   B2. Ra nhà máy       (weigh_slip)       -> chụp Phiếu cân, so GPS với Nơi nhận / Điểm giao
+#   B3. Đến công trình   (arrival_photo)    -> chụp Đồng hồ taplo, so GPS với Điểm giao hàng
+#   B4. Giao hàng xong   (delivery_slip)    -> chụp Biên bản giao hàng, so GPS với Điểm giao hàng
 ORDER_PHOTO_PREFIX = {
-    "pump_slip_before": "pump_slip_before",  # 1. Trước khi bơm (Tài xế)
-    "weigh_slip": "weigh_slip",              # 2. Phiếu cân (Tài xế)
-    "arrival_photo": "arrival_photo",        # 3. Đến điểm giao (Tài xế)
-    "delivery_slip": "delivery_slip",        # 4. Phiếu giao hàng (Tài xế)
-    # Ngoài 4 trạng thái trên, vẫn giữ loại báo cáo sự cố của tài xế:
+    "pump_slip_before": "pump_slip_before",  # B1. Vào nhà máy (Đồng hồ taplo)
+    "weigh_slip": "weigh_slip",              # B2. Ra nhà máy (Phiếu cân)
+    "arrival_photo": "arrival_photo",        # B3. Đến công trình (Đồng hồ taplo)
+    "delivery_slip": "delivery_slip",        # B4. Giao hàng xong (Biên bản giao hàng)
+    # Ngoài 4 bước giao hàng, vẫn giữ loại báo cáo sự cố của tài xế / kỹ thuật:
     "breakdown": "breakdown",
     "repair": "repair",
+}
+
+DELIVERY_STEP_SEQUENCE = (
+    "pump_slip_before",
+    "weigh_slip",
+    "arrival_photo",
+    "delivery_slip",
+)
+
+DELIVERY_STEP_META = {
+    "pump_slip_before": {
+        "step_no": 1,
+        "short_label": "B1. Vào nhà máy",
+        "title": "B1. Vào nhà máy",
+        "doc_label": "Đồng hồ taplo",
+        "photo_col": "pump_slip_before_photo_url",
+        "time_col": "pump_slip_before_time",
+        "odo_col": "pump_slip_before_odo_km",
+        "note_col": "pump_slip_before_note",
+    },
+    "weigh_slip": {
+        "step_no": 2,
+        "short_label": "B2. Ra nhà máy",
+        "title": "B2. Ra nhà máy",
+        "doc_label": "Phiếu cân",
+        "photo_col": "weigh_slip_photo_url",
+        "time_col": "weigh_slip_time",
+        "odo_col": None,
+        "note_col": None,
+    },
+    "arrival_photo": {
+        "step_no": 3,
+        "short_label": "B3. Đến công trình",
+        "title": "B3. Đến công trình",
+        "doc_label": "Đồng hồ taplo",
+        "photo_col": "arrival_photo_url",
+        "time_col": "arrival_photo_time",
+        "odo_col": "arrival_photo_odo_km",
+        "note_col": "arrival_photo_note",
+    },
+    "delivery_slip": {
+        "step_no": 4,
+        "short_label": "B4. Giao hàng xong",
+        "title": "B4. Giao hàng xong",
+        "doc_label": "Biên bản giao hàng",
+        "photo_col": "delivery_slip_photo_url",
+        "time_col": "delivery_slip_time",
+        "odo_col": None,
+        "note_col": "delivery_slip_note",
+    },
 }
 
 ORDER_ATTACHMENT_DDL = [
@@ -658,21 +720,23 @@ ORDER_ATTACHMENT_DDL = [
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_radius_m INTEGER",
     # Đơn vị vận chuyển do điều phối nhập tay khi chọn Xe thuê ngoài (RENTAL)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS carrier_name VARCHAR(255)",
-    # Phiếu bơm hàng: 2 ảnh bắt buộc do Tài xế chụp
+    # B1. Vào nhà máy (Đồng hồ taplo)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS pump_slip_before_photo_url TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS pump_slip_before_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS pump_slip_before_by VARCHAR(150)",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS pump_slip_before_note TEXT",
-    # Phiếu cân
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS pump_slip_before_odo_km DOUBLE PRECISION",
+    # B2. Ra nhà máy (Phiếu cân)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_photo_url TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_tonnage DOUBLE PRECISION",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_code VARCHAR(100)",
-    # Phiếu giao hàng
-    # 3. Ảnh Đến điểm giao hàng (luồng 4 trạng thái mới)
+    # B3. Đến công trình (Đồng hồ taplo)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_url TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_note TEXT",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_odo_km DOUBLE PRECISION",
+    # B4. Giao hàng xong (Biên bản giao hàng)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_photo_url TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_note TEXT",
@@ -690,6 +754,20 @@ ORDER_ATTACHMENT_DDL = [
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS repair_note TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS repair_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS repair_by VARCHAR(150)",
+    # Lịch sử chỉ số Km ODO theo từng sự kiện chụp Taplo của xe
+    """CREATE TABLE IF NOT EXISTS vehicle_odo_history (
+        id SERIAL PRIMARY KEY,
+        plate_number VARCHAR(50) NOT NULL,
+        source_type VARCHAR(50) NOT NULL,
+        source_id INT,
+        order_code VARCHAR(100),
+        odo_km DOUBLE PRECISION NOT NULL,
+        photo_url TEXT,
+        recorded_by VARCHAR(150),
+        note TEXT,
+        recorded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_vehicle_odo_history_plate_time ON vehicle_odo_history(plate_number, recorded_at DESC)",
 ]
 # Tọa độ GPS thực tế lúc chụp cho từng loại ảnh
 for _prefix in ORDER_PHOTO_PREFIX.values():
@@ -698,6 +776,13 @@ for _prefix in ORDER_PHOTO_PREFIX.values():
         f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {_prefix}_gps_lng DOUBLE PRECISION",
         f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {_prefix}_gps_accuracy DOUBLE PRECISION",
         f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {_prefix}_gps_captured_at TIMESTAMP WITH TIME ZONE",
+    ]
+# Trạng thái tự động đẩy thông báo kèm ảnh về nhóm Zalo OA ở cả 4 bước giao hàng
+for _step_prefix in DELIVERY_STEP_SEQUENCE:
+    ORDER_ATTACHMENT_DDL += [
+        f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {_step_prefix}_zalo_status VARCHAR(30)",
+        f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {_step_prefix}_zalo_sent_at TIMESTAMP WITH TIME ZONE",
+        f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {_step_prefix}_zalo_error TEXT",
     ]
 # GPS riêng của từng ảnh trong 5 ảnh kiểm tra xe
 ORDER_ATTACHMENT_DDL.append(
@@ -745,10 +830,10 @@ DEFAULT_ORDER_POINT_RADIUS_M = 1500
 
 # Loại ảnh -> nhãn hiển thị, dùng khi đối chiếu GPS ảnh với Nơi nhận / Điểm giao
 ORDER_PHOTO_GEO_LABELS = {
-    "pump_slip_before": "Trước khi bơm",
-    "weigh_slip": "Phiếu cân",
-    "arrival_photo": "Đến điểm giao",
-    "delivery_slip": "Phiếu giao hàng",
+    "pump_slip_before": "B1. Vào nhà máy (Đồng hồ taplo)",
+    "weigh_slip": "B2. Ra nhà máy (Phiếu cân)",
+    "arrival_photo": "B3. Đến công trình (Đồng hồ taplo)",
+    "delivery_slip": "B4. Giao hàng xong (Biên bản giao hàng)",
     "breakdown": "Báo hỏng xe",
     "repair": "Sửa chữa xe",
 }
@@ -3178,19 +3263,127 @@ def _zalo_run_sync(started_by: str):
                            "finished_at": datetime.now(timezone.utc).isoformat(), "started_by": started_by})
 
 
+ZALO_OA_ENABLED_SETTING_KEY = "zalo_oa_enabled"
+
+
+class ZaloOaConfigIn(BaseModel):
+    enabled: bool
+
+
+def _parse_bool_setting(raw_value: Optional[str], default: bool = False) -> bool:
+    if raw_value is None:
+        return default
+    return str(raw_value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _get_zalo_oa_enabled_info(cur=None) -> dict:
+    """Đọc trạng thái bật/tắt kết nối Zalo OA từ system_settings (mặc định: TẮT)."""
+    own_conn = None
+    try:
+        if cur is None:
+            own_conn = get_db()
+            cur = own_conn.cursor()
+        cur.execute(
+            "SELECT value, updated_by, updated_at FROM system_settings WHERE key = %s",
+            (ZALO_OA_ENABLED_SETTING_KEY,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return {"enabled": False, "updated_by": None, "updated_at": None}
+        return {
+            "enabled": _parse_bool_setting(row.get("value"), default=False),
+            "updated_by": row.get("updated_by"),
+            "updated_at": row.get("updated_at"),
+        }
+    except Exception:
+        return {"enabled": False, "updated_by": None, "updated_at": None}
+    finally:
+        if own_conn is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
+            try:
+                own_conn.close()
+            except Exception:
+                pass
+
+
+def _is_zalo_oa_enabled(cur=None) -> bool:
+    return bool(_get_zalo_oa_enabled_info(cur=cur)["enabled"])
+
+
+def _require_zalo_oa_enabled(action_label: Optional[str] = None):
+    if not _is_zalo_oa_enabled():
+        prefix = (
+            f"Tính năng kết nối Zalo OA đang tắt, không thể {action_label}."
+            if action_label
+            else "Tính năng kết nối Zalo OA đang tắt, không thể gửi tin nhắn lên nhóm Zalo OA hoặc gọi API Zalo OA."
+        )
+        raise HTTPException(
+            status_code=403,
+            detail=f"{prefix} Vui lòng bật kết nối trong Cấu hình > Cấu hình Zalo OA.",
+        )
+
+
+def _set_zalo_oa_enabled(enabled: bool, updated_by: str) -> dict:
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """INSERT INTO system_settings (key, value, updated_by, updated_at)
+               VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+               ON CONFLICT (key) DO UPDATE SET
+                   value = EXCLUDED.value,
+                   updated_by = EXCLUDED.updated_by,
+                   updated_at = CURRENT_TIMESTAMP""",
+            (ZALO_OA_ENABLED_SETTING_KEY, "true" if enabled else "false", updated_by),
+        )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Không lưu được cấu hình Zalo OA: {e}")
+    finally:
+        cur.close()
+        conn.close()
+    return _zalo_status_payload()
+
+
 def _zalo_status_payload():
     conn = get_db()
     cur = conn.cursor()
-    row = _zalo_token_row(cur)
-    cur.close()
-    conn.close()
+    try:
+        row = _zalo_token_row(cur)
+        enabled_info = _get_zalo_oa_enabled_info(cur=cur)
+        cur.execute("SELECT COUNT(*) AS cnt FROM zalo_oa_chat_groups")
+        group_count = int((cur.fetchone() or {}).get("cnt") or 0)
+        cur.execute(
+            """SELECT COUNT(*) AS cnt FROM customers
+               WHERE is_active = TRUE
+                 AND COALESCE(source, 'manual') <> 'zalo_oa'
+                 AND zalo_group_id IS NOT NULL
+                 AND TRIM(zalo_group_id) <> ''"""
+        )
+        linked_customer_count = int((cur.fetchone() or {}).get("cnt") or 0)
+    finally:
+        cur.close()
+        conn.close()
     with _zalo_lock:
         sync = dict(_zalo_sync)
+    updated_at = enabled_info.get("updated_at")
+    enabled_flag = bool(enabled_info.get("enabled"))
     return {
         "configured": _zalo_configured(),
+        "enabled": enabled_flag,
+        "enabled_updated_by": enabled_info.get("updated_by"),
+        "enabled_updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
         "connected": bool(row),
+        "can_send_group_message": enabled_flag and bool(row),
         "oa_id": row["oa_id"] if row else None,
         "authorized_by": row["authorized_by"] if row else None,
+        "group_count": group_count,
+        "linked_customer_count": linked_customer_count,
+        "order_auto_push_enabled": bool(ZALO_OA_ORDER_PUSH_ENABLED),
         "sync": sync,
     }
 
@@ -3200,8 +3393,18 @@ def zalo_oa_status(current_user: dict = Depends(require_dispatch_staff)):
     return _zalo_status_payload()
 
 
+@app.put("/api/v1/zalo-oa/config")
+def update_zalo_oa_config(
+    body: ZaloOaConfigIn,
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Bật/tắt tính năng kết nối Zalo OA (chỉ Admin, Quản lý, Điều phối)."""
+    return _set_zalo_oa_enabled(body.enabled, current_user["username"])
+
+
 @app.post("/api/v1/zalo-oa/authorize-url")
 def zalo_oa_authorize_url(current_user: dict = Depends(require_dispatch_staff)):
+    _require_zalo_oa_enabled()
     if not _zalo_configured():
         raise HTTPException(status_code=503, detail="Máy chủ chưa cấu hình ZALO_APP_ID / ZALO_APP_SECRET")
     verifier = secrets.token_urlsafe(48)[:64]
@@ -3244,7 +3447,7 @@ def zalo_oa_callback(code: Optional[str] = None, state: Optional[str] = None, oa
         st = cur.fetchone()
         conn.commit()
         if not st:
-            return _zalo_html("Liên kết đã hết hạn", "Hãy bấm lại nút Nhóm Zalo OA trong ứng dụng để kết nối.", False)
+            return _zalo_html("Liên kết đã hết hạn", "Hãy mở lại mục Cấu hình > Cấu hình Zalo OA trong ứng dụng để kết nối.", False)
         res = requests.post(
             f"{ZALO_OAUTH_BASE}/v4/oa/access_token",
             headers={"secret_key": ZALO_APP_SECRET},
@@ -3311,6 +3514,7 @@ def _zalo_try_heal_from_crm() -> bool:
 
 @app.post("/api/v1/zalo-oa/sync", status_code=status.HTTP_202_ACCEPTED)
 def zalo_oa_sync(current_user: dict = Depends(require_dispatch_staff)):
+    _require_zalo_oa_enabled()
     if not _zalo_configured():
         raise HTTPException(status_code=503, detail="Máy chủ chưa cấu hình ZALO_APP_ID / ZALO_APP_SECRET")
     status_now = _zalo_status_payload()
@@ -3390,6 +3594,7 @@ def zalo_oa_groups(current_user: dict = Depends(require_dispatch_staff)):
     Luôn gọi Zalo để lấy danh sách mới nhất rồi ghi đè vào bảng zalo_oa_groups;
     khi Zalo lỗi (mất quyền, nghẽn mạng) trả về bản cache gần nhất kèm cảnh báo.
     """
+    _require_zalo_oa_enabled()
     if not _zalo_configured():
         raise HTTPException(status_code=503, detail="Máy chủ chưa cấu hình ZALO_APP_ID / ZALO_APP_SECRET")
     conn = get_db()
@@ -3778,6 +3983,7 @@ def _zalo_fetch_oa_chat_groups(token: str) -> list:
 @app.post("/api/v1/zalo-oa/chat-groups/refresh")
 def zalo_oa_chat_groups_refresh(current_user: dict = Depends(require_dispatch_staff)):
     """Kết nối Zalo OA và đồng bộ trực tiếp danh sách nhóm Zalo OA thực tế về phần mềm."""
+    _require_zalo_oa_enabled()
     if not _zalo_configured():
         raise HTTPException(status_code=503, detail="Máy chủ chưa cấu hình ZALO_APP_ID / ZALO_APP_SECRET")
 
@@ -3927,9 +4133,666 @@ def zalo_oa_chat_groups_refresh(current_user: dict = Depends(require_dispatch_st
         conn.close()
 
 
+def _public_base_url() -> str:
+    explicit = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    parsed = urlsplit(ZALO_REDIRECT_URI or "")
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    return "https://saomai-api.type.vn"
+
+
+def _build_public_upload_url(path: Optional[str]) -> str:
+    raw = (path or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+    return f"{_public_base_url()}/{raw.lstrip('/')}"
+
+
+def _normalize_order_photo_type(raw_type: Optional[str]) -> str:
+    ptype = (raw_type or "").strip().lower()
+    if ptype in ("pump_before", "pump_slip_before", "factory_in", "enter_factory", "vao_nha_may", "b1"):
+        return "pump_slip_before"
+    if ptype in ("weigh", "weigh_slip", "factory_out", "leave_factory", "ra_nha_may", "b2"):
+        return "weigh_slip"
+    if ptype in ("arrival", "arrival_photo", "site_arrival", "arrive_site", "den_cong_trinh", "b3"):
+        return "arrival_photo"
+    if ptype in ("delivery", "delivery_slip", "delivery_done", "handover", "giao_hang_xong", "b4"):
+        return "delivery_slip"
+    return ptype
+
+
+def _validate_delivery_step_sequence(existing: dict, ptype: str) -> Optional[str]:
+    """Kiểm tra bắt buộc trình tự 4 bước giao hàng: B1 -> B2 -> B3 -> B4.
+    Trả về thông báo lỗi tiếng Việt nếu tài xế bỏ qua bước trước đó, ngược lại trả None.
+    Cho phép chụp lại bước đã hoàn thành hoặc bước kế tiếp hợp lệ.
+    """
+    if ptype not in DELIVERY_STEP_SEQUENCE:
+        return None
+    step_idx = DELIVERY_STEP_SEQUENCE.index(ptype)
+    if step_idx == 0:
+        return None
+    for prev_idx in range(step_idx):
+        prev_type = DELIVERY_STEP_SEQUENCE[prev_idx]
+        prev_meta = DELIVERY_STEP_META[prev_type]
+        if not (existing.get(prev_meta["photo_col"]) or "").strip():
+            cur_meta = DELIVERY_STEP_META[ptype]
+            return (
+                f"Vui lòng hoàn thành {prev_meta['title']} (chụp {prev_meta['doc_label']}) "
+                f"trước khi thực hiện {cur_meta['title']} (chụp {cur_meta['doc_label']})."
+            )
+    return None
+
+
+def _evaluate_order_photo_geo_warning(
+    existing: dict,
+    ptype: str,
+    gps_lat: float,
+    gps_lng: float,
+) -> Optional[str]:
+    """Đánh giá khoảng cách GPS lúc chụp so với bán kính Nơi nhận / Điểm giao.
+    KHÔNG chặn tài xế gửi ảnh hay chuyển bước; chỉ trả về chuỗi cảnh báo nếu vượt quá bán kính
+    hoặc đơn chưa khai báo tọa độ điểm để app thông báo và Điều phối theo dõi.
+    """
+    if ptype not in DELIVERY_STEP_SEQUENCE:
+        return None
+
+    pickup_lat = _as_float(existing.get("pickup_lat"))
+    pickup_lng = _as_float(existing.get("pickup_lng"))
+    pickup_radius = max(int(existing.get("pickup_radius_m") or DEFAULT_ORDER_POINT_RADIUS_M), 1000)
+
+    delivery_lat = _as_float(existing.get("delivery_lat"))
+    delivery_lng = _as_float(existing.get("delivery_lng"))
+    delivery_radius = max(int(existing.get("delivery_radius_m") or DEFAULT_ORDER_POINT_RADIUS_M), 1000)
+
+    p_label = ORDER_PHOTO_GEO_LABELS.get(ptype, ptype)
+
+    if ptype == "pump_slip_before":
+        if pickup_lat is None or pickup_lng is None:
+            return "Đơn hàng chưa có tọa độ Nơi nhận hàng để đối chiếu bán kính GPS."
+        dist_to_target = round(haversine_distance(gps_lat, gps_lng, pickup_lat, pickup_lng))
+        if dist_to_target > pickup_radius:
+            return (
+                f"Vị trí chụp ảnh ({p_label}) cách Nơi nhận hàng {dist_to_target}m, "
+                f"vượt quá bán kính cho phép ({pickup_radius}m)."
+            )
+        return None
+
+    if ptype in ("arrival_photo", "delivery_slip"):
+        if delivery_lat is None or delivery_lng is None:
+            return "Đơn hàng chưa có tọa độ Điểm giao hàng để đối chiếu bán kính GPS."
+        dist_to_target = round(haversine_distance(gps_lat, gps_lng, delivery_lat, delivery_lng))
+        if dist_to_target > delivery_radius:
+            return (
+                f"Vị trí chụp ảnh ({p_label}) cách Điểm giao hàng {dist_to_target}m, "
+                f"vượt quá bán kính cho phép ({delivery_radius}m)."
+            )
+        return None
+
+    if ptype == "weigh_slip":
+        has_pickup = pickup_lat is not None and pickup_lng is not None
+        has_delivery = delivery_lat is not None and delivery_lng is not None
+        if not has_pickup and not has_delivery:
+            return "Đơn hàng chưa có tọa độ Nơi nhận hàng hoặc Điểm giao hàng để đối chiếu Phiếu cân."
+
+        dist_pickup = round(haversine_distance(gps_lat, gps_lng, pickup_lat, pickup_lng)) if has_pickup else None
+        dist_delivery = round(haversine_distance(gps_lat, gps_lng, delivery_lat, delivery_lng)) if has_delivery else None
+        matched_pickup = has_pickup and (dist_pickup <= pickup_radius)
+        matched_delivery = has_delivery and (dist_delivery <= delivery_radius)
+
+        if not matched_pickup and not matched_delivery:
+            err_parts = []
+            if has_pickup:
+                err_parts.append(f"cách Nơi nhận hàng {dist_pickup}m (cho phép {pickup_radius}m)")
+            if has_delivery:
+                err_parts.append(f"cách Điểm giao hàng {dist_delivery}m (cho phép {delivery_radius}m)")
+            return f"Vị trí chụp ảnh ({p_label}) {', và '.join(err_parts)}, vượt quá bán kính cho phép."
+        return None
+
+    return None
+
+
+def _lookup_customer_zalo_info(cur, customer_code: Optional[str]) -> dict:
+    code_clean = (customer_code or "").strip()
+    if not code_clean:
+        return {"group_id": "", "group_name": "", "customer_name": ""}
+    cur.execute(
+        """SELECT code, name, zalo_group_id, zalo_group_name
+           FROM customers
+           WHERE is_active = TRUE
+             AND (
+                 LOWER(TRIM(COALESCE(code, ''))) = LOWER(TRIM(%s))
+                 OR LOWER(TRIM(COALESCE(name, ''))) = LOWER(TRIM(%s))
+             )
+           ORDER BY
+             (CASE WHEN NULLIF(TRIM(COALESCE(zalo_group_id, '')), '') IS NOT NULL THEN 0 ELSE 1 END),
+             (CASE WHEN LOWER(TRIM(COALESCE(code, ''))) = LOWER(TRIM(%s)) THEN 0 ELSE 1 END),
+             id ASC
+           LIMIT 1""",
+        (code_clean, code_clean, code_clean),
+    )
+    row = cur.fetchone()
+    if not row:
+        return {"group_id": "", "group_name": "", "customer_name": ""}
+    gid = (row.get("zalo_group_id") or "").strip()
+    gname = (row.get("zalo_group_name") or "").strip()
+    cname = (row.get("name") or row.get("code") or "").strip()
+    if not gid and gname:
+        cur.execute(
+            """SELECT group_id, name FROM zalo_oa_chat_groups
+               WHERE LOWER(TRIM(COALESCE(name, ''))) = LOWER(TRIM(%s))
+               LIMIT 1""",
+            (gname,),
+        )
+        g_row = cur.fetchone()
+        if g_row:
+            gid = (g_row.get("group_id") or "").strip()
+            gname = (g_row.get("name") or gname).strip()
+    return {"group_id": gid, "group_name": gname, "customer_name": cname}
+
+
+def _resolve_order_zalo_group(cur, order_row: dict) -> dict:
+    """Xác định nhóm Zalo OA (group_id, group_name, customer_name) của đơn hàng."""
+    explicit_gid = (order_row.get("customer_group_id") or "").strip()
+    cust_code = (order_row.get("customer_code") or "").strip()
+    cust_info = _lookup_customer_zalo_info(cur, cust_code)
+    customer_name = cust_info.get("customer_name") or cust_code
+
+    if explicit_gid:
+        gname = cust_info.get("group_name") or ""
+        if not gname:
+            try:
+                cur.execute(
+                    "SELECT name FROM zalo_oa_chat_groups WHERE group_id = %s LIMIT 1",
+                    (explicit_gid,),
+                )
+                g_row = cur.fetchone()
+                if g_row:
+                    gname = (g_row.get("name") or "").strip()
+            except Exception:
+                pass
+        return {
+            "group_id": explicit_gid,
+            "group_name": gname,
+            "customer_name": customer_name,
+        }
+
+    return {
+        "group_id": cust_info.get("group_id") or "",
+        "group_name": cust_info.get("group_name") or "",
+        "customer_name": customer_name,
+    }
+
+
+def _format_odo_display(val: Optional[float]) -> str:
+    if val is None:
+        return ""
+    try:
+        f = float(val)
+        if f <= 0:
+            return ""
+        if abs(f - round(f)) < 1e-6:
+            return f"{int(round(f)):,}".replace(",", ".")
+        return f"{f:,.1f}".replace(",", ".")
+    except Exception:
+        return ""
+
+
+def _format_order_step_zalo_message(
+    order_row: dict,
+    ptype: str,
+    actor: str,
+    *,
+    customer_name: str = "",
+    product_name: str = "",
+    odo_km: Optional[float] = None,
+    tonnage: Optional[float] = None,
+    slip_code: Optional[str] = None,
+    note: Optional[str] = None,
+    event_time: Optional[datetime] = None,
+) -> str:
+    """Tạo nội dung bản tin chuẩn thống nhất đẩy về nhóm Zalo OA cho cả 4 bước giao hàng."""
+    meta = DELIVERY_STEP_META.get(ptype) or {
+        "title": ORDER_PHOTO_GEO_LABELS.get(ptype, ptype),
+        "doc_label": "Ảnh chứng từ",
+    }
+    tz_vn = timezone(timedelta(hours=7))
+    ts = event_time or datetime.now(tz_vn)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc).astimezone(tz_vn)
+    else:
+        ts = ts.astimezone(tz_vn)
+    time_str = ts.strftime("%H:%M %d/%m/%Y")
+
+    order_code = (order_row.get("order_code") or f"#{order_row.get('id', '')}").strip()
+    plate = (order_row.get("assigned_vehicle_plate") or "").strip() or "Chưa gắn xe"
+    driver = (actor or "").strip() or "Tài xế"
+    cust_disp = (customer_name or order_row.get("customer_code") or "").strip()
+    prod_parts = [
+        p for p in (
+            (product_name or "").strip(),
+            (order_row.get("product_detail") or "").strip(),
+        )
+        if p
+    ]
+    prod_disp = " - ".join(dict.fromkeys(prod_parts))
+    pickup_addr = (order_row.get("pickup_address") or "").strip()
+    delivery_addr = (order_row.get("delivery_address") or "").strip()
+
+    lines = [
+        f"[CẬP NHẬT GIAO HÀNG - {meta['title']}]",
+        f"- Mã lệnh: {order_code}",
+        f"- Xe / Tài xế: {plate} | {driver}",
+    ]
+    if cust_disp:
+        lines.append(f"- Khách hàng: {cust_disp}")
+    if prod_disp:
+        lines.append(f"- Hàng hóa: {prod_disp}")
+    if pickup_addr:
+        lines.append(f"- Nơi nhận: {pickup_addr}")
+    if delivery_addr:
+        lines.append(f"- Công trình / Điểm giao: {delivery_addr}")
+    lines.append(f"- Chứng từ: {meta['doc_label']}")
+
+    if ptype in ("pump_slip_before", "arrival_photo"):
+        odo_text = _format_odo_display(odo_km)
+        if odo_text:
+            lines.append(f"- Chỉ số Km đồng hồ taplo (ODO): {odo_text} km")
+    elif ptype == "weigh_slip":
+        if tonnage is not None:
+            try:
+                t_val = float(tonnage)
+                if t_val > 0:
+                    lines.append(f"- Khối lượng phiếu cân: {t_val:g} tấn")
+            except Exception:
+                pass
+        if (slip_code or "").strip():
+            lines.append(f"- Mã phiếu cân: {(slip_code or '').strip()}")
+
+    if (note or "").strip():
+        lines.append(f"- Ghi chú: {(note or '').strip()}")
+    lines.append(f"- Thời gian ghi nhận: {time_str}")
+    return "\n".join(lines)
+
+
+def _zalo_send_group_photo_message(
+    group_id: str,
+    text: str,
+    image_url: Optional[str] = None,
+) -> dict:
+    """Gửi tin nhắn kèm ảnh chứng từ từ Zalo OA vào nhóm chat GMF (/v3.0/oa/group/message)."""
+    if not _is_zalo_oa_enabled():
+        return {
+            "ok": False,
+            "disabled": True,
+            "error": "Tính năng kết nối Zalo OA đang tắt, không thể gửi tin nhắn lên nhóm Zalo OA.",
+        }
+    token = _zalo_access_token()
+    headers = {
+        "access_token": token,
+        "appsecret_proof": _zalo_appsecret_proof(token),
+        "Content-Type": "application/json",
+    }
+    clean_text = (text or "").strip()[:2000]
+    clean_img = (image_url or "").strip()
+
+    msg_obj: dict = {"text": clean_text}
+    if clean_img.startswith("https://") or clean_img.startswith("http://"):
+        msg_obj["attachment"] = {
+            "type": "template",
+            "payload": {
+                "template_type": "media",
+                "elements": [
+                    {
+                        "media_type": "image",
+                        "url": clean_img,
+                    }
+                ],
+            },
+        }
+
+    res = requests.post(
+        f"{ZALO_OPENAPI_BASE}/v3.0/oa/group/message",
+        headers=headers,
+        data=json.dumps({"recipient": {"group_id": group_id}, "message": msg_obj}),
+        timeout=25,
+    )
+    data = res.json()
+    err_code = data.get("error", 0)
+    if err_code in (-216, -124, -14014):
+        raise ZaloAuthRequired(data.get("message") or "Access token Zalo không hợp lệ")
+    if err_code == 0:
+        return {"ok": True, "mode": "media" if "attachment" in msg_obj else "text", "data": data}
+
+    # Nếu gửi media attachment lỗi (ví dụ URL nội bộ không public), thử fallback kèm đường dẫn ảnh
+    if "attachment" in msg_obj:
+        fallback_text = f"{clean_text}\n- Ảnh chứng từ: {clean_img}"[:2000]
+        res_fb = requests.post(
+            f"{ZALO_OPENAPI_BASE}/v3.0/oa/group/message",
+            headers=headers,
+            data=json.dumps({"recipient": {"group_id": group_id}, "message": {"text": fallback_text}}),
+            timeout=20,
+        )
+        data_fb = res_fb.json()
+        if data_fb.get("error", 0) == 0:
+            return {
+                "ok": True,
+                "mode": "text_fallback",
+                "warning": f"Gửi ảnh dạng liên kết (Zalo media mã {err_code}: {data.get('message')})",
+                "data": data_fb,
+            }
+    return {
+        "ok": False,
+        "error": f"Zalo trả lỗi: {data.get('message')} (mã {err_code})",
+        "data": data,
+    }
+
+
+def _update_order_zalo_push_result(
+    order_id: int,
+    ptype: str,
+    status_val: str,
+    error_msg: Optional[str] = None,
+    sent_now: bool = False,
+) -> None:
+    if ptype not in DELIVERY_STEP_SEQUENCE:
+        return
+    conn = None
+    cur = None
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        if sent_now:
+            cur.execute(
+                f"""UPDATE orders
+                    SET {ptype}_zalo_status = %s,
+                        {ptype}_zalo_sent_at = CURRENT_TIMESTAMP,
+                        {ptype}_zalo_error = %s
+                    WHERE id = %s""",
+                (status_val, error_msg, order_id),
+            )
+        else:
+            cur.execute(
+                f"""UPDATE orders
+                    SET {ptype}_zalo_status = %s,
+                        {ptype}_zalo_error = %s
+                    WHERE id = %s""",
+                (status_val, error_msg, order_id),
+            )
+        conn.commit()
+    except Exception as e:
+        print(f"[zalo_oa] Không cập nhật được trạng thái đẩy Zalo đơn #{order_id} ({ptype}): {e}")
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+def _dispatch_order_step_zalo_background(
+    *,
+    order_id: int,
+    ptype: str,
+    group_id: str,
+    group_name: str,
+    message_text: str,
+    image_url: str,
+) -> None:
+    if not ZALO_OA_ORDER_PUSH_ENABLED or not _is_zalo_oa_enabled():
+        _update_order_zalo_push_result(
+            order_id,
+            ptype,
+            "skipped_disabled",
+            error_msg="Tính năng kết nối Zalo OA đang tắt, không thể gửi tin nhắn lên nhóm Zalo OA.",
+        )
+        return
+
+    def _worker():
+        try:
+            result = _zalo_send_group_photo_message(group_id, message_text, image_url=image_url)
+            if result.get("ok"):
+                _update_order_zalo_push_result(
+                    order_id,
+                    ptype,
+                    "sent",
+                    error_msg=result.get("warning"),
+                    sent_now=True,
+                )
+                print(
+                    f"[zalo_oa] Đã đẩy thông báo {ptype} đơn #{order_id} về nhóm {group_id} ({group_name}) [{result.get('mode')}]"
+                )
+            else:
+                err_txt = str(result.get("error") or "Lỗi không xác định khi đẩy Zalo OA")[:500]
+                _update_order_zalo_push_result(order_id, ptype, "failed", error_msg=err_txt)
+                print(f"[zalo_oa] Đẩy {ptype} đơn #{order_id} thất bại: {err_txt}")
+        except ZaloAuthRequired as e:
+            _update_order_zalo_push_result(
+                order_id,
+                ptype,
+                "skipped_no_auth",
+                error_msg=str(e)[:500],
+            )
+            print(f"[zalo_oa] Chưa ủy quyền Zalo OA khi đẩy {ptype} đơn #{order_id}: {e}")
+        except Exception as e:
+            _update_order_zalo_push_result(
+                order_id,
+                ptype,
+                "failed",
+                error_msg=str(e)[:500],
+            )
+            print(f"[zalo_oa] Lỗi đẩy Zalo OA {ptype} đơn #{order_id}: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _record_vehicle_odo_history(
+    cur,
+    *,
+    plate_number: Optional[str],
+    source_type: str,
+    source_id: Optional[int],
+    order_code: Optional[str],
+    odo_km: Optional[float],
+    photo_url: Optional[str],
+    recorded_by: Optional[str],
+    note: Optional[str] = None,
+) -> None:
+    plate = (plate_number or "").strip()
+    if not plate or odo_km is None:
+        return
+    try:
+        val = float(odo_km)
+        if val <= 0:
+            return
+        cur.execute(
+            """INSERT INTO vehicle_odo_history
+                   (plate_number, source_type, source_id, order_code, odo_km, photo_url, recorded_by, note)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+            (
+                plate,
+                source_type,
+                source_id,
+                (order_code or "").strip() or None,
+                val,
+                (photo_url or "").strip() or None,
+                (recorded_by or "").strip() or None,
+                (note or "").strip() or None,
+            ),
+        )
+    except Exception as e:
+        print(f"[odo_history] Không ghi được lịch sử ODO xe {plate}: {e}")
+
+
+def _fill_order_taplo_odo_background(
+    *,
+    order_id: int,
+    ptype: str,
+    plate_number: str,
+    order_code: str,
+    photo_url: str,
+    actor: str,
+) -> None:
+    """Chạy AI OCR đọc số Km Taplo trên nền khi tài xế chụp B1/B3 mà chưa nhập tay ODO."""
+    meta = DELIVERY_STEP_META.get(ptype) or {}
+    odo_col = meta.get("odo_col")
+    if not odo_col or not (plate_number or "").strip() or not (photo_url or "").strip():
+        return
+
+    def _worker():
+        try:
+            res = resolve_or_run_verified_taplo_odo(
+                get_db=get_db,
+                upload_dir=UPLOAD_DIR,
+                plate_number=plate_number,
+                photo_url=photo_url,
+                context_label=meta.get("title") or ptype,
+                triggered_by=actor,
+            ) or {}
+            odo_val = res.get("odo_km")
+            if not res.get("success") or not odo_val or float(odo_val) <= 0:
+                return
+            val = float(odo_val)
+            conn = get_db()
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    f"""UPDATE orders
+                        SET {odo_col} = COALESCE({odo_col}, %s)
+                        WHERE id = %s""",
+                    (val, order_id),
+                )
+                _record_vehicle_odo_history(
+                    cur,
+                    plate_number=plate_number,
+                    source_type=f"order_{ptype}",
+                    source_id=order_id,
+                    order_code=order_code,
+                    odo_km=val,
+                    photo_url=photo_url,
+                    recorded_by=f"AI OCR ({actor})",
+                    note=meta.get("title"),
+                )
+                conn.commit()
+            finally:
+                cur.close()
+                conn.close()
+        except Exception as e:
+            print(f"[order_taplo_ocr] Lỗi OCR nền {ptype} đơn #{order_id}: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+class OrderZaloResendRequest(BaseModel):
+    photo_type: str
+
+
+# Tắt hoàn toàn tính năng gửi tự động/thủ công chứng từ đơn hàng lên nhóm Zalo OA
+# cho đến khi người quản trị yêu cầu bật lại chính thức.
+ZALO_OA_ORDER_PUSH_ENABLED = False
+
+
+@app.post("/api/v1/orders/{order_id}/zalo-resend")
+def resend_order_step_to_zalo(
+    order_id: int,
+    body: OrderZaloResendRequest,
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Tạm khóa chức năng gửi thông báo đơn hàng lên nhóm Zalo OA."""
+    _require_zalo_oa_enabled("gửi tin nhắn lên nhóm Zalo OA")
+    if not ZALO_OA_ORDER_PUSH_ENABLED:
+        raise HTTPException(
+            status_code=403,
+            detail="Chức năng gửi ảnh/thông báo đơn hàng lên nhóm Zalo OA hiện đang tắt.",
+        )
+    ptype = _normalize_order_photo_type(body.photo_type)
+    if ptype not in DELIVERY_STEP_SEQUENCE:
+        raise HTTPException(status_code=400, detail=f"Bước giao hàng không hợp lệ: {body.photo_type}")
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT o.*, p.name AS product_name, u.full_name AS driver_name
+               FROM orders o
+               LEFT JOIN products p ON o.product_id = p.id
+               LEFT JOIN users u ON o.assigned_driver_id = u.id
+               WHERE o.id = %s""",
+            (order_id,),
+        )
+        ord_row = cur.fetchone()
+        if not ord_row:
+            raise HTTPException(status_code=404, detail="Không tìm thấy đơn hàng")
+        meta = DELIVERY_STEP_META[ptype]
+        photo_url = (ord_row.get(meta["photo_col"]) or "").strip()
+        if not photo_url:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Đơn hàng chưa có ảnh {meta['title']} ({meta['doc_label']}) để đẩy về Zalo OA.",
+            )
+        zalo_info = _resolve_order_zalo_group(cur, ord_row)
+        group_id = zalo_info.get("group_id") or ""
+        if not group_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Đơn hàng / Khách hàng chưa gắn Group ID Zalo OA.",
+            )
+        odo_val = ord_row.get(meta["odo_col"]) if meta.get("odo_col") else None
+        note_val = ord_row.get(meta["note_col"]) if meta.get("note_col") else None
+        msg_text = _format_order_step_zalo_message(
+            ord_row,
+            ptype,
+            ord_row.get("driver_name") or current_user.get("full_name") or "Tài xế",
+            customer_name=zalo_info.get("customer_name") or "",
+            product_name=ord_row.get("product_name") or "",
+            odo_km=odo_val,
+            tonnage=ord_row.get("weigh_slip_tonnage") if ptype == "weigh_slip" else None,
+            slip_code=ord_row.get("weigh_slip_code") if ptype == "weigh_slip" else None,
+            note=note_val,
+            event_time=ord_row.get(meta["time_col"]),
+        )
+        public_img = _build_public_upload_url(photo_url)
+    finally:
+        cur.close()
+        conn.close()
+
+    try:
+        res = _zalo_send_group_photo_message(group_id, msg_text, image_url=public_img)
+    except ZaloAuthRequired as e:
+        _update_order_zalo_push_result(order_id, ptype, "skipped_no_auth", error_msg=str(e)[:500])
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        _update_order_zalo_push_result(order_id, ptype, "failed", error_msg=str(e)[:500])
+        raise HTTPException(status_code=502, detail=f"Không gọi được Zalo OA: {e}")
+
+    if not res.get("ok"):
+        err_txt = str(res.get("error") or "Zalo OA trả lỗi")[:500]
+        _update_order_zalo_push_result(order_id, ptype, "failed", error_msg=err_txt)
+        raise HTTPException(status_code=502, detail=err_txt)
+
+    _update_order_zalo_push_result(order_id, ptype, "sent", error_msg=res.get("warning"), sent_now=True)
+    return {
+        "success": True,
+        "order_id": order_id,
+        "photo_type": ptype,
+        "group_id": group_id,
+        "group_name": zalo_info.get("group_name") or "",
+        "mode": res.get("mode"),
+        "warning": res.get("warning"),
+    }
+
+
 @app.post("/api/v1/zalo-oa/chat-groups/{group_id}/message")
 def zalo_oa_send_group_message(group_id: str, body: ZaloGroupMessageIn, current_user: dict = Depends(require_dispatch_staff)):
     """Gửi tin nhắn văn bản từ OA vào nhóm chat GMF (Zalo API /v3.0/oa/group/message)."""
+    _require_zalo_oa_enabled("gửi tin nhắn lên nhóm Zalo OA")
     try:
         token = _zalo_access_token()
     except ZaloAuthRequired as e:
@@ -8059,13 +8922,18 @@ def create_order(o: OrderCreate, current_user: dict = Depends(get_current_user))
         # (chỉ áp dụng với xe có trong Đội xe; xe nhập tự do sẽ không tra thấy xe)
         if _vehicle_is_resting(cur, o.assigned_vehicle_plate):
             raise HTTPException(status_code=409, detail=_vehicle_resting_reason(o.assigned_vehicle_plate, cur))
+        resolved_group_id = (o.customer_group_id or "").strip() or None
+        if not resolved_group_id and (o.customer_code or "").strip():
+            c_zalo = _lookup_customer_zalo_info(cur, o.customer_code)
+            if c_zalo.get("group_id"):
+                resolved_group_id = c_zalo["group_id"]
         cur.execute(
             """INSERT INTO orders (order_code, customer_code, factory_code, product_id, product_detail, transport_type, carrier_name, customer_group_id,
                                   pickup_address, pickup_lat, pickup_lng, delivery_address, delivery_lat, delivery_lng,
                                   pickup_radius_m, delivery_radius_m,
                                   assigned_vehicle_plate, assigned_driver_id, cargo_weight_tons)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
-            (o.order_code, (o.customer_code or "").strip() or None, o.factory_code, o.product_id, (o.product_detail or "").strip() or None, o.transport_type, (o.carrier_name or "").strip() or None, o.customer_group_id,
+            (o.order_code, (o.customer_code or "").strip() or None, o.factory_code, o.product_id, (o.product_detail or "").strip() or None, o.transport_type, (o.carrier_name or "").strip() or None, resolved_group_id,
              o.pickup_address, o.pickup_lat, o.pickup_lng, o.delivery_address, o.delivery_lat, o.delivery_lng,
              o.pickup_radius_m, o.delivery_radius_m,
              o.assigned_vehicle_plate, o.assigned_driver_id, o.cargo_weight_tons)
@@ -8143,8 +9011,14 @@ def update_order(order_id: int, o: OrderUpdate, current_user: dict = Depends(get
             fields.append("order_code = %s")
             values.append(o.order_code.strip())
         if o.customer_code is not None:
+            new_cust_code = o.customer_code.strip() or None
             fields.append("customer_code = %s")
-            values.append(o.customer_code.strip() or None)
+            values.append(new_cust_code)
+            if o.customer_group_id is None and new_cust_code:
+                c_zalo = _lookup_customer_zalo_info(cur, new_cust_code)
+                if c_zalo.get("group_id"):
+                    fields.append("customer_group_id = %s")
+                    values.append(c_zalo["group_id"])
         if o.factory_code is not None:
             fields.append("factory_code = %s")
             values.append(o.factory_code.strip())
@@ -8202,18 +9076,17 @@ def update_order(order_id: int, o: OrderUpdate, current_user: dict = Depends(get
                         detail="Chỉ Điều phối viên và Quản lý mới có quyền xác nhận Hoàn thành đơn hàng",
                     )
                 missing_docs = []
-                if not (existing.get("weigh_slip_photo_url") or "").strip():
-                    missing_docs.append("Cân")
-                if not (existing.get("arrival_photo_url") or "").strip():
-                    missing_docs.append("Đến giao")
-                if not (existing.get("delivery_slip_photo_url") or "").strip():
-                    missing_docs.append("Giao")
+                for step_key in DELIVERY_STEP_SEQUENCE:
+                    meta = DELIVERY_STEP_META[step_key]
+                    if not (existing.get(meta["photo_col"]) or "").strip():
+                        missing_docs.append(f"{meta['title']} ({meta['doc_label']})")
                 if missing_docs:
                     raise HTTPException(
                         status_code=400,
                         detail=(
-                            "Chưa đủ điều kiện hoàn thành đơn hàng: Tài xế bắt buộc phải chụp đủ 3 hình "
-                            f"Cân, Đến giao và Giao (hiện còn thiếu: {', '.join(missing_docs)})."
+                            "Chưa đủ điều kiện hoàn thành đơn hàng: Tài xế bắt buộc phải chụp đủ 4 bước giao hàng "
+                            "B1. Vào nhà máy (Taplo), B2. Ra nhà máy (Phiếu cân), B3. Đến công trình (Taplo) "
+                            f"và B4. Giao hàng xong (Biên bản giao hàng) (hiện còn thiếu: {', '.join(missing_docs)})."
                         ),
                     )
             fields.append("status = %s")
@@ -8784,23 +9657,16 @@ def submit_order_attachment(
         )
 
     actor = current_user.get("full_name") or current_user.get("username") or "Người dùng"
-    ptype = (payload.photo_type or "").strip().lower()
-    if ptype in ("pump_before",):
-        ptype = "pump_slip_before"
-    elif ptype in ("weigh",):
-        ptype = "weigh_slip"
-    elif ptype in ("arrival",):
-        ptype = "arrival_photo"
-    elif ptype in ("delivery",):
-        ptype = "delivery_slip"
+    ptype = _normalize_order_photo_type(payload.photo_type)
     if ptype not in ORDER_PHOTO_PREFIX:
         cur.close()
         conn.close()
         raise HTTPException(status_code=400, detail=f"Loại hình chụp không hợp lệ: {ptype}")
 
-    # DUY NHẤT 4 trạng thái chụp hình của Tài xế. Bán kính GPS lấy theo cấu hình
-    # từng điểm của đơn (pickup_radius_m / delivery_radius_m, mặc định 1500m).
-    DRIVER_ONLY_PHOTOS = ("pump_slip_before", "weigh_slip", "arrival_photo", "delivery_slip")
+    # 4 bước giao hàng bắt buộc theo đúng trình tự chuyến (B1 -> B2 -> B3 -> B4).
+    # Vượt bán kính GPS chỉ ghi nhận cảnh báo để App thông báo và Điều phối theo dõi, không chặn tài xế.
+    DRIVER_ONLY_PHOTOS = DELIVERY_STEP_SEQUENCE
+    geo_warning: Optional[str] = None
     if ptype in DRIVER_ONLY_PHOTOS:
         user_roles = [r.lower() for r in current_user.get("roles", [])]
         if "driver" not in user_roles:
@@ -8810,9 +9676,12 @@ def submit_order_attachment(
                 status_code=403,
                 detail="Ảnh chụp chuyến hàng chỉ tài khoản Tài xế mới được gửi",
             )
-        # 4 bước chụp ĐỘC LẬP (theo luồng mới): Tài xế có thể gửi bước nào trước cũng được,
-        # không còn khóa tuần tự 1 -> 2 -> 3 -> 4. Mỗi ảnh vẫn BẮT BUỘC kèm GPS đối chiếu
-        # với mốc tương ứng bên dưới.
+        # Bắt buộc tuân thủ đúng trình tự 4 bước: B1. Vào nhà máy -> B2. Ra nhà máy -> B3. Đến công trình -> B4. Giao hàng xong
+        seq_err = _validate_delivery_step_sequence(existing, ptype)
+        if seq_err:
+            cur.close()
+            conn.close()
+            raise HTTPException(status_code=400, detail=seq_err)
 
         # Mọi ảnh của tài xế đều bắt buộc có tọa độ GPS lúc chụp
         try:
@@ -8822,81 +9691,13 @@ def submit_order_attachment(
             conn.close()
             raise
 
-        pickup_lat = _as_float(existing.get("pickup_lat"))
-        pickup_lng = _as_float(existing.get("pickup_lng"))
-        pickup_radius = max(int(existing.get("pickup_radius_m") or DEFAULT_ORDER_POINT_RADIUS_M), 1000)
-
-        delivery_lat = _as_float(existing.get("delivery_lat"))
-        delivery_lng = _as_float(existing.get("delivery_lng"))
-        delivery_radius = max(int(existing.get("delivery_radius_m") or DEFAULT_ORDER_POINT_RADIUS_M), 1000)
-
-        p_label = ORDER_PHOTO_GEO_LABELS.get(ptype, ptype)
-
-        if ptype == "pump_slip_before":
-            if pickup_lat is None or pickup_lng is None:
-                cur.close()
-                conn.close()
-                raise HTTPException(
-                    status_code=400,
-                    detail="Đơn hàng chưa có tọa độ Nơi nhận hàng. Vui lòng liên hệ Điều phối cập nhật.",
-                )
-            dist_to_target = round(haversine_distance(payload.gps_lat, payload.gps_lng, pickup_lat, pickup_lng))
-            if dist_to_target > pickup_radius:
-                cur.close()
-                conn.close()
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Vị trí chụp ảnh ({p_label}) cách Nơi nhận hàng {dist_to_target}m, vượt quá bán kính cho phép ({pickup_radius}m). Vui lòng chụp tại đúng nơi nhận hàng.",
-                )
-
-        elif ptype in ("arrival_photo", "delivery_slip"):
-            if delivery_lat is None or delivery_lng is None:
-                cur.close()
-                conn.close()
-                raise HTTPException(
-                    status_code=400,
-                    detail="Đơn hàng chưa có tọa độ Điểm giao hàng. Vui lòng liên hệ Điều phối cập nhật.",
-                )
-            dist_to_target = round(haversine_distance(payload.gps_lat, payload.gps_lng, delivery_lat, delivery_lng))
-            if dist_to_target > delivery_radius:
-                cur.close()
-                conn.close()
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Vị trí chụp ảnh ({p_label}) cách Điểm giao hàng {dist_to_target}m, vượt quá bán kính cho phép ({delivery_radius}m). Vui lòng chụp tại đúng điểm giao hàng.",
-                )
-
-        elif ptype == "weigh_slip":
-            # Phiếu cân có thể được chụp tại Nơi nhận hàng (trạm cân xuất) HOẶC Điểm giao hàng (trạm cân nhập)
-            has_pickup = pickup_lat is not None and pickup_lng is not None
-            has_delivery = delivery_lat is not None and delivery_lng is not None
-
-            if not has_pickup and not has_delivery:
-                cur.close()
-                conn.close()
-                raise HTTPException(
-                    status_code=400,
-                    detail="Đơn hàng chưa có tọa độ Nơi nhận hàng hoặc Điểm giao hàng để đối chiếu Phiếu cân. Vui lòng liên hệ Điều phối cập nhật.",
-                )
-
-            dist_pickup = round(haversine_distance(payload.gps_lat, payload.gps_lng, pickup_lat, pickup_lng)) if has_pickup else None
-            dist_delivery = round(haversine_distance(payload.gps_lat, payload.gps_lng, delivery_lat, delivery_lng)) if has_delivery else None
-
-            matched_pickup = has_pickup and (dist_pickup <= pickup_radius)
-            matched_delivery = has_delivery and (dist_delivery <= delivery_radius)
-
-            if not matched_pickup and not matched_delivery:
-                cur.close()
-                conn.close()
-                err_parts = []
-                if has_pickup:
-                    err_parts.append(f"cách Nơi nhận hàng {dist_pickup}m (bán kính cho phép {pickup_radius}m)")
-                if has_delivery:
-                    err_parts.append(f"cách Điểm giao hàng {dist_delivery}m (bán kính cho phép {delivery_radius}m)")
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Vị trí chụp ảnh (Phiếu cân) {', và '.join(err_parts)}, vượt quá bán kính cho phép. Vui lòng chụp tại Nơi nhận hàng hoặc Điểm giao hàng.",
-                )
+        # Chỉ đánh giá cảnh báo nếu vượt quá bán kính; vẫn cho lưu ảnh và thực hiện tiếp các bước sau
+        geo_warning = _evaluate_order_photo_geo_warning(
+            existing,
+            ptype,
+            payload.gps_lat,
+            payload.gps_lng,
+        )
     else:
         # Mọi ảnh của tài xế đều bắt buộc có tọa độ GPS lúc chụp
         try:
@@ -8920,6 +9721,15 @@ def submit_order_attachment(
     )
     try:
         saved_path = _save_order_photo(order_id, ptype, payload.photo_base64)
+        manual_odo_km: Optional[float] = None
+        if payload.odo_km is not None:
+            try:
+                parsed_odo = float(payload.odo_km)
+                if parsed_odo > 0:
+                    manual_odo_km = parsed_odo
+            except (TypeError, ValueError):
+                manual_odo_km = None
+
         if ptype == "pump_slip_before":
             cur.execute(
                 f"""
@@ -8928,13 +9738,14 @@ def submit_order_attachment(
                     pump_slip_before_time = CURRENT_TIMESTAMP,
                     pump_slip_before_by = %s,
                     pump_slip_before_note = COALESCE(%s, pump_slip_before_note),
+                    pump_slip_before_odo_km = COALESCE(%s, pump_slip_before_odo_km),
                     {gps_sql}
                     status = CASE WHEN status IN ('waiting', 'assigned') THEN 'in_progress' ELSE status END,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
                 RETURNING *
                 """,
-                (saved_path, actor, payload.note, *gps_params, order_id),
+                (saved_path, actor, payload.note, manual_odo_km, *gps_params, order_id),
             )
         elif ptype == "weigh_slip":
             cur.execute(
@@ -8959,13 +9770,14 @@ def submit_order_attachment(
                 SET arrival_photo_url = %s,
                     arrival_photo_time = CURRENT_TIMESTAMP,
                     arrival_photo_note = COALESCE(%s, arrival_photo_note),
+                    arrival_photo_odo_km = COALESCE(%s, arrival_photo_odo_km),
                     {gps_sql}
                     status = CASE WHEN status IN ('waiting', 'assigned') THEN 'in_progress' ELSE status END,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
                 RETURNING *
                 """,
-                (saved_path, payload.note, *gps_params, order_id),
+                (saved_path, payload.note, manual_odo_km, *gps_params, order_id),
             )
         elif ptype == "delivery_slip":
             cur.execute(
@@ -9025,12 +9837,30 @@ def submit_order_attachment(
             raise HTTPException(status_code=400, detail=f"Loại hình chụp không hợp lệ: {ptype}")
 
         updated = cur.fetchone()
+        ord_code = (updated or existing).get("order_code") or f"#{order_id}"
+        veh_plate = (updated or existing).get("assigned_vehicle_plate") or ""
+
+        # Ghi nhận lịch sử ODO cho B1 (Vào nhà máy) và B3 (Đến công trình)
+        if ptype in ("pump_slip_before", "arrival_photo") and manual_odo_km is not None:
+            _record_vehicle_odo_history(
+                cur,
+                plate_number=veh_plate,
+                source_type=f"order_{ptype}",
+                source_id=order_id,
+                order_code=ord_code,
+                odo_km=manual_odo_km,
+                photo_url=saved_path,
+                recorded_by=actor,
+                note=DELIVERY_STEP_META[ptype]["title"],
+            )
+
+        # KHÔNG tự động gửi lên nhóm Zalo OA khi chưa có yêu cầu bật tính năng này.
         try:
             u_roles = [r.lower() for r in current_user.get("roles", [])]
             role_code = "driver" if "driver" in u_roles else (u_roles[0] if u_roles else "user")
-            ord_code = (updated or existing).get("order_code") or f"#{order_id}"
-            veh_plate = (updated or existing).get("assigned_vehicle_plate")
             p_label = ORDER_PHOTO_GEO_LABELS.get(ptype, ptype)
+            odo_suffix = f" (ODO: {_format_odo_display(manual_odo_km)} km)" if manual_odo_km else ""
+            geo_suffix = " [Cảnh báo GPS ngoài bán kính]" if geo_warning else ""
             log_driver_activity(
                 cur,
                 user_id=current_user.get("id"),
@@ -9038,7 +9868,7 @@ def submit_order_attachment(
                 full_name=actor,
                 role_code=role_code,
                 action=f"ORDER_PHOTO_{ptype.upper()}",
-                action_detail=f"Chụp & gửi ảnh {p_label} cho đơn {ord_code}",
+                action_detail=f"Chụp & gửi ảnh {p_label} cho đơn {ord_code}{odo_suffix}{geo_suffix}",
                 plate=veh_plate,
             )
         except Exception:
@@ -9046,7 +9876,22 @@ def submit_order_attachment(
         conn.commit()
         cur.close()
         conn.close()
-        return _attach_photo_geo_check(updated)
+
+        # Nếu là B1/B3 chụp Taplo mà tài xế chưa nhập tay số km -> chạy OCR nền bổ sung
+        if ptype in ("pump_slip_before", "arrival_photo") and manual_odo_km is None and veh_plate:
+            _fill_order_taplo_odo_background(
+                order_id=order_id,
+                ptype=ptype,
+                plate_number=veh_plate,
+                order_code=ord_code,
+                photo_url=saved_path,
+                actor=actor,
+            )
+
+        resp = _attach_photo_geo_check(updated)
+        if isinstance(resp, dict) and geo_warning:
+            resp["geo_warning"] = geo_warning
+        return resp
     except HTTPException:
         raise
     except Exception as e:

@@ -69,9 +69,11 @@ class _DriverActivityHistoryDialogState
   };
 
   static const Map<String, String> _extraLabels = {
-    'ORDER_PHOTO_WEIGH_SLIP': 'Gửi ảnh phiếu cân',
-    'ORDER_PHOTO_ARRIVAL': 'Gửi ảnh đến điểm giao',
-    'ORDER_PHOTO_DELIVERY_SLIP': 'Gửi ảnh phiếu giao hàng',
+    'ORDER_PHOTO_PUMP_SLIP_BEFORE': 'B1. Vào nhà máy (chụp Taplo)',
+    'ORDER_PHOTO_WEIGH_SLIP': 'B2. Ra nhà máy (chụp Phiếu cân)',
+    'ORDER_PHOTO_ARRIVAL_PHOTO': 'B3. Đến công trình (chụp Taplo)',
+    'ORDER_PHOTO_ARRIVAL': 'B3. Đến công trình (chụp Taplo)',
+    'ORDER_PHOTO_DELIVERY_SLIP': 'B4. Giao hàng xong (BB giao hàng)',
     'MAT_GPS': 'Cảnh báo mất GPS',
   };
 

@@ -9,14 +9,13 @@ import '../services/admin_service.dart';
 import '../screens/slip_capture_screen.dart';
 
 /// Khối hiển thị & thao tác đầy đủ các nhóm hình chụp của một Đơn hàng vận tải
-/// theo luồng chụp mới (Tài xế chụp theo thứ tự, kèm GPS đối chiếu bán kính):
-/// 1a. Ảnh bơm hàng - Trước khi bơm (GPS so với Nơi nhận hàng)
-/// 1b. Ảnh bơm hàng - Đã bơm xong (bổ sung, GPS so với Nơi nhận hàng)
-/// 2.  Phiếu cân (GPS so với Nơi nhận hàng)
-/// 3.  Ảnh Đến điểm giao hàng (GPS so với Điểm giao hàng)
-/// 4.  Phiếu giao hàng (GPS so với Điểm giao hàng)
-/// 5.  Tình trạng Báo hỏng xe (do Tài xế chụp ảnh & báo hỏng trong lúc vận chuyển)
-/// 6.  Tình trạng Sửa chữa xe (do tài khoản Kỹ thuật chụp ảnh & cập nhật)
+/// theo quy trình giao hàng 4 bước bắt buộc theo trình tự (kèm GPS & tự động đẩy Zalo OA):
+/// 1. B1. Vào nhà máy    — Ảnh Đồng hồ taplo (GPS so với Nơi nhận hàng)
+/// 2. B2. Ra nhà máy     — Ảnh Phiếu cân (GPS so với Nơi nhận / Điểm giao)
+/// 3. B3. Đến công trình — Ảnh Đồng hồ taplo (GPS so với Điểm giao hàng)
+/// 4. B4. Giao hàng xong — Ảnh Biên bản giao hàng (GPS so với Điểm giao hàng)
+/// 5. Tình trạng Báo hỏng xe (do Tài xế chụp ảnh & báo hỏng trong lúc vận chuyển)
+/// 6. Tình trạng Sửa chữa xe (do tài khoản Kỹ thuật chụp ảnh & cập nhật)
 class OrderAttachmentsSection extends StatelessWidget {
   const OrderAttachmentsSection({
     super.key,
@@ -381,6 +380,18 @@ class OrderAttachmentsSection extends StatelessWidget {
     return double.tryParse(v.toString().trim());
   }
 
+  static String _fmtOdo(dynamic raw) {
+    final v = _asDouble(raw);
+    if (v == null || v <= 0) return '';
+    final s = v.round().toString();
+    final buf = StringBuffer();
+    for (int i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write('.');
+      buf.write(s[i]);
+    }
+    return '${buf.toString()} km';
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
@@ -406,6 +417,18 @@ class OrderAttachmentsSection extends StatelessWidget {
         (order['assigned_vehicle_plate'] ?? order['vehicle_plate'] ?? '')
             .toString();
 
+    final factoryInPhoto =
+        (order['pump_slip_before_photo_url'] ?? '').toString().trim();
+    final factoryInTime = _fmtTime(order['pump_slip_before_time']);
+    final factoryInOdo = _fmtOdo(order['pump_slip_before_odo_km']);
+    final factoryInNote =
+        (order['pump_slip_before_note'] ?? '').toString().trim();
+    final factoryInLat = _asDouble(order['pump_slip_before_gps_lat']);
+    final factoryInLng = _asDouble(order['pump_slip_before_gps_lng']);
+    final factoryInAcc = _asDouble(order['pump_slip_before_gps_accuracy']);
+    final factoryInGpsAt =
+        (order['pump_slip_before_gps_captured_at'] ?? '').toString();
+
     final weighPhoto = (order['weigh_slip_photo_url'] ?? '').toString().trim();
     final weighTime = _fmtTime(order['weigh_slip_time']);
     final weighTonnage = order['weigh_slip_tonnage'];
@@ -417,6 +440,8 @@ class OrderAttachmentsSection extends StatelessWidget {
 
     final arrivalPhoto = (order['arrival_photo_url'] ?? '').toString().trim();
     final arrivalTime = _fmtTime(order['arrival_photo_time']);
+    final arrivalOdo = _fmtOdo(order['arrival_photo_odo_km']);
+    final arrivalNote = (order['arrival_photo_note'] ?? '').toString().trim();
     final arrivalLat = _asDouble(order['arrival_photo_gps_lat']);
     final arrivalLng = _asDouble(order['arrival_photo_gps_lng']);
     final arrivalAcc = _asDouble(order['arrival_photo_gps_accuracy']);
@@ -459,6 +484,10 @@ class OrderAttachmentsSection extends StatelessWidget {
     final repairAcc = _asDouble(order['repair_gps_accuracy']);
     final repairGpsAt = (order['repair_gps_captured_at'] ?? '').toString();
 
+    final bool b1Done = factoryInPhoto.isNotEmpty;
+    final bool b2Done = weighPhoto.isNotEmpty;
+    final bool b3Done = arrivalPhoto.isNotEmpty;
+
     Future<void> captureType(String slipType) async {
       if (orderId == null) return;
       final res = await SlipCaptureScreen.show(
@@ -478,7 +507,7 @@ class OrderAttachmentsSection extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          "HỒ SƠ HÌNH CHỤP CHỨNG TỪ & SỰ CỐ ĐƠN HÀNG",
+          "HỒ SƠ HÌNH CHỤP 4 BƯỚC GIAO HÀNG & SỰ CỐ ĐƠN HÀNG",
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.bold,
@@ -489,19 +518,46 @@ class OrderAttachmentsSection extends StatelessWidget {
         const SizedBox(height: 8),
         _buildAttachmentCard(
           context,
+          icon: Icons.speed_outlined,
+          accentColor: const Color(0xFF0284C7),
+          title: "B1. Vào nhà máy — Đồng hồ taplo",
+          photoUrl: factoryInPhoto,
+          statusText: factoryInPhoto.isNotEmpty
+              ? "Đã chụp${factoryInTime.isNotEmpty ? ' • $factoryInTime' : ''}"
+              : "Chưa chụp ảnh Đồng hồ taplo vào nhà máy",
+          detailText: [
+            if (factoryInOdo.isNotEmpty) "ODO vào nhà máy: $factoryInOdo",
+            if (factoryInNote.isNotEmpty) "Ghi chú: $factoryInNote",
+          ].join(" • "),
+          canCapture: isDriver && orderId != null,
+          captureLabel:
+              factoryInPhoto.isNotEmpty ? "Chụp lại Taplo" : "Chụp Taplo",
+          geoCheck: geo('pump_slip_before'),
+          onCapture: () => captureType('pump_slip_before'),
+          gpsLat: factoryInLat,
+          gpsLng: factoryInLng,
+          gpsAccuracy: factoryInAcc,
+          gpsCapturedAt: factoryInGpsAt,
+          photoGeoLabel: geoSummary('pump_slip_before'),
+        ),
+        const SizedBox(height: 8),
+        _buildAttachmentCard(
+          context,
           icon: Icons.scale_outlined,
           accentColor: const Color(0xFF2563EB),
-          title: "1. Phiếu cân hàng (Tài xế - Bước 1)",
+          title: "B2. Ra nhà máy — Phiếu cân",
           photoUrl: weighPhoto,
           statusText: weighPhoto.isNotEmpty
               ? "Đã chụp${weighTime.isNotEmpty ? ' • $weighTime' : ''}"
-              : "Chưa có ảnh Phiếu cân",
+              : (b1Done
+                    ? "Chưa có ảnh Phiếu cân"
+                    : "Chờ hoàn thành B1. Vào nhà máy"),
           detailText: [
             if (weighTonnage != null && weighTonnage.toString() != '0')
               "Khối lượng cân: $weighTonnage Tấn",
             if (weighCode.isNotEmpty) "Mã phiếu: $weighCode",
           ].join(" • "),
-          canCapture: isDriver && orderId != null,
+          canCapture: isDriver && orderId != null && b1Done,
           captureLabel:
               weighPhoto.isNotEmpty ? "Chụp lại Phiếu cân" : "Chụp Phiếu cân",
           geoCheck: geo('weigh_slip'),
@@ -517,17 +573,22 @@ class OrderAttachmentsSection extends StatelessWidget {
           context,
           icon: Icons.where_to_vote_outlined,
           accentColor: const Color(0xFF7C3AED),
-          title: "2. Ảnh Đến điểm giao hàng (Tài xế - Bước 2)",
+          title: "B3. Đến công trình — Đồng hồ taplo",
           photoUrl: arrivalPhoto,
           statusText: arrivalPhoto.isNotEmpty
               ? "Đã chụp${arrivalTime.isNotEmpty ? ' • $arrivalTime' : ''}"
-              : "Chưa có ảnh Đến điểm giao",
-          canCapture: isDriver && orderId != null,
-          captureLabel: arrivalPhoto.isNotEmpty
-              ? "Chụp lại ảnh Đến điểm giao"
-              : "Chụp ảnh Đến điểm giao",
+              : (b2Done
+                    ? "Chưa chụp ảnh Đồng hồ taplo đến công trình"
+                    : "Chờ hoàn thành B2. Ra nhà máy"),
+          detailText: [
+            if (arrivalOdo.isNotEmpty) "ODO đến công trình: $arrivalOdo",
+            if (arrivalNote.isNotEmpty) "Ghi chú: $arrivalNote",
+          ].join(" • "),
+          canCapture: isDriver && orderId != null && b1Done && b2Done,
+          captureLabel:
+              arrivalPhoto.isNotEmpty ? "Chụp lại Taplo" : "Chụp Taplo",
           geoCheck: geo('arrival_photo'),
-          onCapture: () => captureType('arrival'),
+          onCapture: () => captureType('arrival_photo'),
           gpsLat: arrivalLat,
           gpsLng: arrivalLng,
           gpsAccuracy: arrivalAcc,
@@ -539,16 +600,18 @@ class OrderAttachmentsSection extends StatelessWidget {
           context,
           icon: Icons.assignment_turned_in_outlined,
           accentColor: const Color(0xFF15803D),
-          title: "3. Phiếu giao hàng (Tài xế - Bước 3)",
+          title: "B4. Giao hàng xong — Biên bản giao hàng",
           photoUrl: deliveryPhoto,
           statusText: deliveryPhoto.isNotEmpty
               ? "Đã chụp${deliveryTime.isNotEmpty ? ' • $deliveryTime' : ''}"
-              : "Chưa có ảnh Phiếu giao hàng",
+              : (b3Done
+                    ? "Chưa có ảnh Biên bản giao hàng"
+                    : "Chờ hoàn thành B3. Đến công trình"),
           detailText: deliveryNote.isNotEmpty ? "Ghi chú: $deliveryNote" : null,
-          canCapture: isDriver && orderId != null,
+          canCapture: isDriver && orderId != null && b1Done && b2Done && b3Done,
           captureLabel: deliveryPhoto.isNotEmpty
-              ? "Chụp lại Phiếu giao"
-              : "Chụp Phiếu giao hàng",
+              ? "Chụp lại Biên bản giao"
+              : "Chụp Biên bản giao",
           geoCheck: geo('delivery_slip'),
           onCapture: () => captureType('delivery_slip'),
           gpsLat: deliveryLat,
@@ -564,7 +627,7 @@ class OrderAttachmentsSection extends StatelessWidget {
           accentColor: hasBreakdown
               ? const Color(0xFFDC2626)
               : const Color(0xFF64748B),
-          title: "4. Tình trạng Báo hỏng xe (Tài xế báo sự cố)",
+          title: "5. Tình trạng Báo hỏng xe (Tài xế báo sự cố)",
           photoUrl: breakdownPhoto,
           statusText: hasBreakdown
               ? (breakdownStatus == 'resolved'
@@ -589,7 +652,7 @@ class OrderAttachmentsSection extends StatelessWidget {
           context,
           icon: Icons.build_circle_outlined,
           accentColor: const Color(0xFFD97706),
-          title: "5. Báo cáo Sửa chữa xe (Tài khoản Kỹ thuật)",
+          title: "6. Báo cáo Sửa chữa xe (Tài khoản Kỹ thuật)",
           photoUrl: repairPhoto,
           statusText: repairPhoto.isNotEmpty
               ? "${repairStatus == 'fixed' ? 'Đã sửa chữa hoàn tất' : 'Đang sửa chữa'}${repairTime.isNotEmpty ? ' • $repairTime' : ''}${repairBy.isNotEmpty ? ' • KT: $repairBy' : ''}"

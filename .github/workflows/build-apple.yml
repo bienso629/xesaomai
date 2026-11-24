@@ -324,7 +324,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0-latest
-          name: "Bản phát hành Sao Mai VinTrans v2.7.0 (Android, Windows & iOS)"
+          name: "Bản phát hành Sao Mai VinTrans v2.8.0 (Android, Windows & iOS)"
           files: |
             dist/SaoMai_TaiXe_iOS_unsigned.ipa
             dist/SaoMai_TaiXe_iOS.ipa

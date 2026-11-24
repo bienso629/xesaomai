@@ -110,6 +110,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     "Cấu Hình Proxy AI & Trợ Lý Thông Minh",
     "Quản Lý Khách Hàng",
     "Điểm Nhận / Giao Hàng",
+    "Cấu Hình Kết Nối Zalo OA",
   ];
 
   String _getAppTitle() {
@@ -789,7 +790,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 12),
                     child: Text(
-                      "Phiên bản hệ thống: v2.7.0",
+                      "Phiên bản hệ thống: v2.8.0",
                       style: TextStyle(fontSize: 11, color: Colors.white38),
                       textAlign: TextAlign.center,
                     ),
@@ -1192,11 +1193,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         _currentRoot == 2 &&
         (_activeManagementTab == 7 ||
             _activeManagementTab == 6 ||
-            _activeManagementTab == 8);
+            _activeManagementTab == 8 ||
+            _activeManagementTab == 11);
+    final lowerRoles = state.userRoles.map((r) => r.toLowerCase()).toSet();
     final bool isAdmin =
-        state.currentUsername == 'admin' || state.userRoles.contains('admin');
-    final bool isManagerOrAdmin =
-        isAdmin || state.userRoles.contains('manager');
+        (state.currentUsername ?? '').trim().toLowerCase() == 'admin' ||
+        lowerRoles.contains('admin');
+    final bool isManagerOrAdmin = isAdmin || lowerRoles.contains('manager');
+    final bool canManageZaloOa =
+        isManagerOrAdmin || lowerRoles.contains('dispatcher');
 
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
@@ -1234,7 +1239,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             ),
           ),
           subtitle: Text(
-            "Nhắc nhở, Quyền, Proxy AI",
+            "Nhắc nhở, Zalo OA, Quyền, Proxy AI",
             style: TextStyle(
               fontSize: 11,
               color: isChildSelected ? Colors.amber.shade200 : Colors.white38,
@@ -1251,6 +1256,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               subtitle: "GPS, chờ xả bồn, kịch bản",
               onTap: () => _onSelectManagementTab(7),
             ),
+            if (canManageZaloOa)
+              _buildSubConfigItem(
+                isSelected: _currentRoot == 2 && _activeManagementTab == 11,
+                icon: Icons.forum_outlined,
+                activeIcon: Icons.forum,
+                title: "Cấu hình Zalo OA",
+                subtitle: "Bật/tắt kết nối, nhóm Zalo OA",
+                onTap: () => _onSelectManagementTab(11),
+              ),
             if (isAdmin)
               _buildSubConfigItem(
                 isSelected: _currentRoot == 2 && _activeManagementTab == 6,

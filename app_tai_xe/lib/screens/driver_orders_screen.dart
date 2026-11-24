@@ -668,6 +668,8 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
     final customer = (order['customer_name'] ?? '').toString().trim();
     final timeStr = _formatDate(order['updated_at'] ?? order['created_at']);
 
+    final bool hasFactoryIn =
+        (order['pump_slip_before_photo_url'] ?? '').toString().trim().isNotEmpty;
     final bool hasWeigh =
         (order['weigh_slip_photo_url'] ?? '').toString().trim().isNotEmpty;
     final bool hasArrival =
@@ -675,7 +677,10 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
     final bool hasDelivery =
         (order['delivery_slip_photo_url'] ?? '').toString().trim().isNotEmpty;
     final int photoCount =
-        (hasWeigh ? 1 : 0) + (hasArrival ? 1 : 0) + (hasDelivery ? 1 : 0);
+        (hasFactoryIn ? 1 : 0) +
+        (hasWeigh ? 1 : 0) +
+        (hasArrival ? 1 : 0) +
+        (hasDelivery ? 1 : 0);
     final bool hasBreakdown =
         order['has_breakdown'] == true ||
         (order['breakdown_photo_url'] ?? '').toString().trim().isNotEmpty;
@@ -891,22 +896,22 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                color: photoCount == 3
+                                color: photoCount == 4
                                     ? Colors.green.shade50
                                     : Colors.grey.shade100,
                                 borderRadius: BorderRadius.circular(4),
                                 border: Border.all(
-                                  color: photoCount == 3
+                                  color: photoCount == 4
                                       ? Colors.green.shade300
                                       : Colors.grey.shade300,
                                 ),
                               ),
                               child: Text(
-                                '$photoCount/3 ảnh',
+                                '$photoCount/4 ảnh',
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.w600,
-                                  color: photoCount == 3
+                                  color: photoCount == 4
                                       ? Colors.green.shade800
                                       : Colors.blueGrey.shade700,
                                 ),

@@ -923,7 +923,51 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. Báo hỏng -> sau khi Báo hỏng xong sẽ đổi thành Chạy lại
+        // 1. Đổ dầu (Đề xuất đổ dầu / Nghiệm thu sau đổ dầu) — đặt lên trên cùng
+        _buildDriverActionListItem(
+          key: const ValueKey('driver_action_fuel'),
+          icon: Icons.local_gas_station,
+          iconColor: Colors.orange.shade800,
+          iconBgColor: Colors.orange.shade50,
+          title: 'Đổ dầu',
+          subtitle: fuelApproved
+              ? 'Đã duyệt mã QR • Bấm để chụp ảnh nghiệm thu sau đổ dầu'
+              : (fuelPending
+                  ? 'Đã gửi đề xuất đổ dầu • Đang chờ điều phối duyệt'
+                  : 'Gửi đề xuất cấp nhiên liệu và mở mã QR cây dầu'),
+          titleColor: Colors.grey.shade900,
+          subtitleColor: Colors.grey.shade600,
+          backgroundColor: Colors.white,
+          borderColor: fuelApproved
+              ? Colors.green.shade400
+              : (fuelPending ? Colors.blue.shade300 : Colors.orange.shade200),
+          borderWidth: fuelApproved ? 1.3 : 1.0,
+          statusBadgeText: fuelApproved
+              ? 'Đã duyệt'
+              : (fuelPending ? 'Chờ duyệt' : null),
+          statusBadgeBgColor:
+              fuelApproved ? Colors.green.shade50 : Colors.blue.shade50,
+          statusBadgeBorderColor:
+              fuelApproved ? Colors.green.shade400 : Colors.blue.shade300,
+          statusBadgeTextColor:
+              fuelApproved ? Colors.green.shade800 : Colors.blue.shade800,
+          trailingColor: Colors.grey.shade500,
+          onTap: () {
+            if (fuelApproved) {
+              _showCompleteFuelRequestDialog(
+                _activeFuelRequest!,
+                state,
+              );
+            } else {
+              _showCreateFuelRequestDialog(
+                state,
+                existingRequest: fuelPending ? _activeFuelRequest : null,
+              );
+            }
+          },
+        ),
+        const SizedBox(height: 8),
+        // 2. Báo hỏng -> sau khi Báo hỏng xong sẽ đổi thành Chạy lại
         _buildDriverActionListItem(
           key: const ValueKey('driver_action_breakdown'),
           icon: isBroken
@@ -967,7 +1011,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     }),
         ),
         const SizedBox(height: 8),
-        // 2. Báo nghỉ / Chờ duyệt báo nghỉ / Đang nghỉ
+        // 3. Báo nghỉ / Chờ duyệt báo nghỉ / Đang nghỉ
         _buildDriverActionListItem(
           key: const ValueKey('driver_action_rest'),
           icon: _isResting
@@ -1028,50 +1072,6 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               ? Colors.green.shade700
               : (restPending ? Colors.blue.shade700 : Colors.grey.shade500),
           onTap: _isSendingRest ? null : _toggleVehicleRest,
-        ),
-        const SizedBox(height: 8),
-        // 3. Đổ dầu (Đề xuất đổ dầu / Nghiệm thu sau đổ dầu)
-        _buildDriverActionListItem(
-          key: const ValueKey('driver_action_fuel'),
-          icon: Icons.local_gas_station,
-          iconColor: Colors.orange.shade800,
-          iconBgColor: Colors.orange.shade50,
-          title: 'Đổ dầu',
-          subtitle: fuelApproved
-              ? 'Đã duyệt mã QR • Bấm để chụp ảnh nghiệm thu sau đổ dầu'
-              : (fuelPending
-                  ? 'Đã gửi đề xuất đổ dầu • Đang chờ điều phối duyệt'
-                  : 'Gửi đề xuất cấp nhiên liệu và mở mã QR cây dầu'),
-          titleColor: Colors.grey.shade900,
-          subtitleColor: Colors.grey.shade600,
-          backgroundColor: Colors.white,
-          borderColor: fuelApproved
-              ? Colors.green.shade400
-              : (fuelPending ? Colors.blue.shade300 : Colors.orange.shade200),
-          borderWidth: fuelApproved ? 1.3 : 1.0,
-          statusBadgeText: fuelApproved
-              ? 'Đã duyệt'
-              : (fuelPending ? 'Chờ duyệt' : null),
-          statusBadgeBgColor:
-              fuelApproved ? Colors.green.shade50 : Colors.blue.shade50,
-          statusBadgeBorderColor:
-              fuelApproved ? Colors.green.shade400 : Colors.blue.shade300,
-          statusBadgeTextColor:
-              fuelApproved ? Colors.green.shade800 : Colors.blue.shade800,
-          trailingColor: Colors.grey.shade500,
-          onTap: () {
-            if (fuelApproved) {
-              _showCompleteFuelRequestDialog(
-                _activeFuelRequest!,
-                state,
-              );
-            } else {
-              _showCreateFuelRequestDialog(
-                state,
-                existingRequest: fuelPending ? _activeFuelRequest : null,
-              );
-            }
-          },
         ),
       ],
     );
@@ -1332,14 +1332,19 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     final bool stepDisabled = isLocked || !hasAssignedOrder;
 
     final bool step1Done =
-        (trip?.weighSlipPhotoUrl ?? '').trim().isNotEmpty;
+        (trip?.pumpBeforePhotoUrl ?? '').trim().isNotEmpty;
     final bool step2Done =
-        (trip?.arrivalPhotoUrl ?? '').trim().isNotEmpty;
+        (trip?.weighSlipPhotoUrl ?? '').trim().isNotEmpty;
     final bool step3Done =
+        (trip?.arrivalPhotoUrl ?? '').trim().isNotEmpty;
+    final bool step4Done =
         (trip?.deliverySlipPhotoUrl ?? '').trim().isNotEmpty;
     final int completedSteps =
-        (step1Done ? 1 : 0) + (step2Done ? 1 : 0) + (step3Done ? 1 : 0);
-    final bool allStepsDone = step1Done && step2Done && step3Done;
+        (step1Done ? 1 : 0) +
+        (step2Done ? 1 : 0) +
+        (step3Done ? 1 : 0) +
+        (step4Done ? 1 : 0);
+    final bool allStepsDone = step1Done && step2Done && step3Done && step4Done;
 
     Future<void> captureStep(String slipType) async {
       final updated = await SlipCaptureScreen.show(
@@ -1355,7 +1360,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
       }
     }
 
-    String badgeText = "BƯỚC $completedSteps/3";
+    String badgeText = "BƯỚC $completedSteps/4";
     if (!approved) {
       badgeText = completedInspection ? "CHỜ ĐIỀU PHỐI DUYỆT" : "CHỜ KIỂM TRA XE";
     } else if (!hasAssignedOrder) {
@@ -1520,16 +1525,19 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               ),
             const SizedBox(height: 12),
 
-            // 3 Step hành động (hoàn thành bước nào ẩn bước đó đi)
+            // Quy trình giao hàng 4 bước tuần tự: chỉ hiển thị nút bước hiện tại (full width),
+            // xong bước nào ẩn nút bước đó và mở nút bước kế tiếp.
             if (!allStepsDone)
-              _buildThreeStepProgressBar(
+              _buildFourStepProgressBar(
                 step1Done: step1Done,
                 step2Done: step2Done,
                 step3Done: step3Done,
+                step4Done: step4Done,
                 isDisabled: stepDisabled,
-                onTapStep1: () => captureStep('weigh'),
-                onTapStep2: () => captureStep('arrival'),
-                onTapStep3: () => captureStep('delivery'),
+                onTapStep1: () => captureStep('pump_slip_before'),
+                onTapStep2: () => captureStep('weigh_slip'),
+                onTapStep3: () => captureStep('arrival_photo'),
+                onTapStep4: () => captureStep('delivery_slip'),
               )
             else
               Container(
@@ -1551,7 +1559,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        "Đã hoàn thành đủ 3/3 bước (Phiếu cân • Đến giao • Phiếu giao). Đang chờ Điều phối xác nhận hoàn thành chuyến.",
+                        "Đã hoàn thành đủ 4/4 bước (B1. Vào nhà máy • B2. Ra nhà máy • B3. Đến công trình • B4. Giao hàng xong). Đang chờ Điều phối xác nhận hoàn thành chuyến.",
                         style: TextStyle(
                           fontSize: 12,
                           color: Colors.green.shade900,
@@ -1568,126 +1576,105 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     );
   }
 
-  Widget _buildThreeStepProgressBar({
+  Widget _buildFourStepProgressBar({
     required bool step1Done,
     required bool step2Done,
     required bool step3Done,
+    required bool step4Done,
     required bool isDisabled,
     required VoidCallback onTapStep1,
     required VoidCallback onTapStep2,
     required VoidCallback onTapStep3,
+    required VoidCallback onTapStep4,
   }) {
-    final List<Map<String, dynamic>> remainingSteps = [
-      if (!step1Done)
-        {
-          'number': 1,
-          'label': 'Phiếu cân',
-          'onTap': onTapStep1,
-        },
-      if (!step2Done)
-        {
-          'number': 2,
-          'label': 'Đến giao',
-          'onTap': onTapStep2,
-        },
-      if (!step3Done)
-        {
-          'number': 3,
-          'label': 'Phiếu giao',
-          'onTap': onTapStep3,
-        },
-    ];
+    late final int stepNumber;
+    late final String title;
+    late final String actionHint;
+    late final VoidCallback onTap;
 
-    if (remainingSteps.isEmpty) return const SizedBox.shrink();
-    final int activeNumber = remainingSteps.first['number'] as int;
-
-    Widget buildStepNode(Map<String, dynamic> step) {
-      final int number = step['number'] as int;
-      final String label = step['label'] as String;
-      final VoidCallback onTap = step['onTap'] as VoidCallback;
-      final bool isCurrent = activeNumber == number && !isDisabled;
-
-      final Color cardBg = isDisabled
-          ? Colors.grey.shade100
-          : (isCurrent ? Colors.blue.shade50 : Colors.white);
-      final Color borderCol = isDisabled
-          ? Colors.grey.shade300
-          : (isCurrent ? Colors.blue.shade600 : Colors.grey.shade300);
-      final Color badgeBg = isDisabled
-          ? Colors.grey.shade300
-          : (isCurrent ? Colors.blue.shade800 : Colors.blueGrey.shade100);
-      final Color badgeFg = isDisabled
-          ? Colors.grey.shade600
-          : (isCurrent ? Colors.white : Colors.blueGrey.shade800);
-      final Color textColor = isDisabled
-          ? Colors.grey.shade500
-          : (isCurrent ? Colors.blue.shade900 : Colors.blueGrey.shade800);
-
-      return Expanded(
-        child: Material(
-          color: cardBg,
-          borderRadius: BorderRadius.circular(4),
-          child: InkWell(
-            onTap: isDisabled ? null : onTap,
-            borderRadius: BorderRadius.circular(4),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(
-                  color: borderCol,
-                  width: isCurrent ? 1.4 : 1,
-                ),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 24,
-                    height: 24,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: badgeBg,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      '$number',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: badgeFg,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: textColor,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
+    if (!step1Done) {
+      stepNumber = 1;
+      title = 'B1. Vào nhà máy';
+      actionHint = 'Chụp Đồng hồ taplo';
+      onTap = onTapStep1;
+    } else if (!step2Done) {
+      stepNumber = 2;
+      title = 'B2. Ra nhà máy';
+      actionHint = 'Chụp Phiếu cân';
+      onTap = onTapStep2;
+    } else if (!step3Done) {
+      stepNumber = 3;
+      title = 'B3. Đến công trình';
+      actionHint = 'Chụp Đồng hồ taplo';
+      onTap = onTapStep3;
+    } else if (!step4Done) {
+      stepNumber = 4;
+      title = 'B4. Giao hàng xong';
+      actionHint = 'Chụp Biên bản giao hàng';
+      onTap = onTapStep4;
+    } else {
+      return const SizedBox.shrink();
     }
 
-    return Row(
-      children: [
-        for (int i = 0; i < remainingSteps.length; i++) ...[
-          if (i > 0) const SizedBox(width: 8),
-          buildStepNode(remainingSteps[i]),
-        ],
-      ],
+    return Material(
+      key: ValueKey('driver_delivery_step_$stepNumber'),
+      color: isDisabled ? Colors.grey.shade200 : Colors.blue.shade800,
+      borderRadius: BorderRadius.circular(4),
+      child: InkWell(
+        onTap: isDisabled ? null : onTap,
+        borderRadius: BorderRadius.circular(4),
+        child: Container(
+          width: double.infinity,
+          constraints: const BoxConstraints(minHeight: 52),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          alignment: Alignment.center,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.camera_alt_outlined,
+                size: 20,
+                color: isDisabled ? Colors.grey.shade500 : Colors.white,
+              ),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 1.25,
+                        fontWeight: FontWeight.bold,
+                        color: isDisabled ? Colors.grey.shade600 : Colors.white,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      actionHint,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.2,
+                        fontWeight: FontWeight.w500,
+                        color: isDisabled
+                            ? Colors.grey.shade500
+                            : Colors.white.withValues(alpha: 0.92),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 

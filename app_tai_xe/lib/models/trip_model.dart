@@ -14,19 +14,25 @@ class TripMilestone {
   double? arrivedLng;
   String? arrivedSource; // 'app', 'GPS', 'tay'
   
-  // Ảnh Phiếu cân (bước 2/4)
-  // Ảnh Trước bơm (bước 1/4) do Tài xế chụp (kèm GPS)
+  // B1. Vào nhà máy: chụp Đồng hồ taplo (kèm GPS & ODO)
   String? pumpBeforePhotoUrl;
+  double? pumpBeforeOdoKm;
+  DateTime? pumpBeforeTime;
+  String? pumpBeforeZaloStatus;
 
+  // B2. Ra nhà máy: chụp Phiếu cân (kèm GPS & khối lượng)
   String? weighSlipPhotoUrl;
   double? weighTonnage;
   DateTime? weighTime;
-  String? weighOrderStatus; // 'cho gui Zalo', 'da gui Zalo'
+  String? weighOrderStatus; // 'pending', 'sent', 'failed', 'skipped_no_group'
 
-  // Ảnh ĐẾN ĐIỂM GIAO (Tài xế chụp kèm GPS, bước 3 trong luồng mới)
+  // B3. Đến công trình: chụp Đồng hồ taplo (kèm GPS & ODO)
   String? arrivalPhotoUrl;
+  double? arrivalOdoKm;
   DateTime? arrivalTime;
+  String? arrivalZaloStatus;
 
+  // B4. Giao hàng xong: chụp Biên bản giao hàng (kèm GPS)
   String? deliverySlipPhotoUrl;
   DateTime? deliveryTime;
   String? deliveryZaloStatus;
@@ -46,12 +52,18 @@ class TripMilestone {
     this.arrivedLat,
     this.arrivedLng,
     this.arrivedSource,
+    this.pumpBeforePhotoUrl,
+    this.pumpBeforeOdoKm,
+    this.pumpBeforeTime,
+    this.pumpBeforeZaloStatus,
     this.weighSlipPhotoUrl,
     this.weighTonnage,
     this.weighTime,
     this.weighOrderStatus,
     this.arrivalPhotoUrl,
+    this.arrivalOdoKm,
     this.arrivalTime,
+    this.arrivalZaloStatus,
     this.deliverySlipPhotoUrl,
     this.deliveryTime,
     this.deliveryZaloStatus,

@@ -1,7 +1,4 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../services/admin_service.dart';
 import '../widgets/center_loading_overlay.dart';
@@ -33,12 +30,6 @@ class _CustomersScreenState extends State<CustomersScreen> {
   int _pageSize = 20;
   String _sourceFilter = 'ALL'; // ALL | MANUAL | EXCEL
 
-  // Nhóm Zalo OA: kết nối Zalo OA (cấp quyền khi cần) + lấy danh sách nhóm về phần mềm
-  bool _groupsBusy = false;
-  String _groupsProgress = '';
-  Timer? _authTimer;
-  int _authPolls = 0;
-
   // Import khách hàng từ Excel
   bool _importBusy = false;
 
@@ -50,140 +41,8 @@ class _CustomersScreenState extends State<CustomersScreen> {
 
   @override
   void dispose() {
-    _authTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
-  }
-
-  // ---------------- NHÓM ZALO OA ----------------
-
-  /// Bấm nút "Nhóm Zalo OA":
-  /// 1. Gọi máy chủ kết nối Zalo OA và lấy danh sách nhóm thực tế của OA.
-  /// 2. Nếu OA chưa được cấp quyền (HTTP 409) thì mở trang cấp quyền Zalo,
-  ///    chờ cấp quyền xong rồi tự lấy lại danh sách nhóm.
-  /// Danh sách khách hàng KHÔNG đồng bộ từ Zalo (chỉ nhập tay hoặc import Excel).
-  Future<void> _onZaloGroups() async {
-    if (_groupsBusy) return;
-    setState(() {
-      _groupsBusy = true;
-      _groupsProgress = 'Đang kết nối Zalo OA và lấy danh sách nhóm...';
-    });
-    await _fetchZaloGroups(allowAuthorize: true);
-  }
-
-  Future<void> _fetchZaloGroups({required bool allowAuthorize}) async {
-    final res = await AdminService.refreshZaloOaChatGroups();
-    if (!mounted) return;
-    if (res['ok'] == true && res['data'] is Map) {
-      final data = Map<String, dynamic>.from(res['data'] as Map);
-      final stats = (data['stats'] as Map?) ?? {};
-      final groupCount = (stats['groups'] as num?)?.toInt() ?? 0;
-      final linked = (stats['linked_customers'] as num?)?.toInt() ?? 0;
-      final oaName = (data['oa_name'] ?? '').toString();
-      await _load();
-      _groupsStop(
-        'Đã lấy $groupCount nhóm Zalo OA'
-        '${oaName.isNotEmpty ? ' từ "$oaName"' : ''} về phần mềm'
-        ' - $linked khách hàng đang gắn nhóm',
-      );
-      return;
-    }
-    if (res['status'] == 409 && allowAuthorize) {
-      await _zaloAuthorize();
-      return;
-    }
-    final msg = (res['message'] ?? '').toString();
-    _groupsStop(msg.isNotEmpty ? msg : 'Không lấy được danh sách nhóm Zalo OA', error: true);
-  }
-
-  Future<void> _zaloAuthorize() async {
-    final agree = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-        title: const Text("Kết nối Zalo OA", style: TextStyle(fontSize: 17)),
-        content: const Text(
-          "Phần mềm chưa được kết nối với Zalo OA.\n\n"
-          "Ứng dụng sẽ mở trang Zalo để chủ (hoặc quản trị viên) Zalo OA bấm \"Cho phép\". "
-          "Sau khi cấp quyền xong, quay lại đây, ứng dụng sẽ tự lấy danh sách nhóm Zalo OA về phần mềm.",
-          style: TextStyle(fontSize: 13.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text("Hủy bỏ"),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF0068FF),
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text("Mở Zalo để cấp quyền"),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    if (agree != true) {
-      _groupsStop('');
-      return;
-    }
-    final res = await AdminService.requestZaloOaAuthorizeUrl();
-    if (!mounted) return;
-    final url = res['ok'] == true && res['data'] is Map
-        ? (res['data']['authorize_url'] ?? '').toString()
-        : '';
-    if (url.isEmpty) {
-      _groupsStop(
-        res['ok'] == true ? 'Máy chủ không trả về link cấp quyền' : res['message'].toString(),
-        error: true,
-      );
-      return;
-    }
-    bool opened = false;
-    try {
-      opened = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-    } catch (_) {}
-    if (!mounted) return;
-    if (!opened) {
-      _groupsStop('Không mở được trình duyệt để cấp quyền Zalo OA', error: true);
-      return;
-    }
-    // Chờ chủ OA cấp quyền (tối đa ~5 phút), xong thì tự lấy danh sách nhóm
-    setState(() => _groupsProgress = 'Đang chờ cấp quyền trên Zalo...');
-    _authTimer?.cancel();
-    _authPolls = 0;
-    _authTimer = Timer.periodic(const Duration(seconds: 2), (_) => _authTick());
-  }
-
-  Future<void> _authTick() async {
-    _authPolls++;
-    final st = await AdminService.fetchZaloOaStatus();
-    if (!mounted || _authTimer == null) return;
-    final connected = st['ok'] == true &&
-        st['data'] is Map &&
-        (st['data'] as Map)['connected'] == true;
-    if (connected) {
-      _authTimer?.cancel();
-      _authTimer = null;
-      setState(() => _groupsProgress = 'Đã kết nối Zalo OA, đang lấy danh sách nhóm...');
-      await _fetchZaloGroups(allowAuthorize: false);
-    } else if (_authPolls >= 150) {
-      _groupsStop('Hết thời gian chờ cấp quyền Zalo OA. Bấm lại nút "Nhóm Zalo OA" để thử lại.', error: true);
-    }
-  }
-
-  void _groupsStop(String message, {bool error = false}) {
-    _authTimer?.cancel();
-    _authTimer = null;
-    if (!mounted) return;
-    setState(() {
-      _groupsBusy = false;
-      _groupsProgress = '';
-    });
-    if (message.isNotEmpty) _toast(message, error: error);
   }
 
   /// Import danh sách khách hàng từ file Excel (mẫu "cấu trúc khách hàng.xlsx").
@@ -413,7 +272,6 @@ class _CustomersScreenState extends State<CustomersScreen> {
     required String label,
     required VoidCallback? onPressed,
     required Color color,
-    bool busy = false,
     bool filled = false,
   }) {
     final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(4));
@@ -467,7 +325,7 @@ class _CustomersScreenState extends State<CustomersScreen> {
 
     return Column(
       children: [
-        // Thanh công cụ 1 hàng: Tìm kiếm + Lọc nguồn + Import Excel + Thêm + Nhóm Zalo OA
+        // Thanh công cụ 1 hàng: Tìm kiếm + Lọc nguồn + Import Excel + Thêm khách hàng
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           color: Colors.white,
@@ -562,17 +420,6 @@ class _CustomersScreenState extends State<CustomersScreen> {
                 filled: true,
                 onPressed: () => _showForm(),
               ),
-              const SizedBox(width: 10),
-              Tooltip(
-                message: "Kết nối Zalo OA và lấy đúng danh sách nhóm Zalo OA về phần mềm",
-                child: _toolbarButton(
-                  icon: Icons.groups_2_outlined,
-                  label: _groupsBusy ? "Đang lấy nhóm..." : "Nhóm Zalo OA",
-                  color: const Color(0xFF0068FF),
-                  busy: _groupsBusy,
-                  onPressed: _groupsBusy ? null : _onZaloGroups,
-                ),
-              ),
             ],
           ),
         ),
@@ -580,10 +427,8 @@ class _CustomersScreenState extends State<CustomersScreen> {
         // Bảng danh sách khách hàng
         Expanded(
           child: CenterLoadingOverlay(
-            isLoading: _loading || _groupsBusy,
-            message: _groupsProgress.isNotEmpty
-                ? _groupsProgress
-                : 'Đang tải danh sách khách hàng...',
+            isLoading: _loading,
+            message: 'Đang tải danh sách khách hàng...',
             child: _loading
                 ? const SizedBox.expand()
                 : RefreshIndicator(
