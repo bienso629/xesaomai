@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -290,6 +291,220 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
             )
             self.assertTrue(res_fb["ok"])
             self.assertEqual(res_fb["mode"], "text_fallback")
+
+    def test_orders_export_excel_contains_full_order_and_customer_info(self):
+        import openpyxl
+
+        orders = [
+            {
+                "id": 462,
+                "order_code": "7201358269",
+                "factory_code": "NM-001",
+                "created_at": datetime(2026, 11, 25, 2, 10, tzinfo=timezone.utc),
+                "status": "in_progress",
+                "customer_code": "KH-SONADEZI",
+                "customer_group_id": "grp_sonadezi",
+                "product_name": "Xi măng rời",
+                "product_detail": "Easy Flow",
+                "cargo_weight_tons": 30.0,
+                "pickup_address": "In_Thị Vải - Tân Thành, Bà Rịa",
+                "delivery_address": "Nghĩa Thành",
+                "transport_type": "INTERNAL",
+                "carrier_name": "",
+                "assigned_vehicle_plate": "50H-449.66",
+                "driver_name": "Nguyễn Văn Thảo",
+                "driver_phone": "0972840341",
+                "pump_slip_before_time": datetime(2026, 11, 25, 2, 30, tzinfo=timezone.utc),
+                "pump_slip_before_odo_km": 125480.0,
+                "weigh_slip_time": datetime(2026, 11, 25, 3, 5, tzinfo=timezone.utc),
+                "weigh_slip_code": "PC-991",
+                "weigh_slip_tonnage": 31.25,
+                "arrival_photo_time": datetime(2026, 11, 25, 5, 0, tzinfo=timezone.utc),
+                "arrival_photo_odo_km": 125610.0,
+                "delivery_slip_time": datetime(2026, 11, 25, 6, 15, tzinfo=timezone.utc),
+                "delivery_slip_note": "Đã ký nhận đủ",
+                "has_breakdown": False,
+            },
+            {
+                "id": 459,
+                "order_code": "7201358190",
+                "factory_code": "NM-002",
+                "created_at": datetime(2026, 11, 25, 1, 0, tzinfo=timezone.utc),
+                "status": "assigned",
+                "customer_code": "",
+                "customer_group_id": "grp_fecon",
+                "product_name": "Xi măng rời",
+                "product_detail": "PCB40",
+                "cargo_weight_tons": 28.5,
+                "pickup_address": "In_H.Phước - Hiệp Phước",
+                "delivery_address": "Fecon Hòa Phát",
+                "transport_type": "RENTAL",
+                "carrier_name": "Huy Hoàng",
+                "assigned_vehicle_plate": "50H-900.41",
+                "driver_name": "",
+                "driver_phone": "",
+                "has_breakdown": True,
+                "breakdown_status": "reported",
+                "breakdown_reason": "Nứt lốp sau",
+            },
+        ]
+        customers = [
+            {
+                "id": 10,
+                "code": "KH-SONADEZI",
+                "name": "Công ty Sonadezi An Bình",
+                "tax_code": "3600123456",
+                "contact_person": "Anh Minh",
+                "phone": "0909123456",
+                "email": "minh@sonadezi.vn",
+                "address": "KCN Châu Đức, Bà Rịa - Vũng Tàu",
+                "zalo_group_id": "grp_sonadezi",
+                "zalo_group_name": "SONADEZI - SAO MAI",
+                "pickup_location_name": "In_Thị Vải",
+                "delivery_location_name": "Nghĩa Thành",
+                "product_code": "Easy Flow",
+                "note": "Xi măng công nghiệp",
+                "is_active": True,
+            },
+            {
+                "id": 11,
+                "code": "KH-FECON",
+                "name": "Công ty Fecon Raito",
+                "tax_code": "0109988776",
+                "contact_person": "Chị Lan",
+                "phone": "0912333444",
+                "email": "lan@fecon.vn",
+                "address": "Cần Đước, Long An",
+                "zalo_group_id": "grp_fecon",
+                "zalo_group_name": "FECON RAITO - SAOMAI",
+                "pickup_location_name": "In_H.Phước",
+                "delivery_location_name": "Fecon Hòa Phát",
+                "product_code": "PCB40",
+                "note": "Bê tông nền móng",
+                "is_active": True,
+            },
+        ]
+
+        raw = backend_main._build_orders_excel_workbook_bytes(
+            orders=orders,
+            customers=customers,
+            exported_by="Quản trị viên",
+        )
+        self.assertTrue(raw.startswith(b"PK"))
+
+        wb = openpyxl.load_workbook(BytesIO(raw))
+        self.assertEqual(wb.sheetnames, ["Đơn hàng vận tải", "Thông tin khách hàng"])
+
+        ws_orders = wb["Đơn hàng vận tải"]
+        headers = [ws_orders.cell(row=3, column=c).value for c in range(1, ws_orders.max_column + 1)]
+        for expected_col in (
+            "Mã đơn hàng",
+            "Mã khách hàng",
+            "Tên khách hàng",
+            "Mã số thuế",
+            "Người liên hệ",
+            "SĐT khách hàng",
+            "Email khách hàng",
+            "Địa chỉ khách hàng",
+            "Nhóm Zalo OA",
+            "Group ID Zalo OA",
+            "B1. Số Km Taplo",
+            "B2. KL thực cân (tấn)",
+            "B3. Số Km Taplo",
+            "B4. Giao hàng xong (Giờ)",
+        ):
+            self.assertIn(expected_col, headers)
+
+        col_idx = {name: i + 1 for i, name in enumerate(headers)}
+        # Dòng 4 = đơn #1 (khớp trực tiếp qua customer_code)
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["Mã đơn hàng"]).value, "7201358269")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["Tên khách hàng"]).value, "Công ty Sonadezi An Bình")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["Mã số thuế"]).value, "3600123456")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["Người liên hệ"]).value, "Anh Minh")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["SĐT khách hàng"]).value, "0909123456")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["Email khách hàng"]).value, "minh@sonadezi.vn")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["Địa chỉ khách hàng"]).value, "KCN Châu Đức, Bà Rịa - Vũng Tàu")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["Nhóm Zalo OA"]).value, "SONADEZI - SAO MAI")
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["B1. Số Km Taplo"]).value, 125480.0)
+        self.assertEqual(ws_orders.cell(row=4, column=col_idx["B2. KL thực cân (tấn)"]).value, 31.25)
+
+        # Dòng 5 = đơn #2 (khớp fallback qua customer_group_id khi customer_code trống)
+        self.assertEqual(ws_orders.cell(row=5, column=col_idx["Mã khách hàng"]).value, "KH-FECON")
+        self.assertEqual(ws_orders.cell(row=5, column=col_idx["Tên khách hàng"]).value, "Công ty Fecon Raito")
+        self.assertEqual(ws_orders.cell(row=5, column=col_idx["SĐT khách hàng"]).value, "0912333444")
+        self.assertIn("Nứt lốp sau", ws_orders.cell(row=5, column=col_idx["Báo hỏng / Sự cố"]).value)
+
+        # Sheet 2: Thông tin khách hàng tổng hợp đủ 2 khách hàng
+        ws_cust = wb["Thông tin khách hàng"]
+        cust_names = [ws_cust.cell(row=r, column=3).value for r in range(3, ws_cust.max_row + 1)]
+        self.assertIn("Công ty Sonadezi An Bình", cust_names)
+        self.assertIn("Công ty Fecon Raito", cust_names)
+
+    def test_inspection_submit_does_not_block_on_sync_ai_ocr_when_manual_km_provided(self):
+        import vehicle_ai_module
+
+        mock_cur = MagicMock()
+        mock_cur.fetchone.return_value = None
+        mock_conn = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+
+        # cache_only=True phải trả về ngay lập tức mà KHÔNG gọi run_taplo_photo_ocr đồng bộ
+        with patch.object(vehicle_ai_module, "run_taplo_photo_ocr") as sync_ocr_mock:
+            res = vehicle_ai_module.resolve_or_run_verified_taplo_odo(
+                get_db=lambda: mock_conn,
+                upload_dir="/tmp",
+                plate_number="50H-449.66",
+                photo_url="/uploads/taplo_test.jpg",
+                context_label="kiểm tra xe 5 ảnh đầu ngày",
+                triggered_by="Tài xế",
+                cache_only=True,
+            )
+            self.assertFalse(res["success"])
+            self.assertFalse(res.get("cached"))
+            sync_ocr_mock.assert_not_called()
+
+        # submit_inspection với km_confirmed phải gọi cache_only=True và đẩy OCR sang luồng nền
+        created_row = {
+            "id": 999,
+            "plate_number": "50H-449.66",
+            "flag_status": "pending",
+            "km_ocr": 281470.0,
+            "km_confirmed": 281470.0,
+        }
+        ins_cur = MagicMock()
+        ins_cur.fetchone.return_value = created_row
+        ins_conn = MagicMock()
+        ins_conn.cursor.return_value = ins_cur
+
+        insp = backend_main.InspectionSubmit(
+            check_date="2026-11-25",
+            plate_number="50H-449.66",
+            img_front_underbody="/uploads/1.jpg",
+            img_rear_underbody="/uploads/2.jpg",
+            img_left_side="/uploads/3.jpg",
+            img_right_side="/uploads/4.jpg",
+            img_dashboard="/uploads/5.jpg",
+            gps_lat=11.1183,
+            gps_lng=108.1557,
+            gps_accuracy=15.0,
+            device_id="DEV-TEST",
+            km_ocr=281470.0,
+            km_confirmed=281470.0,
+        )
+        driver = {"id": 57, "username": "taixe_test", "full_name": "Kim Vết", "roles": ["driver"]}
+
+        with patch.object(backend_main, "get_db", return_value=ins_conn), \
+             patch.object(backend_main, "_emit_event"), \
+             patch.object(
+                 backend_main,
+                 "resolve_or_run_verified_taplo_odo",
+                 return_value={"success": False, "cached": False},
+             ) as resolve_mock, \
+             patch.object(backend_main, "_fill_inspection_taplo_ocr_background") as bg_mock:
+            out = backend_main.submit_inspection(insp, current_user=driver)
+            self.assertEqual(out["id"], 999)
+            self.assertTrue(resolve_mock.call_args.kwargs.get("cache_only"))
+            bg_mock.assert_called_once()
 
 
 if __name__ == "__main__":

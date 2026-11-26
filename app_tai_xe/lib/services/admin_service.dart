@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'auth_service.dart';
 import '../config/api_config.dart';
@@ -1512,10 +1513,11 @@ class AdminService {
         request.headers['Authorization'] = 'Bearer $token';
       }
       request.files.add(await http.MultipartFile.fromPath('file', filePath));
-      final streamedResponse = await request.send().timeout(
-        const Duration(seconds: 15),
-      );
-      final response = await http.Response.fromStream(streamedResponse);
+      final response = await () async {
+        final streamedResponse = await request.send();
+        return http.Response.fromStream(streamedResponse);
+      }()
+          .timeout(const Duration(seconds: 25));
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -1549,10 +1551,11 @@ class AdminService {
       request.files.add(
         http.MultipartFile.fromBytes('file', bytes, filename: filename),
       );
-      final streamedResponse = await request.send().timeout(
-        const Duration(seconds: 20),
-      );
-      final response = await http.Response.fromStream(streamedResponse);
+      final response = await () async {
+        final streamedResponse = await request.send();
+        return http.Response.fromStream(streamedResponse);
+      }()
+          .timeout(const Duration(seconds: 25));
       if (response.statusCode == 200) {
         final data = jsonDecode(utf8.decode(response.bodyBytes));
         return {
@@ -1866,7 +1869,7 @@ class AdminService {
               if (photoGps != null) 'photo_gps': photoGps,
             }),
           )
-          .timeout(const Duration(seconds: 95));
+          .timeout(const Duration(seconds: 35));
 
       await _checkUnauthorized(res);
       if (res.statusCode == 201 || res.statusCode == 200) {
@@ -2009,6 +2012,55 @@ class AdminService {
       };
     } catch (e) {
       return {'success': false, 'message': 'Không thể kết nối API: $e'};
+    }
+  }
+
+  /// Xuất danh sách đơn hàng vận tải (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx).
+  /// Nếu truyền [orderIds], máy chủ chỉ xuất đúng các đơn hàng đang hiển thị theo bộ lọc.
+  static Future<Map<String, dynamic>> exportOrdersExcel({
+    List<int>? orderIds,
+  }) async {
+    try {
+      final headers = await _headers();
+      headers['Accept'] =
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json';
+      final payload = (orderIds != null && orderIds.isNotEmpty)
+          ? {'order_ids': orderIds}
+          : <String, dynamic>{};
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/orders/export-excel'),
+            headers: headers,
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 60));
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        String filename =
+            'Don_Hang_Van_Tai_${DateTime.now().millisecondsSinceEpoch}.xlsx';
+        final cd = res.headers['content-disposition'] ?? '';
+        final match = RegExp(r'filename="?([^";]+)"?').firstMatch(cd);
+        if (match != null && (match.group(1) ?? '').trim().isNotEmpty) {
+          filename = match.group(1)!.trim();
+        }
+        return {
+          'ok': true,
+          'bytes': Uint8List.fromList(res.bodyBytes),
+          'filename': filename,
+        };
+      }
+      String message = 'Không xuất được file Excel (${res.statusCode})';
+      if (res.bodyBytes.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+          if (decoded is Map && decoded['detail'] != null) {
+            message = decoded['detail'].toString();
+          }
+        } catch (_) {}
+      }
+      return {'ok': false, 'message': message};
+    } catch (e) {
+      return {'ok': false, 'message': 'Không thể kết nối API xuất Excel: $e'};
     }
   }
 

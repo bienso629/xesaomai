@@ -35,6 +35,15 @@ class DispatchSupervisorScreen extends StatefulWidget {
   @visibleForTesting
   static List<dynamic>? debugShiftHistoryDataSource;
 
+  /// Điểm neo kiểm thử xuất Excel đơn hàng (null trong production -> gọi AdminService & FilePicker).
+  @visibleForTesting
+  static Future<String?> Function(List<int> orderIds)?
+      debugExportOrdersExcelHandler;
+
+  /// Điểm neo kiểm thử nạp danh sách đơn hàng mẫu (null trong production -> gọi API).
+  @visibleForTesting
+  static List<dynamic>? debugOrdersDataSource;
+
   final int activeTab;
   final int usersSubTab;
   final ValueChanged<int>? onTabChanged;
@@ -176,6 +185,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       TextEditingController();
   int _orderCurrentPage = 1;
   int _orderPageSize = 20;
+  bool _exportingOrdersExcel = false;
 
   // Cấu hình Proxy AI
   final TextEditingController _proxyEndpointCtrl = TextEditingController(
@@ -437,6 +447,14 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   }
 
   Future<void> _loadAllManagementData() async {
+    final debugOrders = DispatchSupervisorScreen.debugOrdersDataSource;
+    if (debugOrders != null) {
+      setState(() {
+        _orders = List<dynamic>.from(debugOrders);
+        _isLoading = false;
+      });
+      return;
+    }
     setState(() => _isLoading = true);
     final results = await Future.wait([
       AdminService.fetchSummary(),
@@ -908,6 +926,103 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         _orderEndDate != null;
   }
 
+  Future<void> _exportOrdersToExcel(List<dynamic> filteredOrders) async {
+    if (_exportingOrdersExcel) return;
+    if (filteredOrders.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Không có đơn hàng nào để xuất ra file Excel.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
+
+    final orderIds = <int>[];
+    for (final item in filteredOrders) {
+      if (item is Map) {
+        final rawId = item['id'];
+        final parsed = rawId is int ? rawId : int.tryParse('${rawId ?? ''}');
+        if (parsed != null) orderIds.add(parsed);
+      }
+    }
+
+    setState(() => _exportingOrdersExcel = true);
+    try {
+      final debugHandler =
+          DispatchSupervisorScreen.debugExportOrdersExcelHandler;
+      if (debugHandler != null) {
+        final savedPath = await debugHandler(orderIds);
+        if (!mounted) return;
+        if (savedPath != null && savedPath.isNotEmpty) {
+          final messenger = ScaffoldMessenger.of(context);
+          messenger.hideCurrentSnackBar();
+          messenger.showSnackBar(
+            SnackBar(
+              content: Text(
+                'Đã xuất ${orderIds.length} đơn hàng (kèm thông tin khách hàng) ra file Excel: $savedPath',
+              ),
+              backgroundColor: Colors.green.shade700,
+            ),
+          );
+        }
+        return;
+      }
+
+      final res = await AdminService.exportOrdersExcel(
+        orderIds: _hasActiveOrderFilters ? orderIds : null,
+      );
+      if (!mounted) return;
+      if (res['ok'] != true || res['bytes'] is! Uint8List) {
+        final msg = (res['message'] ?? 'Xuất file Excel thất bại').toString();
+        final messenger = ScaffoldMessenger.of(context);
+        messenger.hideCurrentSnackBar();
+        messenger.showSnackBar(
+          SnackBar(content: Text(msg), backgroundColor: Colors.red.shade700),
+        );
+        return;
+      }
+
+      final Uint8List bytes = res['bytes'] as Uint8List;
+      final String filename =
+          (res['filename'] ?? 'Don_Hang_Van_Tai.xlsx').toString();
+
+      final savedPath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Lưu file Excel danh sách đơn hàng',
+        fileName: filename,
+        type: FileType.custom,
+        allowedExtensions: const ['xlsx'],
+        bytes: bytes,
+      );
+      if (!mounted) return;
+      if (savedPath == null || savedPath.isEmpty) {
+        return;
+      }
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            'Đã xuất ${filteredOrders.length} đơn hàng (kèm thông tin khách hàng) ra file Excel: $savedPath',
+          ),
+          backgroundColor: Colors.green.shade700,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Lỗi khi xuất file Excel: $e'),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _exportingOrdersExcel = false);
+      }
+    }
+  }
+
   Future<void> _pickOrderDate({required bool isStart}) async {
     final now = DateTime.now();
     final initial = isStart
@@ -1077,8 +1192,10 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
 
           // 9. Tìm kiếm tổng hợp nhanh
           if (qGeneral.isNotEmpty) {
+            final custCode = (o['customer_code'] ?? '').toString();
             final matchAny =
                 orderCode.toLowerCase().contains(qGeneral) ||
+                custCode.toLowerCase().contains(qGeneral) ||
                 productName.toLowerCase().contains(qGeneral) ||
                 pickupAddr.toLowerCase().contains(qGeneral) ||
                 deliveryAddr.toLowerCase().contains(qGeneral) ||
@@ -1848,6 +1965,68 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                   ),
                                 ),
                                 onPressed: _resetOrderFilters,
+                              ),
+                            ),
+                          if (canManageOrders)
+                            Tooltip(
+                              message:
+                                  "Xuất danh sách đơn hàng đang hiển thị (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx)",
+                              child: SizedBox(
+                                height: kControlHeight,
+                                child: OutlinedButton.icon(
+                                  key: const ValueKey(
+                                    'orders_export_excel_button',
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    backgroundColor: Colors.white,
+                                    foregroundColor: const Color(0xFF2E7D32),
+                                    side: BorderSide(
+                                      color: const Color(
+                                        0xFF2E7D32,
+                                      ).withValues(alpha: 0.45),
+                                    ),
+                                    minimumSize: const Size(0, kControlHeight),
+                                    fixedSize: const Size.fromHeight(
+                                      kControlHeight,
+                                    ),
+                                    visualDensity: VisualDensity.standard,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 14,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ),
+                                  icon: _exportingOrdersExcel
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: Color(0xFF2E7D32),
+                                          ),
+                                        )
+                                      : const Icon(
+                                          Icons.download_outlined,
+                                          size: 16,
+                                        ),
+                                  label: Text(
+                                    _exportingOrdersExcel
+                                        ? "Đang xuất..."
+                                        : "Xuất Excel",
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 12.5,
+                                    ),
+                                  ),
+                                  onPressed: _exportingOrdersExcel
+                                      ? null
+                                      : () => _exportOrdersToExcel(
+                                          filteredOrders,
+                                        ),
+                                ),
                               ),
                             ),
                           if (canManageOrders)
@@ -16937,6 +17116,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         child: DropdownButton<String>(
           value: current,
           isDense: true,
+          isExpanded: true,
           icon: Icon(Icons.arrow_drop_down, size: 18, color: fg),
           style: TextStyle(
             color: fg,
@@ -16963,12 +17143,16 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     decoration: BoxDecoration(color: c, shape: BoxShape.circle),
                   ),
                   const SizedBox(width: 6),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      color: c,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.bold,
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: c,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
                 ],

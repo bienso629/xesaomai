@@ -1034,12 +1034,13 @@ def resolve_or_run_verified_taplo_odo(
     photo_url: str,
     context_label: str,
     triggered_by: str = "Tài xế",
+    cache_only: bool = False,
 ) -> Dict[str, Any]:
     """
-    Bắt buộc chỉ số ODO trên mọi ảnh chụp Đồng hồ Taplo của tài xế phải do AI OCR xác thực.
-    - Nếu ảnh vừa được AI OCR thành công qua /api/v1/ai/ocr-taplo -> tái sử dụng kết quả đã lưu.
-    - Nếu chưa có bản ghi AI OCR cho ảnh này -> tự động chạy AI OCR ngay trên máy chủ.
-    - Nếu AI không đọc được ODO hợp lệ (> 0) -> trả success=False để chặn lưu số liệu tự nhập.
+    Tra cứu hoặc chạy AI OCR đọc chỉ số ODO trên ảnh Đồng hồ Taplo của tài xế.
+    - Nếu ảnh vừa được AI OCR thành công qua /api/v1/ai/ocr-taplo -> tái sử dụng kết quả đã lưu (<5ms).
+    - Nếu cache_only=True -> chỉ tra cache, KHÔNG gọi AI OCR đồng bộ để tránh treo request nộp phiếu của tài xế.
+    - Nếu cache_only=False và chưa có bản ghi -> chạy AI OCR trên máy chủ.
     """
     plate = (plate_number or "").strip() or "UNKNOWN"
     norm_plate = _normalize_plate(plate)
@@ -1091,6 +1092,14 @@ def resolve_or_run_verified_taplo_odo(
     finally:
         cur.close()
         conn.close()
+
+    if cache_only:
+        return {
+            "success": False,
+            "cached": False,
+            "readable": False,
+            "message": "Chưa có kết quả AI OCR trong bộ nhớ đệm.",
+        }
 
     res = run_taplo_photo_ocr(
         get_db=get_db,

@@ -24,7 +24,7 @@ from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, W
 from fastapi.staticfiles import StaticFiles
 from importlib import import_module
 from io import BytesIO
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from jose import JWTError, jwt
@@ -8198,6 +8198,11 @@ def create_fuel_request(
         )
 
     actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+    manual_before_odo = (
+        float(body.before_odo_km)
+        if body.before_odo_km is not None and float(body.before_odo_km) > 0
+        else None
+    )
     taplo_ocr: dict = {}
     try:
         taplo_ocr = resolve_or_run_verified_taplo_odo(
@@ -8207,6 +8212,7 @@ def create_fuel_request(
             photo_url=taplo_url,
             context_label="đề xuất đổ dầu (trước khi đổ)",
             triggered_by=actor_name,
+            cache_only=(manual_before_odo is not None),
         ) or {}
     except Exception:
         taplo_ocr = {}
@@ -8214,11 +8220,6 @@ def create_fuel_request(
     ai_before_odo = (
         float(taplo_ocr["odo_km"])
         if taplo_ocr.get("success") and taplo_ocr.get("odo_km")
-        else None
-    )
-    manual_before_odo = (
-        float(body.before_odo_km)
-        if body.before_odo_km is not None and float(body.before_odo_km) > 0
         else None
     )
     final_before_odo = manual_before_odo if manual_before_odo is not None else ai_before_odo
@@ -8620,6 +8621,11 @@ def complete_fuel_request(
         )
 
     actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+    manual_after_odo = (
+        float(body.after_odo_km)
+        if body.after_odo_km is not None and float(body.after_odo_km) > 0
+        else None
+    )
     taplo_ocr: dict = {}
     try:
         taplo_ocr = resolve_or_run_verified_taplo_odo(
@@ -8629,6 +8635,7 @@ def complete_fuel_request(
             photo_url=after_taplo,
             context_label="nghiệm thu sau khi đổ dầu",
             triggered_by=actor_name,
+            cache_only=(manual_after_odo is not None),
         ) or {}
     except Exception:
         taplo_ocr = {}
@@ -8636,11 +8643,6 @@ def complete_fuel_request(
     ai_after_odo = (
         float(taplo_ocr["odo_km"])
         if taplo_ocr.get("success") and taplo_ocr.get("odo_km")
-        else None
-    )
-    manual_after_odo = (
-        float(body.after_odo_km)
-        if body.after_odo_km is not None and float(body.after_odo_km) > 0
         else None
     )
     final_after_odo = manual_after_odo if manual_after_odo is not None else ai_after_odo
@@ -8968,6 +8970,574 @@ def get_orders(current_user: dict = Depends(get_current_user)):
     conn.close()
     return [_attach_photo_geo_check(r) for r in orders]
 
+
+class OrderExportExcelRequest(BaseModel):
+    order_ids: Optional[List[int]] = None
+
+
+_ORDER_STATUS_VI_MAP = {
+    "waiting": "Chờ điều phối",
+    "assigned": "Đã điều phối",
+    "in_progress": "Đang vận chuyển",
+    "delivered": "Hoàn thành",
+    "completed": "Hoàn thành",
+    "cancelled": "Đã hủy",
+}
+
+_TRANSPORT_TYPE_VI_MAP = {
+    "INTERNAL": "Xe công ty",
+    "RENTAL": "Xe thuê ngoài",
+    "CUSTOMER_SELF": "Khách tự lấy",
+}
+
+
+def _fmt_excel_dt_vn(value) -> str:
+    if value is None:
+        return ""
+    dt = value
+    if isinstance(dt, str):
+        raw = dt.strip()
+        if not raw:
+            return ""
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except Exception:
+            return raw
+    if isinstance(dt, datetime):
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt_vn = dt.astimezone(timezone(timedelta(hours=7)))
+        return dt_vn.strftime("%d/%m/%Y %H:%M")
+    return str(dt)
+
+
+def _match_customer_for_order(
+    order: dict,
+    by_code: dict,
+    by_name: dict,
+    by_group_id: dict,
+    by_delivery: dict,
+) -> dict:
+    cust_code = (order.get("customer_code") or "").strip().lower()
+    if cust_code:
+        if cust_code in by_code:
+            return by_code[cust_code]
+        if cust_code in by_name:
+            return by_name[cust_code]
+    group_id = (order.get("customer_group_id") or "").strip().lower()
+    if group_id and group_id in by_group_id:
+        return by_group_id[group_id]
+    delivery = (order.get("delivery_address") or "").strip().lower()
+    if delivery and delivery in by_delivery:
+        return by_delivery[delivery]
+    return {}
+
+
+def _build_orders_excel_workbook_bytes(
+    orders: list,
+    customers: list,
+    chat_groups: Optional[dict] = None,
+    exported_by: str = "",
+) -> bytes:
+    """Sinh file Excel (.xlsx) danh sách đơn hàng vận tải kèm đầy đủ thông tin khách hàng."""
+    try:
+        openpyxl = import_module("openpyxl")
+        styles = import_module("openpyxl.styles")
+        utils = import_module("openpyxl.utils")
+    except Exception:
+        raise HTTPException(status_code=503, detail="Máy chủ chưa cài openpyxl. Chạy: pip install openpyxl")
+
+    Font = styles.Font
+    PatternFill = styles.PatternFill
+    Alignment = styles.Alignment
+    Border = styles.Border
+    Side = styles.Side
+    get_column_letter = utils.get_column_letter
+
+    chat_groups = chat_groups or {}
+
+    # Lập chỉ mục khách hàng (ưu tiên khách hàng đang hoạt động)
+    by_code: dict = {}
+    by_name: dict = {}
+    by_group_id: dict = {}
+    by_delivery: dict = {}
+    sorted_customers = sorted(
+        customers or [],
+        key=lambda c: (0 if c.get("is_active", True) else 1, int(c.get("id") or 0)),
+    )
+    for c in sorted_customers:
+        code_k = (c.get("code") or "").strip().lower()
+        name_k = (c.get("name") or "").strip().lower()
+        gid_k = (c.get("zalo_group_id") or "").strip().lower()
+        deliv_k = (c.get("delivery_location_name") or "").strip().lower()
+        if code_k and code_k not in by_code:
+            by_code[code_k] = c
+        if name_k and name_k not in by_name:
+            by_name[name_k] = c
+        if gid_k and gid_k not in by_group_id:
+            by_group_id[gid_k] = c
+        if deliv_k and deliv_k not in by_delivery:
+            by_delivery[deliv_k] = c
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Đơn hàng vận tải"
+
+    thin_side = Side(style="thin", color="CBD5E1")
+    border_cell = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    fill_title = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    fill_subtitle = PatternFill(start_color="EFF6FF", end_color="EFF6FF", fill_type="solid")
+    fill_header_order = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
+    fill_header_customer = PatternFill(start_color="14532D", end_color="14532D", fill_type="solid")
+    fill_header_vehicle = PatternFill(start_color="334155", end_color="334155", fill_type="solid")
+    fill_header_steps = PatternFill(start_color="312E81", end_color="312E81", fill_type="solid")
+    fill_zebra = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    fill_total = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+
+    font_title = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+    font_subtitle = Font(name="Calibri", size=10, italic=True, color="1E3A5F")
+    font_header = Font(name="Calibri", size=10.5, bold=True, color="FFFFFF")
+    font_data = Font(name="Calibri", size=10, color="0F172A")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+
+    headers = [
+        ("STT", fill_header_order),
+        ("Mã đơn hàng", fill_header_order),
+        ("Ngày tạo", fill_header_order),
+        ("Trạng thái", fill_header_order),
+        # Khối Thông tin Khách hàng đầy đủ
+        ("Mã khách hàng", fill_header_customer),
+        ("Tên khách hàng", fill_header_customer),
+        ("Mã số thuế", fill_header_customer),
+        ("Người liên hệ", fill_header_customer),
+        ("SĐT khách hàng", fill_header_customer),
+        ("Email khách hàng", fill_header_customer),
+        ("Địa chỉ khách hàng", fill_header_customer),
+        ("Nhóm Zalo OA", fill_header_customer),
+        ("Group ID Zalo OA", fill_header_customer),
+        ("Mảng / Ghi chú KH", fill_header_customer),
+        ("Điểm nhận mặc định (KH)", fill_header_customer),
+        ("Điểm giao mặc định (KH)", fill_header_customer),
+        # Khối Hàng hóa & Tuyến đường
+        ("Hàng hóa", fill_header_order),
+        ("Sản phẩm chi tiết", fill_header_order),
+        ("Khối lượng đơn (tấn)", fill_header_order),
+        ("Nơi nhận hàng", fill_header_order),
+        ("Điểm giao hàng", fill_header_order),
+        # Khối Phương tiện & Tài xế
+        ("Hình thức vận chuyển", fill_header_vehicle),
+        ("Đơn vị vận chuyển", fill_header_vehicle),
+        ("Biển số xe", fill_header_vehicle),
+        ("Tài xế", fill_header_vehicle),
+        ("SĐT tài xế", fill_header_vehicle),
+        # Khối Quy trình 4 bước & Chứng từ
+        ("Mã phiếu nhà máy", fill_header_steps),
+        ("B1. Vào nhà máy (Giờ)", fill_header_steps),
+        ("B1. Số Km Taplo", fill_header_steps),
+        ("B2. Ra nhà máy (Giờ)", fill_header_steps),
+        ("B2. Số phiếu cân", fill_header_steps),
+        ("B2. KL thực cân (tấn)", fill_header_steps),
+        ("B3. Đến công trình (Giờ)", fill_header_steps),
+        ("B3. Số Km Taplo", fill_header_steps),
+        ("B4. Giao hàng xong (Giờ)", fill_header_steps),
+        ("Ghi chú giao hàng", fill_header_steps),
+        ("Báo hỏng / Sự cố", fill_header_steps),
+    ]
+
+    total_cols = len(headers)
+    last_col_letter = get_column_letter(total_cols)
+
+    now_vn = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
+    total_order_weight = 0.0
+    total_weigh_tonnage = 0.0
+    customer_summary: dict = {}
+
+    ws.merge_cells(f"A1:{last_col_letter}1")
+    c_title = ws["A1"]
+    c_title.value = "DANH SÁCH ĐƠN HÀNG VẬN TẢI & THÔNG TIN KHÁCH HÀNG - CÔNG TY CP TM XI MĂNG SAO MAI"
+    c_title.font = font_title
+    c_title.fill = fill_title
+    c_title.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells(f"A2:{last_col_letter}2")
+    ws.row_dimensions[2].height = 20
+
+    # Dòng tiêu đề cột (Row 3)
+    ws.row_dimensions[3].height = 28
+    col_widths = [len(h[0]) + 4 for h in headers]
+    for col_idx, (label, h_fill) in enumerate(headers, start=1):
+        cell = ws.cell(row=3, column=col_idx, value=label)
+        cell.font = font_header
+        cell.fill = h_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border_cell
+
+    for idx, o in enumerate(orders or [], start=1):
+        row_num = 3 + idx
+        cust = _match_customer_for_order(o, by_code, by_name, by_group_id, by_delivery)
+
+        raw_status = (o.get("status") or "").strip().lower()
+        status_vi = _ORDER_STATUS_VI_MAP.get(raw_status, raw_status or "Đã điều phối")
+        raw_transport = (o.get("transport_type") or "").strip().upper()
+        transport_vi = _TRANSPORT_TYPE_VI_MAP.get(raw_transport, raw_transport or "Xe công ty")
+
+        cust_code_val = (cust.get("code") or o.get("customer_code") or "").strip()
+        cust_name_val = (cust.get("name") or "").strip()
+        cust_tax_val = (cust.get("tax_code") or "").strip()
+        cust_contact_val = (cust.get("contact_person") or "").strip()
+        cust_phone_val = (cust.get("phone") or "").strip()
+        cust_email_val = (cust.get("email") or "").strip()
+        cust_addr_val = (cust.get("address") or "").strip()
+        group_id_val = (cust.get("zalo_group_id") or o.get("customer_group_id") or "").strip()
+        group_name_val = (
+            (cust.get("zalo_group_name") or "").strip()
+            or (chat_groups.get(group_id_val) or "").strip()
+        )
+        cust_note_val = (cust.get("note") or "").strip()
+        cust_pickup_def = (cust.get("pickup_location_name") or "").strip()
+        cust_delivery_def = (cust.get("delivery_location_name") or "").strip()
+        cust_product_code = (cust.get("product_code") or "").strip()
+
+        cargo_weight = _as_float(o.get("cargo_weight_tons"))
+        weigh_tonnage = _as_float(o.get("weigh_slip_tonnage"))
+        b1_odo = _as_float(o.get("pump_slip_before_odo_km"))
+        b3_odo = _as_float(o.get("arrival_photo_odo_km"))
+
+        if cargo_weight is not None:
+            total_order_weight += cargo_weight
+        if weigh_tonnage is not None:
+            total_weigh_tonnage += weigh_tonnage
+
+        if o.get("has_breakdown"):
+            b_reason = (o.get("breakdown_reason") or "").strip()
+            b_status = (o.get("breakdown_status") or "").strip()
+            breakdown_val = f"Có ({b_status}): {b_reason}".strip(": ") if b_reason else f"Có ({b_status or 'Đã báo'})"
+        else:
+            breakdown_val = "Không"
+
+        row_values = [
+            idx,
+            (o.get("order_code") or "").strip(),
+            _fmt_excel_dt_vn(o.get("created_at")),
+            status_vi,
+            cust_code_val,
+            cust_name_val,
+            cust_tax_val,
+            cust_contact_val,
+            cust_phone_val,
+            cust_email_val,
+            cust_addr_val,
+            group_name_val,
+            group_id_val,
+            cust_note_val,
+            cust_pickup_def,
+            cust_delivery_def,
+            (o.get("product_name") or "").strip(),
+            (o.get("product_detail") or cust_product_code or "").strip(),
+            cargo_weight,
+            (o.get("pickup_address") or "").strip(),
+            (o.get("delivery_address") or "").strip(),
+            transport_vi,
+            (o.get("carrier_name") or "").strip(),
+            (o.get("assigned_vehicle_plate") or "").strip(),
+            (o.get("driver_name") or "").strip(),
+            (o.get("driver_phone") or "").strip(),
+            (o.get("factory_code") or "").strip(),
+            _fmt_excel_dt_vn(o.get("pump_slip_before_time")),
+            b1_odo,
+            _fmt_excel_dt_vn(o.get("weigh_slip_time")),
+            (o.get("weigh_slip_code") or "").strip(),
+            weigh_tonnage,
+            _fmt_excel_dt_vn(o.get("arrival_photo_time")),
+            b3_odo,
+            _fmt_excel_dt_vn(o.get("delivery_slip_time")),
+            (o.get("delivery_slip_note") or "").strip(),
+            breakdown_val,
+        ]
+
+        is_zebra = idx % 2 == 0
+        ws.row_dimensions[row_num].height = 20
+        for col_idx, val in enumerate(row_values, start=1):
+            cell = ws.cell(row=row_num, column=col_idx, value=val)
+            cell.font = font_data
+            cell.border = border_cell
+            if is_zebra:
+                cell.fill = fill_zebra
+            if col_idx in (1, 3, 4, 22, 24, 28, 30, 33, 35):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_idx in (19, 32):
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "#,##0.##"
+            elif col_idx in (29, 34):
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "#,##0"
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+            txt_len = len(str(val)) if val is not None else 0
+            if txt_len + 3 > col_widths[col_idx - 1]:
+                col_widths[col_idx - 1] = min(txt_len + 3, 42)
+
+        # Tổng hợp cho Sheet 2: Thông tin khách hàng
+        summary_key = (cust_code_val or cust_name_val or group_id_val or "CHUA_GAN_KH").lower()
+        if summary_key not in customer_summary:
+            customer_summary[summary_key] = {
+                "code": cust_code_val,
+                "name": cust_name_val or cust_code_val or "(Chưa gắn khách hàng)",
+                "tax_code": cust_tax_val,
+                "contact_person": cust_contact_val,
+                "phone": cust_phone_val,
+                "email": cust_email_val,
+                "address": cust_addr_val,
+                "zalo_group_name": group_name_val,
+                "zalo_group_id": group_id_val,
+                "pickup_location_name": cust_pickup_def,
+                "delivery_location_name": cust_delivery_def,
+                "product_code": cust_product_code,
+                "note": cust_note_val,
+                "order_count": 0,
+                "total_weight": 0.0,
+                "total_weighed": 0.0,
+            }
+        cs = customer_summary[summary_key]
+        cs["order_count"] += 1
+        if cargo_weight is not None:
+            cs["total_weight"] += cargo_weight
+        if weigh_tonnage is not None:
+            cs["total_weighed"] += weigh_tonnage
+
+    # Cập nhật dòng phụ đề thống kê (Row 2)
+    c_sub = ws["A2"]
+    actor_part = f" | Người xuất: {exported_by}" if exported_by else ""
+    c_sub.value = (
+        f"Ngày xuất: {now_vn} (GMT+7){actor_part} | "
+        f"Tổng số đơn: {len(orders or [])} | "
+        f"Tổng KL đơn: {total_order_weight:,.2f} tấn | "
+        f"Tổng KL thực cân: {total_weigh_tonnage:,.2f} tấn"
+    )
+    c_sub.font = font_subtitle
+    c_sub.fill = fill_subtitle
+    c_sub.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+
+    # Dòng TỔNG CỘNG cuối bảng đơn hàng
+    last_data_row = 3 + len(orders or [])
+    total_row = last_data_row + 1
+    ws.row_dimensions[total_row].height = 22
+    for col_idx in range(1, total_cols + 1):
+        cell = ws.cell(row=total_row, column=col_idx)
+        cell.fill = fill_total
+        cell.font = font_bold
+        cell.border = border_cell
+    ws.cell(row=total_row, column=2, value="TỔNG CỘNG").alignment = Alignment(horizontal="left", vertical="center")
+    ws.cell(row=total_row, column=3, value=f"{len(orders or [])} đơn").alignment = Alignment(horizontal="center", vertical="center")
+    if len(orders or []) > 0:
+        c_sum_order = ws.cell(row=total_row, column=19, value=f"=SUM(S4:S{last_data_row})")
+        c_sum_order.number_format = "#,##0.##"
+        c_sum_order.alignment = Alignment(horizontal="right", vertical="center")
+        c_sum_weigh = ws.cell(row=total_row, column=32, value=f"=SUM(AF4:AF{last_data_row})")
+        c_sum_weigh.number_format = "#,##0.##"
+        c_sum_weigh.alignment = Alignment(horizontal="right", vertical="center")
+
+    ws.freeze_panes = "C4"
+    ws.auto_filter.ref = f"A3:{last_col_letter}{max(last_data_row, 3)}"
+    for col_idx, width in enumerate(col_widths, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = max(8, min(width, 42))
+
+    # ---------------- SHEET 2: THÔNG TIN KHÁCH HÀNG ----------------
+    ws_cust = wb.create_sheet(title="Thông tin khách hàng")
+    cust_headers = [
+        "STT",
+        "Mã khách hàng",
+        "Tên khách hàng",
+        "Mã số thuế",
+        "Người liên hệ",
+        "Số điện thoại",
+        "Email",
+        "Địa chỉ",
+        "Nhóm Zalo OA",
+        "Group ID Zalo OA",
+        "Điểm nhận mặc định",
+        "Điểm giao mặc định",
+        "Sản phẩm KH",
+        "Mảng / Ghi chú",
+        "Số đơn hàng",
+        "Tổng KL đơn (tấn)",
+        "Tổng KL thực cân (tấn)",
+    ]
+    cust_last_col = get_column_letter(len(cust_headers))
+    ws_cust.merge_cells(f"A1:{cust_last_col}1")
+    ct = ws_cust["A1"]
+    ct.value = "TỔNG HỢP THÔNG TIN KHÁCH HÀNG THEO DANH SÁCH ĐƠN HÀNG"
+    ct.font = font_title
+    ct.fill = fill_header_customer
+    ct.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_cust.row_dimensions[1].height = 26
+
+    ws_cust.row_dimensions[2].height = 26
+    cust_widths = [len(h) + 4 for h in cust_headers]
+    for col_idx, label in enumerate(cust_headers, start=1):
+        cell = ws_cust.cell(row=2, column=col_idx, value=label)
+        cell.font = font_header
+        cell.fill = fill_header_customer
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border_cell
+
+    summary_rows = sorted(
+        customer_summary.values(),
+        key=lambda x: (-x["order_count"], (x["name"] or "").lower()),
+    )
+    for c_idx, cs in enumerate(summary_rows, start=1):
+        r_num = 2 + c_idx
+        ws_cust.row_dimensions[r_num].height = 20
+        vals = [
+            c_idx,
+            cs["code"],
+            cs["name"],
+            cs["tax_code"],
+            cs["contact_person"],
+            cs["phone"],
+            cs["email"],
+            cs["address"],
+            cs["zalo_group_name"],
+            cs["zalo_group_id"],
+            cs["pickup_location_name"],
+            cs["delivery_location_name"],
+            cs["product_code"],
+            cs["note"],
+            cs["order_count"],
+            round(cs["total_weight"], 3),
+            round(cs["total_weighed"], 3),
+        ]
+        is_zebra = c_idx % 2 == 0
+        for col_idx, val in enumerate(vals, start=1):
+            cell = ws_cust.cell(row=r_num, column=col_idx, value=val)
+            cell.font = font_data
+            cell.border = border_cell
+            if is_zebra:
+                cell.fill = fill_zebra
+            if col_idx in (1, 15):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_idx in (16, 17):
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                cell.number_format = "#,##0.##"
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+            tlen = len(str(val)) if val is not None else 0
+            if tlen + 3 > cust_widths[col_idx - 1]:
+                cust_widths[col_idx - 1] = min(tlen + 3, 42)
+
+    ws_cust.freeze_panes = "D3"
+    ws_cust.auto_filter.ref = f"A2:{cust_last_col}{max(2 + len(summary_rows), 2)}"
+    for col_idx, width in enumerate(cust_widths, start=1):
+        ws_cust.column_dimensions[get_column_letter(col_idx)].width = max(8, min(width, 42))
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _export_orders_excel_response(
+    order_ids: Optional[List[int]],
+    current_user: dict,
+) -> Response:
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        clean_ids = [int(i) for i in (order_ids or []) if i is not None]
+        if clean_ids:
+            cur.execute(
+                """
+                SELECT o.*,
+                       p.name AS product_name,
+                       u.full_name AS driver_name,
+                       u.phone AS driver_phone
+                FROM orders o
+                LEFT JOIN products p ON o.product_id = p.id
+                LEFT JOIN users u ON o.assigned_driver_id = u.id
+                WHERE o.id = ANY(%s)
+                ORDER BY o.id DESC
+                """,
+                (clean_ids,),
+            )
+            fetched = [dict(r) for r in cur.fetchall()]
+            # Giữ đúng thứ tự bộ lọc từ màn hình người dùng nếu có
+            by_id = {int(r["id"]): r for r in fetched}
+            orders = [by_id[oid] for oid in clean_ids if oid in by_id]
+        else:
+            cur.execute(
+                """
+                SELECT o.*,
+                       p.name AS product_name,
+                       u.full_name AS driver_name,
+                       u.phone AS driver_phone
+                FROM orders o
+                LEFT JOIN products p ON o.product_id = p.id
+                LEFT JOIN users u ON o.assigned_driver_id = u.id
+                ORDER BY o.id DESC
+                """
+            )
+            orders = [dict(r) for r in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT id, code, name, tax_code, contact_person, phone, email, address, note,
+                   is_active, zalo_group_id, zalo_group_name,
+                   pickup_location_name, delivery_location_name, product_code
+            FROM customers
+            WHERE COALESCE(source, 'manual') <> 'zalo_oa'
+            ORDER BY is_active DESC, id ASC
+            """
+        )
+        customers = [dict(r) for r in cur.fetchall()]
+
+        chat_groups = {}
+        try:
+            cur.execute("SELECT group_id, name FROM zalo_oa_chat_groups")
+            for g in cur.fetchall():
+                gid = (g.get("group_id") or "").strip()
+                gname = (g.get("name") or "").strip()
+                if gid and gname:
+                    chat_groups[gid] = gname
+        except Exception:
+            pass
+    finally:
+        cur.close()
+        conn.close()
+
+    exported_by = (current_user.get("full_name") or current_user.get("username") or "").strip()
+    xlsx_bytes = _build_orders_excel_workbook_bytes(
+        orders=orders,
+        customers=customers,
+        chat_groups=chat_groups,
+        exported_by=exported_by,
+    )
+    ts = datetime.now(timezone(timedelta(hours=7))).strftime("%Y%m%d_%H%M%S")
+    filename = f"Don_Hang_Van_Tai_{ts}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/v1/orders/export-excel")
+def export_orders_excel_post(
+    body: Optional[OrderExportExcelRequest] = Body(default=None),
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Xuất danh sách đơn hàng vận tải (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx)."""
+    ids = body.order_ids if body is not None else None
+    return _export_orders_excel_response(ids, current_user)
+
+
+@app.get("/api/v1/orders/export-excel")
+def export_orders_excel_get(
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Xuất toàn bộ danh sách đơn hàng vận tải (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx)."""
+    return _export_orders_excel_response(None, current_user)
+
 @app.put("/api/v1/orders/{order_id}")
 def update_order(order_id: int, o: OrderUpdate, current_user: dict = Depends(get_current_user)):
     roles = [str(r).strip().lower() for r in current_user.get("roles", [])]
@@ -9210,6 +9780,59 @@ def check_inspection_status(plate_number: str, current_user: dict = Depends(get_
         "reason": "Chuyen bi giu cho den khi Dieu phoi/Ky thuat phe duyet" if not can_take else "San sang nhan chuyen"
     }
 
+def _fill_inspection_taplo_ocr_background(
+    *,
+    inspection_id: int,
+    plate_number: str,
+    photo_url: str,
+    actor_name: str,
+    confirmed_km: float,
+) -> None:
+    """Chạy AI OCR đối soát ảnh đồng hồ Taplo 5 ảnh đầu ngày ở luồng nền, không làm treo request của tài xế."""
+    if not (plate_number or "").strip() or not (photo_url or "").strip():
+        return
+
+    def _worker():
+        try:
+            res = resolve_or_run_verified_taplo_odo(
+                get_db=get_db,
+                upload_dir=UPLOAD_DIR,
+                plate_number=plate_number,
+                photo_url=photo_url,
+                context_label="kiểm tra xe 5 ảnh đầu ngày",
+                triggered_by=actor_name,
+                cache_only=False,
+            ) or {}
+            ai_km = (
+                float(res["odo_km"])
+                if res.get("success") and res.get("odo_km") and float(res["odo_km"]) > 0
+                else None
+            )
+            if ai_km is None and not res.get("anomaly"):
+                return
+            flag_dev = bool(res.get("anomaly")) or (
+                ai_km is not None and abs(float(confirmed_km) - ai_km) > 20
+            )
+            conn = get_db()
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    """UPDATE kiem_tra_dau_ngay
+                       SET km_ocr = COALESCE(%s, km_ocr),
+                           flag_deviation_km = (flag_deviation_km OR %s)
+                       WHERE id = %s""",
+                    (ai_km, flag_dev, inspection_id),
+                )
+                conn.commit()
+            finally:
+                cur.close()
+                conn.close()
+        except Exception as e:
+            print(f"[inspection_ocr] Lỗi OCR nền kiểm tra xe #{inspection_id}: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 @app.post("/api/v1/inspection/submit", status_code=status.HTTP_201_CREATED)
 def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_current_user)):
     # 5 ảnh kiểm tra xe bắt buộc có GPS: tọa độ chung + tọa độ riêng của từng ảnh (nếu app gửi)
@@ -9229,6 +9852,17 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
         )
 
     actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+    manual_km = (
+        float(insp.km_confirmed)
+        if insp.km_confirmed is not None and float(insp.km_confirmed) > 0
+        else (
+            float(insp.km_ocr)
+            if insp.km_ocr is not None and float(insp.km_ocr) > 0
+            else None
+        )
+    )
+    # Khi tài xế đã nhập số km hợp lệ, chỉ tra cache OCR (<5ms) để trả kết quả ngay
+    # thay vì chạy AI OCR đồng bộ gây treo 1-2 phút trên màn hình "Đang tải 5 ảnh lên máy chủ...".
     taplo_ocr: dict = {}
     try:
         taplo_ocr = resolve_or_run_verified_taplo_odo(
@@ -9238,6 +9872,7 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
             photo_url=dashboard_url,
             context_label="kiểm tra xe 5 ảnh đầu ngày",
             triggered_by=actor_name,
+            cache_only=(manual_km is not None),
         ) or {}
     except Exception:
         taplo_ocr = {}
@@ -9246,15 +9881,6 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
         float(taplo_ocr["odo_km"])
         if taplo_ocr.get("success") and taplo_ocr.get("odo_km")
         else None
-    )
-    manual_km = (
-        float(insp.km_confirmed)
-        if insp.km_confirmed is not None and float(insp.km_confirmed) > 0
-        else (
-            float(insp.km_ocr)
-            if insp.km_ocr is not None and float(insp.km_ocr) > 0
-            else None
-        )
     )
     confirmed_km = manual_km if manual_km is not None else ai_km
     if confirmed_km is None or confirmed_km <= 0:
@@ -9292,6 +9918,15 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
             "driver_name": current_user.get("full_name", ""),
             "flag_status": created.get("flag_status", "pending"),
         })
+        # Nếu chưa có kết quả AI OCR trong cache -> đối soát nền sau khi đã trả HTTP 201 cho tài xế
+        if ai_km is None:
+            _fill_inspection_taplo_ocr_background(
+                inspection_id=int(created["id"]),
+                plate_number=created["plate_number"],
+                photo_url=dashboard_url,
+                actor_name=actor_name,
+                confirmed_km=confirmed_km,
+            )
         return created
     except Exception as e:
         conn.rollback()

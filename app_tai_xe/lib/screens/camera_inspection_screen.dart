@@ -675,6 +675,16 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                           Navigator.of(ctx).pop(); // Đóng dialog xác nhận km
 
                           // Hiển thị dialog tiến trình tải 5 ảnh lên máy chủ
+                          bool loadingDialogClosed = false;
+                          void closeLoadingDialog() {
+                            if (!loadingDialogClosed) {
+                              loadingDialogClosed = true;
+                              if (rootNavigator.canPop()) {
+                                rootNavigator.pop();
+                              }
+                            }
+                          }
+
                           showDialog(
                             context: context,
                             barrierDismissible: false,
@@ -686,77 +696,91 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                             ),
                           );
 
-                          final List<String> serverUrls = [];
-                          for (int i = 0; i < _capturedPhotos.length; i++) {
-                            if (i == 4 && uploadedTaploUrl.isNotEmpty) {
-                              serverUrls.add(uploadedTaploUrl);
-                              continue;
-                            }
-                            final localPath = _capturedPhotos[i].imagePath;
-                            if (localPath.isNotEmpty) {
-                              try {
-                                final upRes =
-                                    await AdminService.uploadImage(localPath);
-                                if (upRes['success'] == true &&
-                                    upRes['url'] != null) {
-                                  serverUrls.add(upRes['url'].toString());
-                                } else {
-                                  serverUrls.add(localPath);
-                                }
-                              } catch (_) {
-                                serverUrls.add(localPath);
+                          Map<String, dynamic> submitRes = {
+                            'success': false,
+                            'message':
+                                'Không thể gửi phiếu kiểm tra 5 ảnh. Vui lòng thử lại.',
+                          };
+                          try {
+                            // Tải song song các ảnh chưa upload (có thử lại 1 lần nếu mạng chập chờn)
+                            final uploadFutures = <Future<String>>[];
+                            for (int i = 0; i < _capturedPhotos.length; i++) {
+                              if (i == 4 && uploadedTaploUrl.isNotEmpty) {
+                                uploadFutures.add(Future.value(uploadedTaploUrl));
+                                continue;
                               }
-                            } else {
-                              serverUrls.add('');
+                              final localPath = _capturedPhotos[i].imagePath;
+                              uploadFutures.add(() async {
+                                if (localPath.isEmpty) return '';
+                                for (int attempt = 0; attempt < 2; attempt++) {
+                                  try {
+                                    final upRes =
+                                        await AdminService.uploadImage(localPath);
+                                    if (upRes['success'] == true &&
+                                        (upRes['url'] ?? '')
+                                            .toString()
+                                            .trim()
+                                            .isNotEmpty) {
+                                      return upRes['url'].toString().trim();
+                                    }
+                                  } catch (_) {}
+                                }
+                                return localPath;
+                              }());
                             }
-                          }
+                            final List<String> serverUrls =
+                                await Future.wait(uploadFutures);
 
-                          final String todayStr =
-                              DateTime.now().toIso8601String().substring(0, 10);
-                          final String img1 =
-                              serverUrls.isNotEmpty ? serverUrls[0] : '';
-                          final String img2 =
-                              serverUrls.length > 1 ? serverUrls[1] : '';
-                          final String img3 =
-                              serverUrls.length > 2 ? serverUrls[2] : '';
-                          final String img4 =
-                              serverUrls.length > 3 ? serverUrls[3] : '';
-                          final String img5 =
-                              serverUrls.length > 4
-                                  ? serverUrls[4]
-                                  : uploadedTaploUrl;
+                            final String todayStr = DateTime.now()
+                                .toIso8601String()
+                                .substring(0, 10);
+                            final String img1 =
+                                serverUrls.isNotEmpty ? serverUrls[0] : '';
+                            final String img2 =
+                                serverUrls.length > 1 ? serverUrls[1] : '';
+                            final String img3 =
+                                serverUrls.length > 2 ? serverUrls[2] : '';
+                            final String img4 =
+                                serverUrls.length > 3 ? serverUrls[3] : '';
+                            final String img5 = serverUrls.length > 4
+                                ? serverUrls[4]
+                                : uploadedTaploUrl;
 
-                          final submitRes = await AdminService.submitInspection(
-                            checkDate: todayStr,
-                            plateNumber: state.selectedPlate,
-                            imgFront: img1,
-                            imgRear: img2,
-                            imgLeft: img3,
-                            imgRight: img4,
-                            imgDashboard: img5,
-                            gpsLat: _capturedPhotos.last.latitude,
-                            gpsLng: _capturedPhotos.last.longitude,
-                            gpsAccuracy: _capturedPhotos.last.accuracy,
-                            deviceId: "DEV-ANDROID-DRIVER",
-                            kmOcr: ocrKmVal,
-                            kmConfirmed: finalKm,
-                            photoGps: [
-                              for (int i = 0; i < _capturedPhotos.length; i++)
-                                {
-                                  'step': i + 1,
-                                  'name': _capturedPhotos[i].stepName,
-                                  'lat': _capturedPhotos[i].latitude,
-                                  'lng': _capturedPhotos[i].longitude,
-                                  'accuracy': _capturedPhotos[i].accuracy,
-                                  'captured_at': _capturedPhotos[i]
-                                      .timestamp
-                                      .toIso8601String(),
-                                },
-                            ],
-                          );
-
-                          if (rootNavigator.canPop()) {
-                            rootNavigator.pop();
+                            submitRes = await AdminService.submitInspection(
+                              checkDate: todayStr,
+                              plateNumber: state.selectedPlate,
+                              imgFront: img1,
+                              imgRear: img2,
+                              imgLeft: img3,
+                              imgRight: img4,
+                              imgDashboard: img5,
+                              gpsLat: _capturedPhotos.last.latitude,
+                              gpsLng: _capturedPhotos.last.longitude,
+                              gpsAccuracy: _capturedPhotos.last.accuracy,
+                              deviceId: "DEV-ANDROID-DRIVER",
+                              kmOcr: ocrKmVal,
+                              kmConfirmed: finalKm,
+                              photoGps: [
+                                for (int i = 0; i < _capturedPhotos.length; i++)
+                                  {
+                                    'step': i + 1,
+                                    'name': _capturedPhotos[i].stepName,
+                                    'lat': _capturedPhotos[i].latitude,
+                                    'lng': _capturedPhotos[i].longitude,
+                                    'accuracy': _capturedPhotos[i].accuracy,
+                                    'captured_at': _capturedPhotos[i]
+                                        .timestamp
+                                        .toIso8601String(),
+                                  },
+                              ],
+                            );
+                          } catch (e) {
+                            submitRes = {
+                              'success': false,
+                              'message': 'Lỗi khi tải ảnh lên máy chủ: $e',
+                            };
+                          } finally {
+                            closeLoadingDialog();
                           }
 
                           if (submitRes['success'] != true) {
