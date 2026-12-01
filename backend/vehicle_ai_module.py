@@ -304,7 +304,27 @@ def _read_upload_image_b64(
     local_path = os.path.join(upload_dir, rel)
     if os.path.isfile(local_path):
         with open(local_path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode("ascii")
+            raw_bytes = f.read()
+        try:
+            from io import BytesIO
+            from PIL import Image, ImageOps
+
+            with Image.open(BytesIO(raw_bytes)) as img:
+                exif = img.getexif()
+                orientation = exif.get(274) if exif else None
+                if orientation and orientation != 1:
+                    fixed = ImageOps.exif_transpose(img)
+                    buf = BytesIO()
+                    fmt = (img.format or "JPEG").upper()
+                    if fmt not in ("JPEG", "PNG", "WEBP"):
+                        fmt = "JPEG"
+                    if fmt == "JPEG" and fixed.mode not in ("RGB", "L"):
+                        fixed = fixed.convert("RGB")
+                    fixed.save(buf, format=fmt, quality=92)
+                    raw_bytes = buf.getvalue()
+        except Exception:
+            pass
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
         return {
             "filename": os.path.basename(local_path) or fallback_name,
             "label": label,
@@ -899,7 +919,8 @@ def run_taplo_photo_ocr(
             "Quy tắc bắt buộc:\n"
             "1) Phân biệt rõ tổng ODO với đồng hồ quãng đường phụ Trip A / Trip B, tốc độ (km/h), vòng tua máy (RPM), giờ hoặc nhiệt độ.\n"
             "2) Nếu con số có dấu phẩy/chấm phân cách hàng nghìn (ví dụ 124,580 hoặc 124.580) thì quy đổi thành số nguyên 124580. Nếu là công-tơ-mét cơ có chữ số hàng phần mười (màu khác ở cuối), bỏ chữ số phần mười và chỉ lấy phần km nguyên.\n"
-            "3) Nếu ảnh quá mờ, lóa sáng, bị che khuất, không phải đồng hồ taplo thực tế của xe hoặc không thấy rõ chỉ số ODO thì trả odo_km = null, readable = false, anomaly = true và nêu rõ lý do trong anomaly_note.\n"
+            "3) Nếu ảnh bị xoay ngang/dọc 90 độ hoặc 180 độ, hãy tự điều chỉnh góc nhìn để đọc chính xác toàn bộ dãy chữ số ODO từ trái sang phải (chú ý chữ ODO hoặc đơn vị km ngay cạnh dãy số).\n"
+            "4) Nếu ảnh quá mờ, lóa sáng, bị che khuất, không phải đồng hồ taplo thực tế của xe hoặc không thấy rõ chỉ số ODO thì trả odo_km = null, readable = false, anomaly = true và nêu rõ lý do trong anomaly_note.\n"
             + prev_hint
             + "Trả về JSON theo đúng schema: odo_km, raw_text (chuỗi số gốc nhìn thấy trên mặt đồng hồ), confidence (0..1), readable (true/false), anomaly (true/false), anomaly_note, summary (tóm tắt tiếng Việt ngắn gọn)."
         )

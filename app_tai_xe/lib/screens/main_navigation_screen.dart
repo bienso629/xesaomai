@@ -40,6 +40,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int _customerTotalCount = 0;
   int _locationFilteredCount = 0;
   int _locationTotalCount = 0;
+  int _odoFilteredCount = 0;
+  int _odoTotalCount = 0;
   int _userTotalCount = 0;
   // Đồng bộ trạng thái duyệt của Điều phối định kỳ: xe chỉ "Đủ điều kiện chạy" khi server trả approved
   Timer? _approvalSyncTimer;
@@ -111,6 +113,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     "Quản Lý Khách Hàng",
     "Điểm Nhận / Giao Hàng",
     "Cấu Hình Kết Nối Zalo OA",
+    "Lịch Sử ODO & Định Mức Vận Hành",
   ];
 
   String _getAppTitle() {
@@ -135,6 +138,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     final isGasStationsTab = _currentRoot == 2 && _activeManagementTab == 4;
     final isCustomersTab = _currentRoot == 2 && _activeManagementTab == 9;
     final isLocationsTab = _currentRoot == 2 && _activeManagementTab == 10;
+    final isOdoTab = _currentRoot == 2 && _activeManagementTab == 12;
 
     String? countLabel;
     if (isOrdersTab && _orderTotalCount > 0) {
@@ -161,6 +165,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       countLabel = _locationFilteredCount == _locationTotalCount
           ? "$_locationTotalCount điểm"
           : "$_locationFilteredCount/$_locationTotalCount điểm";
+    } else if (isOdoTab && _odoTotalCount > 0) {
+      countLabel = _odoFilteredCount == _odoTotalCount
+          ? "$_odoTotalCount mốc ODO"
+          : "$_odoFilteredCount/$_odoTotalCount mốc ODO";
     }
 
     if (countLabel == null) {
@@ -610,6 +618,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                       subtitle: "Danh sách đơn, tuyến đường giao",
                       onTap: () => _onSelectManagementTab(1),
                     ),
+                    _buildDrawerItem(
+                      isSelected:
+                          _currentRoot == 2 && _activeManagementTab == 12,
+                      icon: Icons.speed_outlined,
+                      activeIcon: Icons.speed,
+                      title: "Lịch sử ODO & Định mức",
+                      subtitle: "Chuỗi Km OCR, ảnh taplo & định mức",
+                      onTap: () => _onSelectManagementTab(12),
+                    ),
                     const Padding(
                       padding: EdgeInsets.symmetric(
                         horizontal: 16.0,
@@ -790,7 +807,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 12),
                     child: Text(
-                      "Phiên bản hệ thống: v2.8.1",
+                      "Phiên bản hệ thống: v2.9.0",
                       style: TextStyle(fontSize: 11, color: Colors.white38),
                       textAlign: TextAlign.center,
                     ),
@@ -1088,6 +1105,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             });
           }
         },
+        onOdoCountChanged: (filtered, total) {
+          if (_odoFilteredCount != filtered || _odoTotalCount != total) {
+            setState(() {
+              _odoFilteredCount = filtered;
+              _odoTotalCount = total;
+            });
+          }
+        },
         onVehicleCountChanged: (filtered, total) {
           if (_vehicleFilteredCount != filtered ||
               _vehicleTotalCount != total) {
@@ -1239,7 +1264,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             ),
           ),
           subtitle: Text(
-            "Nhắc nhở, Zalo OA, Quyền, Proxy AI",
+            "Cấu hình hệ thống vận tải",
             style: TextStyle(
               fontSize: 11,
               color: isChildSelected ? Colors.amber.shade200 : Colors.white38,
@@ -1248,41 +1273,61 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           iconColor: Colors.amber,
           collapsedIconColor: Colors.blueGrey.shade400,
           children: [
-            _buildSubConfigItem(
-              isSelected: _currentRoot == 2 && _activeManagementTab == 7,
-              icon: Icons.notifications_active_outlined,
-              activeIcon: Icons.notifications_active,
-              title: "Cấu hình Nhắc nhở nền",
-              subtitle: "GPS, chờ xả bồn, kịch bản",
-              onTap: () => _onSelectManagementTab(7),
+            Container(
+              margin: const EdgeInsets.fromLTRB(0, 2, 0, 4),
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF172338),
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: const Color(0xFF23324D),
+                  width: 1,
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _buildSubConfigItem(
+                    isSelected: _currentRoot == 2 && _activeManagementTab == 7,
+                    icon: Icons.notifications_active_outlined,
+                    activeIcon: Icons.notifications_active,
+                    title: "Cấu hình Nhắc nhở nền",
+                    subtitle: "GPS, chờ xả bồn, kịch bản",
+                    onTap: () => _onSelectManagementTab(7),
+                  ),
+                  if (canManageZaloOa)
+                    _buildSubConfigItem(
+                      isSelected:
+                          _currentRoot == 2 && _activeManagementTab == 11,
+                      icon: Icons.forum_outlined,
+                      activeIcon: Icons.forum,
+                      title: "Cấu hình Zalo OA",
+                      subtitle: "Bật/tắt kết nối, nhóm Zalo OA",
+                      onTap: () => _onSelectManagementTab(11),
+                    ),
+                  if (isAdmin)
+                    _buildSubConfigItem(
+                      isSelected:
+                          _currentRoot == 2 && _activeManagementTab == 6,
+                      icon: Icons.verified_user_outlined,
+                      activeIcon: Icons.verified_user,
+                      title: "Cấu hình Vai trò & Quyền",
+                      subtitle: "Nhóm vai trò, Dynamic RBAC",
+                      onTap: () => _onSelectManagementTab(6),
+                    ),
+                  if (isManagerOrAdmin)
+                    _buildSubConfigItem(
+                      isSelected:
+                          _currentRoot == 2 && _activeManagementTab == 8,
+                      icon: Icons.psychology_outlined,
+                      activeIcon: Icons.psychology,
+                      title: "Cấu hình Proxy AI",
+                      subtitle: "OpenAI Proxy, Vision, Voice",
+                      onTap: () => _onSelectManagementTab(8),
+                    ),
+                ],
+              ),
             ),
-            if (canManageZaloOa)
-              _buildSubConfigItem(
-                isSelected: _currentRoot == 2 && _activeManagementTab == 11,
-                icon: Icons.forum_outlined,
-                activeIcon: Icons.forum,
-                title: "Cấu hình Zalo OA",
-                subtitle: "Bật/tắt kết nối, nhóm Zalo OA",
-                onTap: () => _onSelectManagementTab(11),
-              ),
-            if (isAdmin)
-              _buildSubConfigItem(
-                isSelected: _currentRoot == 2 && _activeManagementTab == 6,
-                icon: Icons.verified_user_outlined,
-                activeIcon: Icons.verified_user,
-                title: "Cấu hình Vai trò & Quyền",
-                subtitle: "Nhóm vai trò, Dynamic RBAC",
-                onTap: () => _onSelectManagementTab(6),
-              ),
-            if (isManagerOrAdmin)
-              _buildSubConfigItem(
-                isSelected: _currentRoot == 2 && _activeManagementTab == 8,
-                icon: Icons.psychology_outlined,
-                activeIcon: Icons.psychology,
-                title: "Cấu hình Proxy AI",
-                subtitle: "OpenAI Proxy, Vision, Voice",
-                onTap: () => _onSelectManagementTab(8),
-              ),
           ],
         ),
       ),
@@ -1300,7 +1345,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 0, vertical: 1.5),
       decoration: BoxDecoration(
-        color: isSelected ? const Color(0xFF1E293B) : Colors.transparent,
+        color: isSelected ? const Color(0xFF24344F) : Colors.transparent,
         borderRadius: BorderRadius.circular(4),
       ),
       child: Material(
@@ -1309,7 +1354,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         child: ListTile(
           dense: true,
           contentPadding: const EdgeInsets.symmetric(
-            horizontal: 16,
+            horizontal: 12,
             vertical: 0,
           ),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),

@@ -552,12 +552,19 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  // B4. Giao hàng xong: chụp Biên bản giao hàng (Tự động đẩy Zalo OA group)
+  // B4. Giao hàng xong: chụp Biên bản giao hàng -> tự động chuyển đơn sang Hoàn thành
   void recordDeliverySlip({required String photoUrl}) {
     if (currentTrip == null) return;
     currentTrip!.deliverySlipPhotoUrl = photoUrl;
     currentTrip!.deliveryTime = DateTime.now();
     currentTrip!.deliveryZaloStatus = "pending";
+    if (currentTrip!.rawOrder != null) {
+      currentTrip!.rawOrder = {
+        ...currentTrip!.rawOrder!,
+        'delivery_slip_photo_url': photoUrl,
+        'status': 'completed',
+      };
+    }
     notifyListeners();
   }
 

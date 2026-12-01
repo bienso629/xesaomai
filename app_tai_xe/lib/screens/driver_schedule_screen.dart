@@ -1366,7 +1366,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     } else if (!hasAssignedOrder) {
       badgeText = "CHỜ GẮN MÃ LỆNH";
     } else if (allStepsDone) {
-      badgeText = "CHỜ XÁC NHẬN";
+      badgeText = "ĐÃ HOÀN THÀNH";
     }
 
     return Card(
@@ -1559,7 +1559,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        "Đã hoàn thành đủ 4/4 bước (B1. Vào nhà máy • B2. Ra nhà máy • B3. Đến công trình • B4. Giao hàng xong). Đang chờ Điều phối xác nhận hoàn thành chuyến.",
+                        "Đã hoàn thành đủ 4/4 bước (B1. Vào nhà máy • B2. Ra nhà máy • B3. Đến công trình • B4. Giao hàng xong). Đơn hàng đã chuyển sang trạng thái Hoàn thành.",
                         style: TextStyle(
                           fontSize: 12,
                           color: Colors.green.shade900,

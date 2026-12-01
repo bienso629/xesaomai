@@ -623,7 +623,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
         break;
       case 'delivery_slip':
         successMsg =
-            "Đã hoàn thành B4. Giao hàng xong (Biên bản giao hàng) cho đơn ${widget.orderCode ?? ''}!";
+            "Đã hoàn thành B4. Giao hàng xong (Biên bản giao hàng) — Đơn ${widget.orderCode ?? ''} đã chuyển sang trạng thái Hoàn thành!";
         break;
       case 'breakdown':
         successMsg =

@@ -34,6 +34,14 @@ from vehicle_ai_module import (
     trigger_fuel_ocr_background,
     register_vehicle_ai_routes,
     resolve_or_run_verified_taplo_odo,
+    run_taplo_photo_ocr,
+)
+from odo_history_module import (
+    ensure_odo_history_tables,
+    register_odo_history_routes,
+)
+from gas_station_qr_import_module import (
+    register_gas_station_qr_import_routes,
 )
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "super-secret-taxi-logistics-key-2026")
@@ -63,6 +71,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     return encoded_jwt
 
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 # ----------------- FASTAPI INIT -----------------
 _ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").strip().lower() in ("1", "true", "yes")
@@ -76,6 +85,7 @@ app = FastAPI(
     openapi_url="/openapi.json" if _ENABLE_API_DOCS else None,
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1073,6 +1083,9 @@ GAS_STATION_QR_DDL = [
     """,
     "CREATE INDEX IF NOT EXISTS ix_gas_station_qr_plate ON gas_station_vehicle_qr_codes(plate_number)",
     "CREATE INDEX IF NOT EXISTS ix_gas_station_qr_station ON gas_station_vehicle_qr_codes(gas_station_id)",
+    "ALTER TABLE gas_station_vehicle_qr_codes ADD COLUMN IF NOT EXISTS trailer_number VARCHAR(50)",
+    "ALTER TABLE gas_station_vehicle_qr_codes ADD COLUMN IF NOT EXISTS excel_driver_name VARCHAR(150)",
+    "ALTER TABLE gas_station_vehicle_qr_codes ADD COLUMN IF NOT EXISTS excel_driver_phone VARCHAR(50)",
 ]
 
 def ensure_gas_station_qr_codes_table():
@@ -1192,6 +1205,7 @@ def _startup_ensure_customers():
     ensure_fuel_requests_table()
     ensure_rest_requests_table()
     ensure_vehicle_ai_tables(get_db)
+    ensure_odo_history_tables(get_db)
 
 # ----------------- REALTIME WEBSOCKET & DEVICE TOKEN (PUSH NOTIFICATION) -----------------
 
@@ -3384,6 +3398,10 @@ def _zalo_status_payload():
         "group_count": group_count,
         "linked_customer_count": linked_customer_count,
         "order_auto_push_enabled": bool(ZALO_OA_ORDER_PUSH_ENABLED),
+        "order_push_test_group_id": ZALO_OA_ORDER_TEST_GROUP_ID or None,
+        "order_push_test_group_name": (
+            ZALO_OA_ORDER_TEST_GROUP_NAME or None
+        ) if ZALO_OA_ORDER_TEST_GROUP_ID else None,
         "sync": sync,
     }
 
@@ -4301,6 +4319,27 @@ def _resolve_order_zalo_group(cur, order_row: dict) -> dict:
     cust_info = _lookup_customer_zalo_info(cur, cust_code)
     customer_name = cust_info.get("customer_name") or cust_code
 
+    test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
+    if test_gid:
+        test_gname = (ZALO_OA_ORDER_TEST_GROUP_NAME or "").strip()
+        if not test_gname:
+            try:
+                cur.execute(
+                    "SELECT name FROM zalo_oa_chat_groups WHERE group_id = %s LIMIT 1",
+                    (test_gid,),
+                )
+                g_row = cur.fetchone()
+                if g_row:
+                    test_gname = (g_row.get("name") or "").strip()
+            except Exception:
+                pass
+        return {
+            "group_id": test_gid,
+            "group_name": test_gname or test_gid,
+            "customer_name": customer_name,
+            "is_test_override": True,
+        }
+
     if explicit_gid:
         gname = cust_info.get("group_name") or ""
         if not gname:
@@ -4604,6 +4643,11 @@ def _record_vehicle_odo_history(
     photo_url: Optional[str],
     recorded_by: Optional[str],
     note: Optional[str] = None,
+    km_ocr: Optional[float] = None,
+    liters_filled: Optional[float] = None,
+    extra_photo_url: Optional[str] = None,
+    anomaly_flag: bool = False,
+    anomaly_note: Optional[str] = None,
 ) -> None:
     plate = (plate_number or "").strip()
     if not plate or odo_km is None:
@@ -4612,19 +4656,32 @@ def _record_vehicle_odo_history(
         val = float(odo_km)
         if val <= 0:
             return
+        ocr_val = float(km_ocr) if km_ocr is not None and float(km_ocr) > 0 else None
+        liters_val = (
+            float(liters_filled)
+            if liters_filled is not None and float(liters_filled) > 0
+            else None
+        )
         cur.execute(
             """INSERT INTO vehicle_odo_history
-                   (plate_number, source_type, source_id, order_code, odo_km, photo_url, recorded_by, note)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                   (plate_number, source_type, source_id, order_code, odo_km,
+                    km_ocr, liters_filled, photo_url, extra_photo_url,
+                    recorded_by, note, anomaly_flag, anomaly_note)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
             (
                 plate,
                 source_type,
                 source_id,
                 (order_code or "").strip() or None,
                 val,
+                ocr_val,
+                liters_val,
                 (photo_url or "").strip() or None,
+                (extra_photo_url or "").strip() or None,
                 (recorded_by or "").strip() or None,
                 (note or "").strip() or None,
+                bool(anomaly_flag),
+                (anomaly_note or "").strip() or None,
             ),
         )
     except Exception as e:
@@ -4694,9 +4751,18 @@ class OrderZaloResendRequest(BaseModel):
     photo_type: str
 
 
-# Tắt hoàn toàn tính năng gửi tự động/thủ công chứng từ đơn hàng lên nhóm Zalo OA
-# cho đến khi người quản trị yêu cầu bật lại chính thức.
-ZALO_OA_ORDER_PUSH_ENABLED = False
+# Bật tính năng gửi chứng từ 4 bước đơn hàng lên nhóm Zalo OA.
+# Chế độ TEST: khi ZALO_OA_ORDER_TEST_GROUP_ID khác rỗng, toàn bộ 4 bước giao hàng
+# luôn định tuyến về nhóm test (KHÔNG gửi sang nhóm khách hàng thực tế).
+ZALO_OA_ORDER_PUSH_ENABLED = True
+ZALO_OA_ORDER_TEST_GROUP_ID = os.getenv(
+    "ZALO_OA_ORDER_TEST_GROUP_ID",
+    "614a90dc56b3bfede6a2",
+).strip()
+ZALO_OA_ORDER_TEST_GROUP_NAME = os.getenv(
+    "ZALO_OA_ORDER_TEST_GROUP_NAME",
+    "TEST GỬI ẢNH",
+).strip()
 
 
 @app.post("/api/v1/orders/{order_id}/zalo-resend")
@@ -4705,7 +4771,7 @@ def resend_order_step_to_zalo(
     body: OrderZaloResendRequest,
     current_user: dict = Depends(require_dispatch_staff),
 ):
-    """Tạm khóa chức năng gửi thông báo đơn hàng lên nhóm Zalo OA."""
+    """Gửi lại thông báo kèm ảnh chứng từ của một bước giao hàng lên nhóm Zalo OA."""
     _require_zalo_oa_enabled("gửi tin nhắn lên nhóm Zalo OA")
     if not ZALO_OA_ORDER_PUSH_ENABLED:
         raise HTTPException(
@@ -7717,9 +7783,9 @@ def _fetch_qr_rows(cur, gas_station_id: Optional[int] = None, plate_number: Opti
                v.vehicle_type,
                v.ownership_type,
                v.default_driver_id,
-               u.full_name AS driver_name,
+               COALESCE(NULLIF(TRIM(u.full_name), ''), q.excel_driver_name) AS driver_name,
                u.username AS driver_username,
-               u.phone AS driver_phone
+               COALESCE(NULLIF(TRIM(u.phone), ''), q.excel_driver_phone) AS driver_phone
         FROM gas_station_vehicle_qr_codes q
         JOIN gas_stations gs ON gs.id = q.gas_station_id
         LEFT JOIN vehicles v ON v.plate_number = q.plate_number
@@ -8438,6 +8504,20 @@ def create_fuel_request(
             action_detail=" | ".join(detail_parts),
             plate=canonical_plate,
         )
+        _record_vehicle_odo_history(
+            cur,
+            plate_number=canonical_plate,
+            source_type="fuel_before",
+            source_id=new_id,
+            order_code=_clean(body.order_code),
+            odo_km=final_before_odo,
+            km_ocr=ai_before_odo,
+            photo_url=taplo_url,
+            recorded_by=driver_name,
+            note=" | ".join(detail_parts),
+            anomaly_flag=bool(ai_anomaly_flag),
+            anomaly_note=ai_anomaly_note,
+        )
         conn.commit()
         rows = _fetch_fuel_requests(cur, request_id=new_id, include_qr_for_manager=False)
         result = rows[0] if rows else {"id": new_id}
@@ -8752,6 +8832,22 @@ def complete_fuel_request(
             action_detail=" | ".join(comp_parts),
             plate=fr["plate_number"],
         )
+        _record_vehicle_odo_history(
+            cur,
+            plate_number=fr["plate_number"],
+            source_type="fuel_after",
+            source_id=request_id,
+            order_code=fr.get("order_code"),
+            odo_km=final_after_odo,
+            km_ocr=ai_after_odo,
+            liters_filled=body.liters_filled,
+            photo_url=after_taplo,
+            extra_photo_url=receipt_photo,
+            recorded_by=comp_name,
+            note=" | ".join(comp_parts),
+            anomaly_flag=bool(after_anomaly_flag),
+            anomaly_note=final_anomaly_note,
+        )
         conn.commit()
         rows = _fetch_fuel_requests(cur, request_id=request_id, include_qr_for_manager=False)
         result = rows[0] if rows else {"id": request_id, "status": "completed", "qr_visible": False}
@@ -8783,6 +8879,27 @@ register_vehicle_ai_routes(
     upload_dir=UPLOAD_DIR,
     fetch_fuel_requests_fn=_fetch_fuel_requests,
     emit_event_fn=_emit_event,
+)
+
+register_odo_history_routes(
+    app,
+    get_db=get_db,
+    require_dispatch_staff=require_dispatch_staff,
+    public_host_getter=lambda: os.getenv("PUBLIC_API_BASE_URL", "https://saomai-api.type.vn"),
+    run_taplo_ocr_fn=lambda **kw: run_taplo_photo_ocr(
+        get_db=get_db,
+        upload_dir=UPLOAD_DIR,
+        **kw,
+    ),
+)
+
+register_gas_station_qr_import_routes(
+    app,
+    get_db=get_db,
+    get_current_user=get_current_user,
+    require_qr_manager=_require_qr_manager,
+    find_vehicle_fn=lambda cur, plate: _find_vehicle(cur, plate),
+    upload_dir=UPLOAD_DIR,
 )
 
 @app.get("/api/v1/reports/summary")
@@ -9907,8 +10024,26 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
              insp.gps_lat, insp.gps_lng, insp.gps_accuracy, insp.device_id, stored_km_ocr, confirmed_km, flag_deviation,
              photo_gps)
         )
-        conn.commit()
         created = cur.fetchone()
+        _record_vehicle_odo_history(
+            cur,
+            plate_number=created["plate_number"],
+            source_type="inspection",
+            source_id=int(created["id"]),
+            order_code=None,
+            odo_km=confirmed_km,
+            km_ocr=ai_km,
+            photo_url=dashboard_url,
+            recorded_by=actor_name,
+            note=f"Kiểm tra xe đầu ngày ({insp.check_date})",
+            anomaly_flag=bool(flag_deviation),
+            anomaly_note=(
+                f"Km xác nhận ({confirmed_km:g} km) lệch Km AI OCR ({ai_km:g} km)"
+                if flag_deviation and ai_km is not None
+                else None
+            ),
+        )
+        conn.commit()
         cur.close()
         conn.close()
         _emit_event("inspection_submitted", {
@@ -10422,7 +10557,7 @@ def submit_order_attachment(
                     delivery_slip_time = CURRENT_TIMESTAMP,
                     delivery_slip_note = COALESCE(%s, delivery_slip_note),
                     {gps_sql}
-                    status = CASE WHEN status IN ('waiting', 'assigned') THEN 'in_progress' ELSE status END,
+                    status = CASE WHEN status <> 'cancelled' THEN 'completed' ELSE status END,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
                 RETURNING *
@@ -10489,13 +10624,97 @@ def submit_order_attachment(
                 note=DELIVERY_STEP_META[ptype]["title"],
             )
 
-        # KHÔNG tự động gửi lên nhóm Zalo OA khi chưa có yêu cầu bật tính năng này.
+        # Chuẩn bị thông tin đẩy tự động ảnh chứng từ 4 bước giao hàng lên nhóm Zalo OA
+        zalo_push_job: Optional[dict] = None
+        if ptype in DELIVERY_STEP_SEQUENCE and ZALO_OA_ORDER_PUSH_ENABLED:
+            try:
+                target_ord = updated or existing
+                zalo_info = _resolve_order_zalo_group(cur, target_ord)
+                target_gid = (zalo_info.get("group_id") or "").strip()
+                target_gname = (zalo_info.get("group_name") or "").strip()
+                if target_gid:
+                    prod_name = ""
+                    prod_id = target_ord.get("product_id")
+                    if prod_id:
+                        try:
+                            cur.execute(
+                                "SELECT name FROM products WHERE id = %s LIMIT 1",
+                                (prod_id,),
+                            )
+                            p_row = cur.fetchone()
+                            if p_row:
+                                prod_name = (p_row.get("name") or "").strip()
+                        except Exception:
+                            prod_name = ""
+                    meta = DELIVERY_STEP_META[ptype]
+                    odo_for_msg = manual_odo_km
+                    if odo_for_msg is None and meta.get("odo_col"):
+                        odo_for_msg = target_ord.get(meta["odo_col"])
+                    note_for_msg = payload.note
+                    if not note_for_msg and meta.get("note_col"):
+                        note_for_msg = target_ord.get(meta["note_col"])
+                    tonnage_for_msg = (
+                        (
+                            payload.tonnage
+                            if payload.tonnage is not None
+                            else target_ord.get("weigh_slip_tonnage")
+                        )
+                        if ptype == "weigh_slip"
+                        else None
+                    )
+                    slip_code_for_msg = (
+                        (payload.slip_code or target_ord.get("weigh_slip_code"))
+                        if ptype == "weigh_slip"
+                        else None
+                    )
+                    msg_text = _format_order_step_zalo_message(
+                        target_ord,
+                        ptype,
+                        actor,
+                        customer_name=zalo_info.get("customer_name") or "",
+                        product_name=prod_name,
+                        odo_km=odo_for_msg,
+                        tonnage=tonnage_for_msg,
+                        slip_code=slip_code_for_msg,
+                        note=note_for_msg,
+                        event_time=target_ord.get(meta["time_col"]),
+                    )
+                    zalo_push_job = {
+                        "order_id": order_id,
+                        "ptype": ptype,
+                        "group_id": target_gid,
+                        "group_name": target_gname,
+                        "message_text": msg_text,
+                        "image_url": _build_public_upload_url(saved_path),
+                    }
+                else:
+                    cur.execute(
+                        f"""UPDATE orders
+                            SET {ptype}_zalo_status = %s,
+                                {ptype}_zalo_error = %s
+                            WHERE id = %s""",
+                        (
+                            "skipped_no_group",
+                            "Đơn hàng / Khách hàng chưa gắn Group ID Zalo OA.",
+                            order_id,
+                        ),
+                    )
+            except Exception as zalo_prep_err:
+                print(
+                    f"[zalo_oa] Lỗi chuẩn bị đẩy Zalo {ptype} đơn #{order_id}: {zalo_prep_err}"
+                )
+
         try:
             u_roles = [r.lower() for r in current_user.get("roles", [])]
             role_code = "driver" if "driver" in u_roles else (u_roles[0] if u_roles else "user")
             p_label = ORDER_PHOTO_GEO_LABELS.get(ptype, ptype)
             odo_suffix = f" (ODO: {_format_odo_display(manual_odo_km)} km)" if manual_odo_km else ""
             geo_suffix = " [Cảnh báo GPS ngoài bán kính]" if geo_warning else ""
+            completed_suffix = (
+                " -> Hoàn thành đơn hàng"
+                if ptype == "delivery_slip" and (updated or {}).get("status") == "completed"
+                else ""
+            )
             log_driver_activity(
                 cur,
                 user_id=current_user.get("id"),
@@ -10503,7 +10722,7 @@ def submit_order_attachment(
                 full_name=actor,
                 role_code=role_code,
                 action=f"ORDER_PHOTO_{ptype.upper()}",
-                action_detail=f"Chụp & gửi ảnh {p_label} cho đơn {ord_code}{odo_suffix}{geo_suffix}",
+                action_detail=f"Chụp & gửi ảnh {p_label} cho đơn {ord_code}{odo_suffix}{geo_suffix}{completed_suffix}",
                 plate=veh_plate,
             )
         except Exception:
@@ -10511,6 +10730,10 @@ def submit_order_attachment(
         conn.commit()
         cur.close()
         conn.close()
+
+        # Đẩy thông báo + ảnh chứng từ 4 bước giao hàng sang nhóm Zalo OA trên luồng nền sau khi commit
+        if zalo_push_job is not None:
+            _dispatch_order_step_zalo_background(**zalo_push_job)
 
         # Nếu là B1/B3 chụp Taplo mà tài xế chưa nhập tay số km -> chạy OCR nền bổ sung
         if ptype in ("pump_slip_before", "arrival_photo") and manual_odo_km is None and veh_plate:

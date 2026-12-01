@@ -170,8 +170,145 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
         self.assertIn("Biên bản giao hàng", msg_b4)
         self.assertIn("Khách đã ký nhận đủ", msg_b4)
 
-    def test_zalo_order_push_is_disabled_by_default(self):
-        self.assertFalse(backend_main.ZALO_OA_ORDER_PUSH_ENABLED)
+    def test_zalo_order_push_routes_to_test_group_override(self):
+        self.assertTrue(backend_main.ZALO_OA_ORDER_PUSH_ENABLED)
+        self.assertEqual(backend_main.ZALO_OA_ORDER_TEST_GROUP_ID, "614a90dc56b3bfede6a2")
+        self.assertEqual(backend_main.ZALO_OA_ORDER_TEST_GROUP_NAME, "TEST GỬI ẢNH")
+
+        mock_cur = MagicMock()
+        order_with_real_group = {
+            "id": 1001,
+            "customer_code": "KH-REAL",
+            "customer_group_id": "grp_real_customer_999",
+        }
+        # Khi bật override nhóm test -> LUÔN ép gửi về nhóm TEST GỬI ẢNH, giữ nguyên tên khách hàng
+        with patch.object(
+            backend_main,
+            "_lookup_customer_zalo_info",
+            return_value={
+                "group_id": "grp_real_customer_999",
+                "group_name": "NHÓM KHÁCH THẬT",
+                "customer_name": "Công ty Khách Thật",
+            },
+        ):
+            resolved = backend_main._resolve_order_zalo_group(mock_cur, order_with_real_group)
+        self.assertEqual(resolved["group_id"], "614a90dc56b3bfede6a2")
+        self.assertEqual(resolved["group_name"], "TEST GỬI ẢNH")
+        self.assertEqual(resolved["customer_name"], "Công ty Khách Thật")
+        self.assertTrue(resolved.get("is_test_override"))
+
+        # Khi tắt override nhóm test (để rỗng) -> quay lại gửi đúng nhóm thật của đơn/khách hàng
+        with patch.object(backend_main, "ZALO_OA_ORDER_TEST_GROUP_ID", ""), \
+             patch.object(
+                 backend_main,
+                 "_lookup_customer_zalo_info",
+                 return_value={
+                     "group_id": "grp_real_customer_999",
+                     "group_name": "NHÓM KHÁCH THẬT",
+                     "customer_name": "Công ty Khách Thật",
+                 },
+             ):
+            resolved_prod = backend_main._resolve_order_zalo_group(mock_cur, order_with_real_group)
+        self.assertEqual(resolved_prod["group_id"], "grp_real_customer_999")
+        self.assertEqual(resolved_prod["group_name"], "NHÓM KHÁCH THẬT")
+        self.assertFalse(resolved_prod.get("is_test_override", False))
+
+    def test_submit_order_attachment_pushes_all_4_steps_to_test_group(self):
+        driver = {"id": 57, "username": "taixe_test", "full_name": "Kim Vết", "roles": ["driver"]}
+        base_order = {
+            "id": 888,
+            "order_code": "SM-TEST-888",
+            "assigned_vehicle_plate": "50H-449.66",
+            "customer_code": "KH-SONADEZI",
+            "customer_group_id": "grp_real_should_not_receive",
+            "product_id": None,
+            "product_detail": "Xi măng PCB40 rời",
+            "pickup_address": "Nhà máy Xi măng Nghi Sơn",
+            "delivery_address": "Công trình Cầu Mỹ Thuận",
+            "pickup_lat": 10.7769,
+            "pickup_lng": 106.7009,
+            "pickup_radius_m": 2000,
+            "delivery_lat": 10.7769,
+            "delivery_lng": 106.7009,
+            "delivery_radius_m": 2000,
+            "status": "assigned",
+            "pump_slip_before_photo_url": None,
+            "weigh_slip_photo_url": None,
+            "arrival_photo_url": None,
+            "delivery_slip_photo_url": None,
+        }
+        steps_spec = [
+            ("pump_slip_before", "pump_slip_before_photo_url", "/uploads/orders/b1.jpg", "B1. Vào nhà máy", {"odo_km": 125480}),
+            ("weigh_slip", "weigh_slip_photo_url", "/uploads/orders/b2.jpg", "B2. Ra nhà máy", {"tonnage": 31.5, "slip_code": "PC-01"}),
+            ("arrival_photo", "arrival_photo_url", "/uploads/orders/b3.jpg", "B3. Đến công trình", {"odo_km": 125620}),
+            ("delivery_slip", "delivery_slip_photo_url", "/uploads/orders/b4.jpg", "B4. Giao hàng xong", {"note": "Đã giao đủ"}),
+        ]
+
+        current_state = dict(base_order)
+        for ptype, photo_col, saved_rel, expected_title, extra_kwargs in steps_spec:
+            next_state = {
+                **current_state,
+                photo_col: saved_rel,
+                "status": "completed" if ptype == "delivery_slip" else "in_progress",
+            }
+            cur = MagicMock()
+            cur.fetchone.side_effect = [dict(current_state), dict(next_state)]
+            conn = MagicMock()
+            conn.cursor.return_value = cur
+
+            payload = backend_main.OrderAttachmentSubmit(
+                photo_type=ptype,
+                photo_base64=saved_rel,
+                gps_lat=10.7769,
+                gps_lng=106.7009,
+                gps_accuracy=10.0,
+                **extra_kwargs,
+            )
+            with patch.object(backend_main, "get_db", return_value=conn), \
+                 patch.object(backend_main, "_save_order_photo", return_value=saved_rel), \
+                 patch.object(
+                     backend_main,
+                     "_lookup_customer_zalo_info",
+                     return_value={
+                         "group_id": "grp_real_should_not_receive",
+                         "group_name": "KHÁCH THẬT",
+                         "customer_name": "Công ty Sonadezi",
+                     },
+                 ), \
+                 patch.object(backend_main, "_dispatch_order_step_zalo_background") as dispatch_mock, \
+                 patch.object(backend_main, "log_driver_activity"):
+                backend_main.submit_order_attachment(888, payload, current_user=driver)
+
+            dispatch_mock.assert_called_once()
+            kw = dispatch_mock.call_args.kwargs
+            self.assertEqual(kw["order_id"], 888)
+            self.assertEqual(kw["ptype"], ptype)
+            self.assertEqual(kw["group_id"], "614a90dc56b3bfede6a2")
+            self.assertEqual(kw["group_name"], "TEST GỬI ẢNH")
+            self.assertTrue(kw["image_url"].endswith(saved_rel))
+            self.assertIn(expected_title, kw["message_text"])
+            self.assertIn("Công ty Sonadezi", kw["message_text"])
+            current_state = next_state
+
+        # Ảnh báo hỏng (breakdown) KHÔNG được đẩy sang nhóm Zalo giao hàng
+        cur_bd = MagicMock()
+        cur_bd.fetchone.side_effect = [dict(base_order), dict(base_order)]
+        conn_bd = MagicMock()
+        conn_bd.cursor.return_value = cur_bd
+        bd_payload = backend_main.OrderAttachmentSubmit(
+            photo_type="breakdown",
+            photo_base64="/uploads/orders/bd.jpg",
+            note="Xì lốp",
+            gps_lat=10.7769,
+            gps_lng=106.7009,
+            gps_accuracy=10.0,
+        )
+        with patch.object(backend_main, "get_db", return_value=conn_bd), \
+             patch.object(backend_main, "_save_order_photo", return_value="/uploads/orders/bd.jpg"), \
+             patch.object(backend_main, "_dispatch_order_step_zalo_background") as dispatch_mock, \
+             patch.object(backend_main, "log_driver_activity"):
+            backend_main.submit_order_attachment(888, bd_payload, current_user=driver)
+        dispatch_mock.assert_not_called()
 
     def test_zalo_oa_connection_switch_defaults_off_and_blocks_when_disabled(self):
         self.assertFalse(backend_main._parse_bool_setting(None, default=False))
@@ -505,6 +642,57 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
             self.assertEqual(out["id"], 999)
             self.assertTrue(resolve_mock.call_args.kwargs.get("cache_only"))
             bg_mock.assert_called_once()
+
+    def test_step4_delivery_slip_auto_completes_order(self):
+        existing_order = {
+            "id": 777,
+            "order_code": "SM-2026-777",
+            "assigned_vehicle_plate": "50H-449.66",
+            "status": "in_progress",
+            "pump_slip_before_photo_url": "/uploads/orders/b1.jpg",
+            "weigh_slip_photo_url": "/uploads/orders/b2.jpg",
+            "arrival_photo_url": "/uploads/orders/b3.jpg",
+            "delivery_slip_photo_url": None,
+            "delivery_lat": 10.7769,
+            "delivery_lng": 106.7009,
+            "delivery_radius_m": 2000,
+        }
+        completed_order = {
+            **existing_order,
+            "delivery_slip_photo_url": "/uploads/orders/b4.jpg",
+            "status": "completed",
+        }
+
+        cur = MagicMock()
+        cur.fetchone.side_effect = [existing_order, completed_order]
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+
+        payload = backend_main.OrderAttachmentSubmit(
+            photo_type="delivery_slip",
+            photo_base64="/uploads/orders/b4.jpg",
+            note="Đã ký nhận đủ",
+            gps_lat=10.7769,
+            gps_lng=106.7009,
+            gps_accuracy=10.0,
+        )
+        driver = {"id": 57, "username": "taixe_test", "full_name": "Kim Vết", "roles": ["driver"]}
+
+        with patch.object(backend_main, "get_db", return_value=conn), \
+             patch.object(backend_main, "_save_order_photo", return_value="/uploads/orders/b4.jpg"), \
+             patch.object(backend_main, "_dispatch_order_step_zalo_background") as dispatch_mock, \
+             patch.object(backend_main, "log_driver_activity") as log_mock:
+            out = backend_main.submit_order_attachment(777, payload, current_user=driver)
+
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["delivery_slip_photo_url"], "/uploads/orders/b4.jpg")
+        dispatch_mock.assert_called_once()
+        self.assertEqual(dispatch_mock.call_args.kwargs["group_id"], "614a90dc56b3bfede6a2")
+        self.assertEqual(dispatch_mock.call_args.kwargs["ptype"], "delivery_slip")
+        update_sql = cur.execute.call_args_list[1].args[0]
+        self.assertIn("SET delivery_slip_photo_url = %s", update_sql)
+        self.assertIn("THEN 'completed'", update_sql)
+        self.assertIn("Hoàn thành đơn hàng", log_mock.call_args.kwargs.get("action_detail", ""))
 
 
 if __name__ == "__main__":

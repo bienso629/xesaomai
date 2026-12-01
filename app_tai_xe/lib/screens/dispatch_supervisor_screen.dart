@@ -2,6 +2,7 @@ import 'customers_screen.dart';
 import 'locations_screen.dart';
 import 'fuel_request_history_screen.dart';
 import 'zalo_oa_config_screen.dart';
+import 'odo_history_screen.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -54,6 +55,7 @@ class DispatchSupervisorScreen extends StatefulWidget {
   final void Function(int filtered, int total)? onGasStationCountChanged;
   final void Function(int filtered, int total)? onCustomerCountChanged;
   final void Function(int filtered, int total)? onLocationCountChanged;
+  final void Function(int filtered, int total)? onOdoCountChanged;
 
   const DispatchSupervisorScreen({
     super.key,
@@ -67,6 +69,7 @@ class DispatchSupervisorScreen extends StatefulWidget {
     this.onGasStationCountChanged,
     this.onCustomerCountChanged,
     this.onLocationCountChanged,
+    this.onOdoCountChanged,
   });
 
   static Future<void> showShiftHistoryDialog(
@@ -84,6 +87,7 @@ class DispatchSupervisorScreen extends StatefulWidget {
 
 class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   bool _isLoading = false;
+  bool _ordersLoadFailed = false;
   Map<String, dynamic> _summary = {};
   List<dynamic> _orders = [];
   List<dynamic> _vehicles = [];
@@ -245,7 +249,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     if (!mounted || _isLoading) return;
     try {
       final results = await Future.wait([
-        AdminService.fetchOrders(),
+        AdminService.fetchOrdersOrNull(),
         AdminService.fetchVehicles(includeInactive: true),
         AdminService.fetchInspections(),
         AdminService.fetchActiveShifts(),
@@ -255,10 +259,20 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         AdminService.fetchRestRequests(limit: 80),
       ]);
       if (mounted) {
+        final nextOrders = results[0] as List<dynamic>?;
+        final nextVehicles = results[1] as List<dynamic>;
+        final nextInspections = results[2] as List<dynamic>;
         setState(() {
-          _orders = results[0] as List<dynamic>;
-          _vehicles = results[1] as List<dynamic>;
-          _inspections = results[2] as List<dynamic>;
+          if (nextOrders != null) {
+            _orders = nextOrders;
+            _ordersLoadFailed = false;
+          }
+          if (nextVehicles.isNotEmpty || _vehicles.isEmpty) {
+            _vehicles = nextVehicles;
+          }
+          if (nextInspections.isNotEmpty || _inspections.isEmpty) {
+            _inspections = nextInspections;
+          }
           _activeShifts = results[3] as List<dynamic>;
           _fuelRequests = results[4] as List<dynamic>;
           _breakdowns = results[5] as List<dynamic>;
@@ -455,10 +469,13 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       });
       return;
     }
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _ordersLoadFailed = false;
+    });
     final results = await Future.wait([
       AdminService.fetchSummary(),
-      AdminService.fetchOrders(),
+      AdminService.fetchOrdersOrNull(),
       AdminService.fetchVehicles(includeInactive: true),
       AdminService.fetchProducts(),
       AdminService.fetchGasStations(),
@@ -474,10 +491,19 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     ]);
 
     if (mounted) {
+      final nextOrders = results[1] as List<dynamic>?;
+      final nextVehicles = results[2] as List<dynamic>;
       setState(() {
         _summary = results[0] as Map<String, dynamic>;
-        _orders = results[1] as List<dynamic>;
-        _vehicles = results[2] as List<dynamic>;
+        if (nextOrders != null) {
+          _orders = nextOrders;
+          _ordersLoadFailed = false;
+        } else {
+          _ordersLoadFailed = _orders.isEmpty;
+        }
+        if (nextVehicles.isNotEmpty || _vehicles.isEmpty) {
+          _vehicles = nextVehicles;
+        }
         _products = results[3] as List<dynamic>;
         _gasStations = results[4] as List<dynamic>;
         _users = results[5] as List<dynamic>;
@@ -750,6 +776,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           return _buildOverviewTab(state);
         }
         return const ZaloOaConfigScreen();
+      case 12:
+        if (!OdoHistoryScreen.canAccess(state)) {
+          return _buildOverviewTab(state);
+        }
+        return OdoHistoryScreen(onCountChanged: widget.onOdoCountChanged);
       default:
         return _buildOverviewTab(state);
     }
@@ -2096,20 +2127,50 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           Icon(
-                            Icons.receipt_long_outlined,
+                            _ordersLoadFailed && _orders.isEmpty
+                                ? Icons.cloud_off_outlined
+                                : Icons.receipt_long_outlined,
                             size: 48,
-                            color: Colors.grey.shade400,
+                            color: _ordersLoadFailed && _orders.isEmpty
+                                ? Colors.orange.shade600
+                                : Colors.grey.shade400,
                           ),
                           const SizedBox(height: 12),
                           Text(
-                            "Không tìm thấy đơn hàng nào phù hợp với điều kiện lọc",
+                            _ordersLoadFailed && _orders.isEmpty
+                                ? "Không tải được danh sách đơn hàng do mạng chậm hoặc quá thời gian chờ"
+                                : "Không tìm thấy đơn hàng nào phù hợp với điều kiện lọc",
                             style: TextStyle(
                               fontSize: 14,
                               color: Colors.grey.shade600,
                               fontWeight: FontWeight.w500,
                             ),
                           ),
-                          if (_hasActiveOrderFilters) ...[
+                          if (_ordersLoadFailed && _orders.isEmpty) ...[
+                            const SizedBox(height: 10),
+                            SizedBox(
+                              height: 36,
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.blue.shade800,
+                                  foregroundColor: Colors.white,
+                                  elevation: 0,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                ),
+                                icon: const Icon(Icons.refresh, size: 16),
+                                label: const Text(
+                                  "Tải lại đơn hàng",
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                onPressed: _loadAllManagementData,
+                              ),
+                            ),
+                          ] else if (_hasActiveOrderFilters) ...[
                             const SizedBox(height: 10),
                             SizedBox(
                               height: 44,
@@ -5323,52 +5384,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                           ),
                                         ),
                                       ),
-                                      // Cột 6: Thao tác (Mã QR xe + Bản đồ + Sửa + Xóa)
+                                      // Cột 6: Thao tác (Bản đồ + Sửa + Xóa)
                                       makeCell(
                                         Row(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
-                                            OutlinedButton.icon(
-                                              style: OutlinedButton.styleFrom(
-                                                foregroundColor:
-                                                    Colors.indigo.shade800,
-                                                side: BorderSide(
-                                                  color: Colors.indigo.shade300,
-                                                ),
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 10,
-                                                    ),
-                                                minimumSize: const Size(0, 32),
-                                                tapTargetSize:
-                                                    MaterialTapTargetSize
-                                                        .shrinkWrap,
-                                                shape: RoundedRectangleBorder(
-                                                  borderRadius:
-                                                      BorderRadius.circular(4),
-                                                ),
-                                              ),
-                                              icon: const Icon(
-                                                Icons.qr_code_scanner,
-                                                size: 14,
-                                              ),
-                                              label: const Text(
-                                                "Mã QR xe",
-                                                style: TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.bold,
-                                                ),
-                                              ),
-                                              onPressed: () {
-                                                _showGasStationQrManagerDialog(
-                                                  initialStation:
-                                                      Map<String, dynamic>.from(
-                                                        gs as Map,
-                                                      ),
-                                                );
-                                              },
-                                            ),
-                                            const SizedBox(width: 6),
                                             OutlinedButton.icon(
                                               style: OutlinedButton.styleFrom(
                                                 foregroundColor:
@@ -5526,6 +5546,854 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     return '${ApiConfig.host}/$trimmed';
   }
 
+  // ============ DIALOG IMPORT HÀNG LOẠT ẢNH MÃ QR CÂY DẦU TỪ EXCEL ============
+  Future<void> _showImportGasStationQrExcelDialog({
+    int? defaultStationId,
+    VoidCallback? onImported,
+  }) async {
+    if (_gasStations.isEmpty) {
+      await _loadGasStations();
+    }
+    if (!mounted) return;
+    if (_gasStations.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: Colors.orange,
+          content: Text(
+            "Chưa có cây dầu nào trong hệ thống. Vui lòng thêm cây dầu trước khi import Mã QR.",
+          ),
+        ),
+      );
+      return;
+    }
+
+    final stations = _gasStations
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .where((gs) => int.tryParse((gs['id'] ?? '').toString()) != null)
+        .toList();
+
+    final selectedStationIds = <int>{};
+    if (defaultStationId != null &&
+        stations.any(
+          (gs) => int.tryParse((gs['id'] ?? '').toString()) == defaultStationId,
+        )) {
+      selectedStationIds.add(defaultStationId);
+    } else {
+      for (final gs in stations) {
+        final sid = int.tryParse((gs['id'] ?? '').toString());
+        if (sid != null) selectedStationIds.add(sid);
+      }
+    }
+
+    List<int>? pickedBytes;
+    String pickedFileName = '';
+    bool isUploading = false;
+    String errorMsg = '';
+
+    String formatBytesSize(int bytes) {
+      if (bytes >= 1024 * 1024) {
+        return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+      }
+      if (bytes >= 1024) {
+        return '${(bytes / 1024).toStringAsFixed(1)} KB';
+      }
+      return '$bytes B';
+    }
+
+    await showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final Size screenSize = MediaQuery.of(ctx).size;
+          final double targetWidth = math.min(660.0, screenSize.width * 0.94);
+
+          Future<void> pickExcelFile() async {
+            try {
+              final result = await FilePicker.platform.pickFiles(
+                type: FileType.custom,
+                allowedExtensions: ['xlsx'],
+                allowMultiple: false,
+                withData: true,
+              );
+              if (result == null || result.files.isEmpty) return;
+              final f = result.files.first;
+              List<int>? bytes = f.bytes?.toList();
+              if ((bytes == null || bytes.isEmpty) &&
+                  f.path != null &&
+                  f.path!.isNotEmpty) {
+                bytes = await File(f.path!).readAsBytes();
+              }
+              if (bytes == null || bytes.isEmpty) {
+                setDialogState(() {
+                  errorMsg = "Không đọc được nội dung tệp Excel đã chọn.";
+                });
+                return;
+              }
+              setDialogState(() {
+                pickedBytes = bytes;
+                pickedFileName = f.name;
+                errorMsg = '';
+              });
+            } catch (e) {
+              setDialogState(() {
+                errorMsg = "Lỗi khi chọn tệp Excel: $e";
+              });
+            }
+          }
+
+          Future<void> submitImport() async {
+            if (selectedStationIds.isEmpty) {
+              setDialogState(() {
+                errorMsg = "Vui lòng tích chọn ít nhất 01 cây dầu để áp dụng Mã QR.";
+              });
+              return;
+            }
+            if (pickedBytes == null || pickedBytes!.isEmpty) {
+              setDialogState(() {
+                errorMsg = "Vui lòng chọn tệp Excel (.xlsx) chứa danh sách Mã QR.";
+              });
+              return;
+            }
+
+            setDialogState(() {
+              isUploading = true;
+              errorMsg = '';
+            });
+
+            final res = await AdminService.importGasStationQrExcel(
+              pickedBytes!,
+              pickedFileName,
+              gasStationIds: selectedStationIds.toList()..sort(),
+            );
+            if (!ctx.mounted) return;
+
+            if (res['success'] == true) {
+              Navigator.pop(ctx);
+              await _loadGasStations();
+              onImported?.call();
+              if (mounted) {
+                _showGasStationQrImportResultDialog(res);
+              }
+            } else {
+              setDialogState(() {
+                isUploading = false;
+                errorMsg = (res['message'] ?? 'Import Excel Mã QR thất bại')
+                    .toString();
+              });
+            }
+          }
+
+          final allSelected =
+              stations.isNotEmpty &&
+              selectedStationIds.length == stations.length;
+
+          return Dialog(
+            backgroundColor: Colors.white,
+            surfaceTintColor: Colors.white,
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 20,
+              vertical: 20,
+            ),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Container(
+              width: targetWidth,
+              padding: const EdgeInsets.all(20),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: Colors.green.shade50,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Icon(
+                            Icons.upload_file_outlined,
+                            color: Colors.green.shade800,
+                            size: 22,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                "Import Excel Mã QR Đổ Dầu Theo Xe",
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                "Tự động bóc tách ảnh Mã QR nhúng và đầy đủ thông tin xe từ tệp .xlsx",
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.grey.shade600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 20),
+                          onPressed: isUploading
+                              ? null
+                              : () => Navigator.pop(ctx),
+                        ),
+                      ],
+                    ),
+                    const Divider(height: 20),
+                    // Hướng dẫn mẫu cột Excel
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.blue.shade50.withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.blue.shade200),
+                      ),
+                      child: Text(
+                        "Mẫu hỗ trợ: DANH SÁCH MÃ QR ĐỔ DẦU.xlsx — tự nhận diện các cột: Số Đầu kéo (Biển số), Số Mooc, Họ và tên, Số điện thoại và ảnh nhúng tại cột Mã QR. Biển số sẽ tự chuẩn hóa theo đội xe; xe đã có QR tại cây dầu sẽ được cập nhật mới.",
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.blue.shade900,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    // Bước 1: Chọn cây dầu áp dụng
+                    Row(
+                      children: [
+                        const Text(
+                          "1. Chọn cây dầu áp dụng",
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.indigo.shade50,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: Colors.indigo.shade200),
+                          ),
+                          child: Text(
+                            "Đã chọn ${selectedStationIds.length}/${stations.length} cây dầu",
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.indigo.shade800,
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 30),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                          onPressed: isUploading
+                              ? null
+                              : () {
+                                  setDialogState(() {
+                                    if (allSelected) {
+                                      selectedStationIds.clear();
+                                    } else {
+                                      for (final gs in stations) {
+                                        final sid = int.tryParse(
+                                          (gs['id'] ?? '').toString(),
+                                        );
+                                        if (sid != null) {
+                                          selectedStationIds.add(sid);
+                                        }
+                                      }
+                                    }
+                                    errorMsg = '';
+                                  });
+                                },
+                          child: Text(
+                            allSelected ? "Bỏ chọn tất cả" : "Chọn tất cả",
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.blue.shade800,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      constraints: const BoxConstraints(maxHeight: 200),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade50,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.grey.shade300),
+                      ),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: stations.length,
+                        separatorBuilder: (_, _) =>
+                            Divider(height: 1, color: Colors.grey.shade200),
+                        itemBuilder: (_, idx) {
+                          final gs = stations[idx];
+                          final sid = int.parse(gs['id'].toString());
+                          final name = (gs['name'] ?? 'Trạm #$sid').toString();
+                          final addr = (gs['address'] ?? '').toString();
+                          final qrCnt =
+                              int.tryParse((gs['qr_count'] ?? '0').toString()) ??
+                              0;
+                          final checked = selectedStationIds.contains(sid);
+                          return CheckboxListTile(
+                            dense: true,
+                            hoverColor: Colors.transparent,
+                            controlAffinity: ListTileControlAffinity.leading,
+                            activeColor: Colors.blue.shade800,
+                            value: checked,
+                            onChanged: isUploading
+                                ? null
+                                : (val) {
+                                    setDialogState(() {
+                                      if (val == true) {
+                                        selectedStationIds.add(sid);
+                                      } else {
+                                        selectedStationIds.remove(sid);
+                                      }
+                                      errorMsg = '';
+                                    });
+                                  },
+                            title: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    name,
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: qrCnt > 0
+                                        ? Colors.indigo.shade50
+                                        : Colors.grey.shade200,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    qrCnt > 0 ? "$qrCnt QR" : "0 QR",
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: qrCnt > 0
+                                          ? Colors.indigo.shade800
+                                          : Colors.grey.shade700,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            subtitle: addr.isNotEmpty
+                                ? Text(
+                                    addr,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: Colors.grey.shade600,
+                                    ),
+                                  )
+                                : null,
+                          );
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    // Bước 2: Chọn tệp Excel (.xlsx)
+                    const Text(
+                      "2. Chọn tệp Excel (.xlsx)",
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: pickedBytes != null
+                              ? Colors.green.shade400
+                              : Colors.grey.shade300,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            pickedBytes != null
+                                ? Icons.description
+                                : Icons.file_present_outlined,
+                            size: 22,
+                            color: pickedBytes != null
+                                ? Colors.green.shade700
+                                : Colors.grey.shade500,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: pickedBytes != null
+                                ? Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        pickedFileName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      Text(
+                                        "Dung lượng: ${formatBytesSize(pickedBytes!.length)}",
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: Colors.grey.shade600,
+                                        ),
+                                      ),
+                                    ],
+                                  )
+                                : Text(
+                                    "Chưa chọn tệp Excel (.xlsx)",
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: Colors.grey.shade600,
+                                    ),
+                                  ),
+                          ),
+                          const SizedBox(width: 10),
+                          SizedBox(
+                            height: 36,
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.blue.shade800,
+                                side: BorderSide(color: Colors.blue.shade300),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                              ),
+                              icon: const Icon(Icons.folder_open, size: 16),
+                              label: Text(
+                                pickedBytes != null
+                                    ? "Đổi tệp"
+                                    : "Chọn file Excel",
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              onPressed: isUploading ? null : pickExcelFile,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (errorMsg.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: Colors.red.shade200),
+                        ),
+                        child: Text(
+                          errorMsg,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.red.shade800,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 18),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        SizedBox(
+                          height: 36,
+                          child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.blueGrey.shade700,
+                              side: BorderSide(color: Colors.grey.shade300),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            onPressed: isUploading
+                                ? null
+                                : () => Navigator.pop(ctx),
+                            child: const Text(
+                              "Hủy",
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          height: 36,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.blue.shade800,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            icon: isUploading
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.cloud_upload, size: 16),
+                            label: Text(
+                              isUploading
+                                  ? "Đang bóc ảnh QR & lưu..."
+                                  : "Tiến hành Import",
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            onPressed: isUploading ? null : submitImport,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _showGasStationQrImportResultDialog(Map<String, dynamic> res) {
+    final stations = (res['stations'] as List? ?? [])
+        .whereType<Map>()
+        .map((e) => (e['name'] ?? '').toString())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final totalRows = res['totalExcelRows'] ?? 0;
+    final matchedImages = res['matchedImages'] ?? 0;
+    final vehiclesImported = res['vehiclesImported'] ?? 0;
+    final inserted = res['inserted'] ?? 0;
+    final updated = res['updated'] ?? 0;
+    final skipped = res['skipped'] ?? 0;
+    final skippedDetails = (res['skippedDetails'] as List? ?? [])
+        .map((e) => e.toString())
+        .toList();
+    final errors = (res['errors'] as List? ?? [])
+        .map((e) => e.toString())
+        .toList();
+    final preview = (res['itemsPreview'] as List? ?? [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+
+    Widget metricRow(String label, Object value, Color color) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(label, style: const TextStyle(fontSize: 12.5)),
+            ),
+            Text(
+              value.toString(),
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.bold,
+                color: color,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        surfaceTintColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: Row(
+          children: [
+            Icon(Icons.check_circle, color: Colors.green.shade700, size: 22),
+            const SizedBox(width: 8),
+            const Expanded(
+              child: Text(
+                "Kết quả Import Mã QR Cây Dầu",
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 560,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (stations.isNotEmpty) ...[
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.indigo.shade50,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.indigo.shade200),
+                    ),
+                    child: Text(
+                      "Cây dầu đã áp dụng (${stations.length}): ${stations.join(', ')}",
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.indigo.shade900,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                metricRow(
+                  "Tổng dòng xe đọc từ Excel",
+                  totalRows,
+                  Colors.blueGrey.shade800,
+                ),
+                metricRow(
+                  "Số ảnh Mã QR khớp đúng dòng",
+                  matchedImages,
+                  Colors.indigo.shade800,
+                ),
+                metricRow(
+                  "Số xe import thành công",
+                  vehiclesImported,
+                  Colors.teal.shade800,
+                ),
+                metricRow(
+                  "Bản ghi thêm mới",
+                  inserted,
+                  Colors.green.shade700,
+                ),
+                metricRow(
+                  "Bản ghi cập nhật lại",
+                  updated,
+                  Colors.blue.shade800,
+                ),
+                metricRow(
+                  "Dòng bỏ qua",
+                  skipped,
+                  Colors.orange.shade800,
+                ),
+                if (preview.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    "Danh sách xe đã nhập (${preview.length}):",
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 200),
+                    decoration: BoxDecoration(
+                      color: Colors.grey.shade50,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.grey.shade300),
+                    ),
+                    child: ListView.separated(
+                      shrinkWrap: true,
+                      itemCount: preview.length,
+                      separatorBuilder: (_, _) =>
+                          Divider(height: 1, color: Colors.grey.shade200),
+                      itemBuilder: (_, idx) {
+                        final item = preview[idx];
+                        final plate = (item['plate_number'] ?? '').toString();
+                        final mooc = (item['trailer_number'] ?? '').toString();
+                        final dName = (item['driver_name'] ?? '').toString();
+                        final dPhone = (item['driver_phone'] ?? '').toString();
+                        final subtitle = [
+                          if (mooc.isNotEmpty) "Mooc: $mooc",
+                          if (dName.isNotEmpty) dName,
+                          if (dPhone.isNotEmpty) dPhone,
+                        ].join(' | ');
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.blue.shade50,
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: Colors.blue.shade200,
+                                  ),
+                                ),
+                                child: Text(
+                                  plate,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.blue.shade900,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  subtitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.grey.shade800,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+                if (skippedDetails.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  const Text(
+                    "Chi tiết bỏ qua:",
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  ...skippedDetails.map(
+                    (e) => Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        "- $e",
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.orange.shade900,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                if (errors.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  const Text(
+                    "Chi tiết lỗi:",
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  ...errors.map(
+                    (e) => Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        "- $e",
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.red.shade800,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          SizedBox(
+            height: 36,
+            child: ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.blue.shade800,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text(
+                "Đóng",
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ============ DIALOG XEM PHÓNG TO ẢNH MÃ QR CÂY DẦU THEO XE ============
   void _showQrImagePreviewDialog(
     Map<String, dynamic> qrItem, {
@@ -5534,7 +6402,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final plate = (qrItem['plate_number'] ?? 'N/A').toString();
     final stationName = (qrItem['gas_station_name'] ?? 'N/A').toString();
     final stationAddress = (qrItem['gas_station_address'] ?? '').toString();
-    final driverName = (qrItem['driver_name'] ?? '').toString();
+    final driverName = (qrItem['driver_name'] ?? qrItem['excel_driver_name'] ?? '').toString();
+    final driverPhone = (qrItem['driver_phone'] ?? qrItem['excel_driver_phone'] ?? '').toString();
+    final trailerNumber = (qrItem['trailer_number'] ?? '').toString();
     final qrLabel =
         (qrItem['qr_code_label'] ?? qrItem['qr_label'] ?? '').toString();
     final note = (qrItem['note'] ?? '').toString();
@@ -5635,9 +6505,17 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
+                    if (trailerNumber.isNotEmpty)
+                      Text(
+                        "Số Mooc: $trailerNumber",
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     if (driverName.isNotEmpty)
                       Text(
-                        "Tài xế phụ trách: $driverName",
+                        "Tài xế phụ trách: $driverName${driverPhone.isNotEmpty ? ' ($driverPhone)' : ''}",
                         style: const TextStyle(fontSize: 12.5),
                       ),
                     if (qrLabel.isNotEmpty)
@@ -6697,7 +7575,17 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
             final stName = (item['gas_station_name'] ?? '')
                 .toString()
                 .toLowerCase();
-            final dName = (item['driver_name'] ?? '').toString().toLowerCase();
+            final dName =
+                (item['driver_name'] ?? item['excel_driver_name'] ?? '')
+                    .toString()
+                    .toLowerCase();
+            final dPhone =
+                (item['driver_phone'] ?? item['excel_driver_phone'] ?? '')
+                    .toString()
+                    .toLowerCase();
+            final mooc = (item['trailer_number'] ?? '')
+                .toString()
+                .toLowerCase();
             final label =
                 (item['qr_code_label'] ?? item['qr_label'] ?? '')
                     .toString()
@@ -6706,6 +7594,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
             return plate.contains(q) ||
                 stName.contains(q) ||
                 dName.contains(q) ||
+                dPhone.contains(q) ||
+                mooc.contains(q) ||
                 label.contains(q) ||
                 note.contains(q);
           }).toList();
@@ -6940,6 +7830,39 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                             ),
                           ),
                           onPressed: loadQrRecords,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      // Nút Import Excel Mã QR hàng loạt
+                      SizedBox(
+                        height: 36,
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            backgroundColor: Colors.green.shade50,
+                            foregroundColor: Colors.green.shade800,
+                            side: BorderSide(color: Colors.green.shade400),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                          icon: const Icon(
+                            Icons.upload_file_outlined,
+                            size: 16,
+                          ),
+                          label: const Text(
+                            "Import Excel QR",
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          onPressed: () {
+                            _showImportGasStationQrExcelDialog(
+                              defaultStationId: filterStationId,
+                              onImported: loadQrRecords,
+                            );
+                          },
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -7184,8 +8107,18 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                       final vType =
                                           (item['vehicle_type'] ?? '')
                                               .toString();
+                                      final trailerNumber =
+                                          (item['trailer_number'] ?? '')
+                                              .toString();
                                       final dName =
-                                          (item['driver_name'] ?? '')
+                                          (item['driver_name'] ??
+                                                  item['excel_driver_name'] ??
+                                                  '')
+                                              .toString();
+                                      final dPhone =
+                                          (item['driver_phone'] ??
+                                                  item['excel_driver_phone'] ??
+                                                  '')
                                               .toString();
                                       final stName =
                                           (item['gas_station_name'] ?? 'N/A')
@@ -7303,14 +8236,21 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                                     ),
                                                   ),
                                                 ),
-                                                if (vType.isNotEmpty)
+                                                if (trailerNumber.isNotEmpty ||
+                                                    vType.isNotEmpty)
                                                   Padding(
                                                     padding:
                                                         const EdgeInsets.only(
                                                           top: 2,
                                                         ),
                                                     child: Text(
-                                                      vType,
+                                                      [
+                                                        if (trailerNumber
+                                                            .isNotEmpty)
+                                                          "Mooc: $trailerNumber",
+                                                        if (vType.isNotEmpty)
+                                                          vType,
+                                                      ].join(' • '),
                                                       style: TextStyle(
                                                         fontSize: 11,
                                                         color: Colors
@@ -7324,19 +8264,36 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                           ),
                                           // 3. Tài xế phụ trách
                                           DataCell(
-                                            Text(
-                                              dName.isNotEmpty
-                                                  ? dName
-                                                  : "Chưa gán tài xế",
-                                              style: TextStyle(
-                                                fontSize: 12.5,
-                                                fontWeight: dName.isNotEmpty
-                                                    ? FontWeight.w600
-                                                    : FontWeight.normal,
-                                                color: dName.isNotEmpty
-                                                    ? Colors.black87
-                                                    : Colors.grey.shade500,
-                                              ),
+                                            Column(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment.center,
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Text(
+                                                  dName.isNotEmpty
+                                                      ? dName
+                                                      : "Chưa gán tài xế",
+                                                  style: TextStyle(
+                                                    fontSize: 12.5,
+                                                    fontWeight: dName.isNotEmpty
+                                                        ? FontWeight.w600
+                                                        : FontWeight.normal,
+                                                    color: dName.isNotEmpty
+                                                        ? Colors.black87
+                                                        : Colors.grey.shade500,
+                                                  ),
+                                                ),
+                                                if (dPhone.isNotEmpty)
+                                                  Text(
+                                                    dPhone,
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      color:
+                                                          Colors.grey.shade600,
+                                                    ),
+                                                  ),
+                                              ],
                                             ),
                                           ),
                                           // 4. Cây dầu áp dụng
@@ -7818,6 +8775,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               )
             else
               Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   ...pendingList.take(5).map((req) {
                     final String plate =
@@ -7840,7 +8798,140 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     final String reason =
                         (req['reason'] ?? '').toString().trim();
 
+                    final Widget infoColumn = Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.blueGrey.shade800,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                plate,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              driver,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            if (phone.isNotEmpty)
+                              Text(
+                                "• $phone",
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.grey.shade700,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          "Nghỉ từ $startVn → Làm việc lại $returnVn${restDays != null ? ' ($restDays ngày)' : ''}",
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.deepOrange.shade900,
+                          ),
+                        ),
+                        if (reason.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            "Lý do: $reason",
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.grey.shade800,
+                            ),
+                          ),
+                        ],
+                      ],
+                    );
+
+                    final Widget actionRow = Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          height: 34,
+                          child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.red.shade700,
+                              side: BorderSide(
+                                color: Colors.red.shade300,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            onPressed: () => _reviewRestRequestFromDashboard(
+                              req,
+                              approve: false,
+                            ),
+                            child: const Text(
+                              "Từ chối",
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          height: 34,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.green.shade700,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            icon: const Icon(
+                              Icons.check_circle_outline,
+                              size: 15,
+                            ),
+                            label: const Text(
+                              "Đồng ý",
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            onPressed: () => _reviewRestRequestFromDashboard(
+                              req,
+                              approve: true,
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+
                     return Container(
+                      width: double.infinity,
                       margin: const EdgeInsets.only(bottom: 8),
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
@@ -7848,145 +8939,31 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                         borderRadius: BorderRadius.circular(4),
                         border: Border.all(color: Colors.orange.shade300),
                       ),
-                      child: Wrap(
-                        spacing: 12,
-                        runSpacing: 8,
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 4,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 7,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Colors.blueGrey.shade800,
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Text(
-                                      plate,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  ),
-                                  Text(
-                                    driver,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  if (phone.isNotEmpty)
-                                    Text(
-                                      "• $phone",
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: Colors.grey.shade700,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                "Nghỉ từ $startVn → Làm việc lại $returnVn${restDays != null ? ' ($restDays ngày)' : ''}",
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.deepOrange.shade900,
-                                ),
-                              ),
-                              if (reason.isNotEmpty) ...[
-                                const SizedBox(height: 2),
-                                Text(
-                                  "Lý do: $reason",
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Colors.grey.shade800,
-                                  ),
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          if (constraints.maxWidth < 520) {
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                infoColumn,
+                                const SizedBox(height: 8),
+                                Align(
+                                  alignment: Alignment.centerRight,
+                                  child: actionRow,
                                 ),
                               ],
-                            ],
-                          ),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
+                            );
+                          }
+                          return Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
                             children: [
-                              SizedBox(
-                                height: 34,
-                                child: OutlinedButton(
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: Colors.red.shade700,
-                                    side: BorderSide(
-                                      color: Colors.red.shade300,
-                                    ),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                  ),
-                                  onPressed: () =>
-                                      _reviewRestRequestFromDashboard(
-                                    req,
-                                    approve: false,
-                                  ),
-                                  child: const Text(
-                                    "Từ chối",
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              SizedBox(
-                                height: 34,
-                                child: ElevatedButton.icon(
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: Colors.green.shade700,
-                                    foregroundColor: Colors.white,
-                                    elevation: 0,
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                  ),
-                                  icon: const Icon(
-                                    Icons.check_circle_outline,
-                                    size: 15,
-                                  ),
-                                  label: const Text(
-                                    "Đồng ý",
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                  ),
-                                  onPressed: () =>
-                                      _reviewRestRequestFromDashboard(
-                                    req,
-                                    approve: true,
-                                  ),
-                                ),
-                              ),
+                              Expanded(child: infoColumn),
+                              const SizedBox(width: 12),
+                              actionRow,
                             ],
-                          ),
-                        ],
+                          );
+                        },
                       ),
                     );
                   }),

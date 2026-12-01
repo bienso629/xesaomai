@@ -90,7 +90,7 @@ class _RealtimeHeaderNotificationBellState
     try {
       final results = await Future.wait([
         AdminService.fetchInspections(),
-        AdminService.fetchOrders(),
+        AdminService.fetchOrdersOrNull(),
         AdminService.fetchFuelRequests(limit: 50),
         AdminService.fetchBreakdowns(limit: 80),
         AdminService.fetchRestRequests(limit: 50),
@@ -98,12 +98,18 @@ class _RealtimeHeaderNotificationBellState
       if (mounted) {
         final state = context.read<AppState>();
         await state.ensureReadNotificationsLoaded();
+        final nextInspections = results[0] ?? const <dynamic>[];
+        final nextOrders = results[1];
         setState(() {
-          _inspections = results[0];
-          _orders = results[1];
-          _fuelRequests = results[2];
-          _breakdowns = results[3];
-          _restRequests = results[4];
+          if (nextInspections.isNotEmpty || _inspections.isEmpty) {
+            _inspections = nextInspections;
+          }
+          if (nextOrders != null) {
+            _orders = nextOrders;
+          }
+          _fuelRequests = results[2] ?? const <dynamic>[];
+          _breakdowns = results[3] ?? const <dynamic>[];
+          _restRequests = results[4] ?? const <dynamic>[];
           _isLoading = false;
         });
         final collected = _collectReports(state);

@@ -30,11 +30,11 @@ class AdminService {
     try {
       final res = await http
           .get(Uri.parse('$baseUrl/reports/summary'), headers: await _headers())
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 15));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as Map<String, dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
       }
     } catch (e) {
       // fallback
@@ -51,19 +51,45 @@ class AdminService {
     };
   }
 
+  /// Gộp các request `/orders` gọi đồng thời (ví dụ DispatchSupervisorScreen +
+  /// RealtimeHeaderNotificationBell) để không tải trùng payload lớn 2 lần liền.
+  static Future<List<dynamic>?>? _inFlightOrdersRequest;
+
+  /// Lấy danh sách đơn hàng thực tế; trả về `null` nếu lỗi mạng/timeout/non-200
+  /// để màn hình phân biệt rõ lỗi tải với trạng thái thật sự không có đơn hàng.
+  static Future<List<dynamic>?> fetchOrdersOrNull() {
+    final existing = _inFlightOrdersRequest;
+    if (existing != null) return existing;
+
+    final future = () async {
+      try {
+        final res = await http
+            .get(Uri.parse('$baseUrl/orders'), headers: await _headers())
+            .timeout(const Duration(seconds: 30));
+
+        await _checkUnauthorized(res);
+        if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+          final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+          if (decoded is List<dynamic>) {
+            return decoded;
+          }
+        }
+      } catch (_) {}
+      return null;
+    }();
+
+    _inFlightOrdersRequest = future;
+    future.whenComplete(() {
+      if (identical(_inFlightOrdersRequest, future)) {
+        _inFlightOrdersRequest = null;
+      }
+    });
+    return future;
+  }
+
   /// Lấy danh sách đơn hàng thực tế
   static Future<List<dynamic>> fetchOrders() async {
-    try {
-      final res = await http
-          .get(Uri.parse('$baseUrl/orders'), headers: await _headers())
-          .timeout(const Duration(seconds: 6));
-
-      await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
-      }
-    } catch (_) {}
-    return [];
+    return (await fetchOrdersOrNull()) ?? [];
   }
 
   /// Tạo đơn hàng mới
@@ -159,11 +185,11 @@ class AdminService {
       );
       final res = await http
           .get(uri, headers: await _headers())
-          .timeout(const Duration(seconds: 12));
+          .timeout(const Duration(seconds: 20));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -305,11 +331,11 @@ class AdminService {
     try {
       final res = await http
           .get(Uri.parse('$baseUrl/products'), headers: await _headers())
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 15));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -635,11 +661,11 @@ class AdminService {
     try {
       final res = await http
           .get(Uri.parse('$baseUrl/gas-stations'), headers: await _headers())
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 15));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -826,6 +852,72 @@ class AdminService {
       return res.statusCode == 200 || res.statusCode == 204;
     } catch (_) {}
     return false;
+  }
+
+  /// Import hàng loạt ảnh Mã QR Cây dầu theo xe từ file Excel (.xlsx)
+  /// cho một hoặc nhiều cây dầu được chọn ([gasStationIds]).
+  static Future<Map<String, dynamic>> importGasStationQrExcel(
+    List<int> bytes,
+    String filename, {
+    required List<int> gasStationIds,
+  }) async {
+    try {
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('$baseUrl/gas-station-qr-codes/import-excel'),
+      );
+      final hdrs = await _headers();
+      hdrs.remove('Content-Type');
+      request.headers.addAll(hdrs);
+      request.fields['gas_station_ids'] = gasStationIds.join(',');
+      request.files.add(
+        http.MultipartFile.fromBytes(
+          'file',
+          bytes,
+          filename: filename,
+        ),
+      );
+      final streamedResponse = await request.send().timeout(
+        const Duration(seconds: 120),
+      );
+      final response = await http.Response.fromStream(streamedResponse);
+      await _checkUnauthorized(response);
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      final data = decoded is Map
+          ? Map<String, dynamic>.from(decoded)
+          : <String, dynamic>{};
+      if (response.statusCode == 200) {
+        return {
+          'success': true,
+          'sheetName': (data['sheet_name'] ?? '').toString(),
+          'stations': List<Map<String, dynamic>>.from(
+            (data['stations'] as List? ?? []).whereType<Map>().map(
+              (e) => Map<String, dynamic>.from(e),
+            ),
+          ),
+          'stationCount': data['station_count'] ?? 0,
+          'totalExcelRows': data['total_excel_rows'] ?? 0,
+          'matchedImages': data['matched_images'] ?? 0,
+          'vehiclesImported': data['vehicles_imported'] ?? 0,
+          'inserted': data['inserted'] ?? 0,
+          'updated': data['updated'] ?? 0,
+          'skipped': data['skipped'] ?? 0,
+          'skippedDetails': List<String>.from(data['skipped_details'] ?? []),
+          'errors': List<String>.from(data['errors'] ?? []),
+          'itemsPreview': List<Map<String, dynamic>>.from(
+            (data['items_preview'] as List? ?? []).whereType<Map>().map(
+              (e) => Map<String, dynamic>.from(e),
+            ),
+          ),
+        };
+      }
+      return {
+        'success': false,
+        'message': (data['detail'] ?? 'Import Excel Mã QR thất bại').toString(),
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Không thể import Excel Mã QR: $e'};
+    }
   }
 
   /// Lấy danh sách Đề xuất đổ dầu (phục vụ Điều phối, Quản lý và lịch sử của Tài xế)
@@ -1194,11 +1286,11 @@ class AdminService {
     try {
       final res = await http
           .get(Uri.parse('$baseUrl/drivers'), headers: await _headers())
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 15));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -1209,11 +1301,11 @@ class AdminService {
     try {
       final res = await http
           .get(Uri.parse('$baseUrl/users'), headers: await _headers())
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 15));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -1224,11 +1316,11 @@ class AdminService {
     try {
       final res = await http
           .get(Uri.parse('$baseUrl/rbac/roles'), headers: await _headers())
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 15));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -1242,11 +1334,11 @@ class AdminService {
             Uri.parse('$baseUrl/rbac/permissions'),
             headers: await _headers(),
           )
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 15));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -1753,11 +1845,11 @@ class AdminService {
       }
       final res = await http
           .get(Uri.parse(url), headers: await _headers())
-          .timeout(const Duration(seconds: 8));
+          .timeout(const Duration(seconds: 20));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -1795,11 +1887,11 @@ class AdminService {
       }
       final res = await http
           .get(Uri.parse(url), headers: await _headers())
-          .timeout(const Duration(seconds: 8));
+          .timeout(const Duration(seconds: 20));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -1820,11 +1912,11 @@ class AdminService {
       }
       final res = await http
           .get(Uri.parse(url), headers: await _headers())
-          .timeout(const Duration(seconds: 8));
+          .timeout(const Duration(seconds: 20));
 
       await _checkUnauthorized(res);
-      if (res.statusCode == 200) {
-        return jsonDecode(res.body) as List<dynamic>;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
       }
     } catch (_) {}
     return [];
@@ -2061,6 +2153,855 @@ class AdminService {
       return {'ok': false, 'message': message};
     } catch (e) {
       return {'ok': false, 'message': 'Không thể kết nối API xuất Excel: $e'};
+    }
+  }
+
+  /// T7: Tra cứu chuỗi lịch sử ODO và bảng đối chiếu định mức vận hành theo bộ lọc.
+  static Future<Map<String, dynamic>> fetchOdoHistory({
+    String? plateNumber,
+    String? sourceType,
+    String? dateFrom,
+    String? dateTo,
+    String? search,
+    bool onlyAnomaly = false,
+    int limit = 1000,
+  }) async {
+    try {
+      final params = <String, String>{'limit': limit.toString()};
+      if (plateNumber != null &&
+          plateNumber.trim().isNotEmpty &&
+          plateNumber.trim().toUpperCase() != 'ALL') {
+        params['plate_number'] = plateNumber.trim();
+      }
+      if (sourceType != null &&
+          sourceType.trim().isNotEmpty &&
+          sourceType.trim().toUpperCase() != 'ALL') {
+        params['source_type'] = sourceType.trim();
+      }
+      if (dateFrom != null && dateFrom.trim().isNotEmpty) {
+        params['date_from'] = dateFrom.trim();
+      }
+      if (dateTo != null && dateTo.trim().isNotEmpty) {
+        params['date_to'] = dateTo.trim();
+      }
+      if (search != null && search.trim().isNotEmpty) {
+        params['search'] = search.trim();
+      }
+      if (onlyAnomaly) {
+        params['only_anomaly'] = 'true';
+      }
+      final uri = Uri.parse(
+        '$baseUrl/odo-history',
+      ).replace(queryParameters: params);
+      final res = await http
+          .get(uri, headers: await _headers())
+          .timeout(const Duration(seconds: 25));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {'ok': true, 'data': Map<String, dynamic>.from(decoded)};
+      }
+      // Dự phòng tương thích khi máy chủ Production chưa cập nhật endpoint /api/v1/odo-history (404):
+      // tự tổng hợp trực tiếp từ 4 API hiện hữu (/inspections, /fuel-requests, /orders, /vehicles).
+      if (res.statusCode == 404) {
+        final results = await Future.wait<List<dynamic>>([
+          fetchInspections(
+            plateNumber:
+                (plateNumber != null &&
+                    plateNumber.trim().isNotEmpty &&
+                    plateNumber.trim().toUpperCase() != 'ALL')
+                ? plateNumber.trim()
+                : null,
+          ),
+          fetchFuelRequests(
+            plateNumber:
+                (plateNumber != null &&
+                    plateNumber.trim().isNotEmpty &&
+                    plateNumber.trim().toUpperCase() != 'ALL')
+                ? plateNumber.trim()
+                : null,
+            limit: 500,
+          ),
+          fetchOrders(),
+          fetchVehicles(includeInactive: true),
+        ]);
+        final data = buildOdoHistoryFallbackData(
+          inspections: results[0],
+          fuelRequests: results[1],
+          orders: results[2],
+          vehicles: results[3],
+          plateNumber: plateNumber,
+          sourceType: sourceType,
+          dateFrom: dateFrom,
+          dateTo: dateTo,
+          search: search,
+          onlyAnomaly: onlyAnomaly,
+          limit: limit,
+        );
+        return {'ok': true, 'data': data};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'ok': false,
+        'message':
+            detail?.toString() ??
+            'Không tải được dữ liệu lịch sử ODO (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi kết nối API lịch sử ODO: $e'};
+    }
+  }
+
+  /// Tổng hợp dữ liệu Lịch sử ODO & Đối chiếu định mức phía client khi server chưa cập nhật
+  /// endpoint `/api/v1/odo-history` (404).
+  static Map<String, dynamic> buildOdoHistoryFallbackData({
+    required List<dynamic> inspections,
+    required List<dynamic> fuelRequests,
+    required List<dynamic> orders,
+    required List<dynamic> vehicles,
+    String? plateNumber,
+    String? sourceType,
+    String? dateFrom,
+    String? dateTo,
+    String? search,
+    bool onlyAnomaly = false,
+    int limit = 1000,
+  }) {
+    double? toNum(dynamic v) {
+      if (v == null) return null;
+      if (v is num) return v.toDouble();
+      return double.tryParse(v.toString().trim());
+    }
+
+    DateTime? toDt(dynamic v) {
+      final s = (v ?? '').toString().trim();
+      if (s.isEmpty) return null;
+      try {
+        return DateTime.parse(s).toLocal();
+      } catch (_) {
+        return null;
+      }
+    }
+
+    String normPlate(dynamic v) => (v ?? '').toString().trim().toUpperCase();
+
+    const sourceLabels = <String, String>{
+      'inspection': 'Kiểm tra xe đầu ngày (5 ảnh)',
+      'order_pump_slip_before': 'Giao hàng - B1. Vào nhà máy',
+      'order_arrival_photo': 'Giao hàng - B3. Đến công trình',
+      'fuel_before': 'Đổ dầu - Trước khi đổ',
+      'fuel_after': 'Đổ dầu - Sau khi đổ',
+      'maintenance_before': 'Thay nhớt / Bảo dưỡng - Đề xuất',
+      'maintenance_after': 'Thay nhớt / Bảo dưỡng - Nghiệm thu',
+      'tire_before': 'Thay lốp - Đề xuất',
+      'tire_after': 'Thay lốp - Nghiệm thu',
+      'manual_odo': 'Ghi nhận ODO chuẩn hóa',
+    };
+
+    final vehicleMap = <String, Map<String, dynamic>>{};
+    for (final raw in vehicles) {
+      if (raw is! Map) continue;
+      final p = normPlate(raw['plate_number']);
+      if (p.isEmpty) continue;
+      vehicleMap[p] = Map<String, dynamic>.from(raw);
+    }
+
+    final rawRecords = <Map<String, dynamic>>[];
+
+    for (final raw in inspections) {
+      if (raw is! Map) continue;
+      final plate = normPlate(raw['plate_number']);
+      if (plate.isEmpty) continue;
+      final kmConfirmed = toNum(raw['km_confirmed']);
+      final kmOcr = toNum(raw['km_ocr']);
+      final odo = (kmConfirmed != null && kmConfirmed > 0)
+          ? kmConfirmed
+          : ((kmOcr != null && kmOcr > 0) ? kmOcr : null);
+      final photo = (raw['img_dashboard'] ?? '').toString().trim();
+      if (odo == null && photo.isEmpty) continue;
+      rawRecords.add({
+        'uid': 'inspection:${raw['id']}',
+        'id': raw['id'],
+        'plate_number': plate,
+        'vehicle_type': (raw['vehicle_type'] ?? '').toString().trim(),
+        'driver_name': (raw['driver_name'] ?? raw['driver_username'] ?? '')
+            .toString()
+            .trim(),
+        'source_type': 'inspection',
+        'source_id': raw['id'],
+        'order_code': null,
+        'odo_km': odo,
+        'km_ocr': (kmOcr != null && kmOcr > 0) ? kmOcr : null,
+        'liters_filled': null,
+        'photo_url': photo.isEmpty ? null : photo,
+        'extra_photo_url': null,
+        'recorded_by': (raw['driver_name'] ?? raw['driver_username'] ?? '')
+            .toString()
+            .trim(),
+        'recorded_at': raw['completed_at'] ?? raw['created_at'] ?? raw['check_date'],
+        'note': 'Kiểm tra xe đầu ngày (${raw['check_date'] ?? ''})',
+        'anomaly_flag': raw['flag_deviation_km'] == true,
+        'anomaly_note': (raw['flag_reason'] ?? '').toString().trim().isEmpty
+            ? null
+            : raw['flag_reason'].toString().trim(),
+      });
+    }
+
+    for (final raw in fuelRequests) {
+      if (raw is! Map) continue;
+      final plate = normPlate(raw['plate_number']);
+      if (plate.isEmpty) continue;
+      final fid = raw['id'];
+      final driver =
+          (raw['resolved_driver_name'] ?? raw['driver_name'] ?? '')
+              .toString()
+              .trim();
+      final station =
+          (raw['resolved_gas_station_name'] ?? raw['gas_station_name'] ?? '')
+              .toString()
+              .trim();
+
+      final bOdo = toNum(raw['before_odo_km']) ?? toNum(raw['ai_before_odo_km']);
+      final bOcr = toNum(raw['ai_before_odo_km']);
+      final bPhoto = (raw['before_taplo_photo_url'] ?? '').toString().trim();
+      if ((bOdo != null && bOdo > 0) || bPhoto.isNotEmpty) {
+        rawRecords.add({
+          'uid': 'fuel_before:$fid',
+          'id': null,
+          'plate_number': plate,
+          'driver_name': driver,
+          'source_type': 'fuel_before',
+          'source_id': fid,
+          'order_code': (raw['order_code'] ?? '').toString().trim().isEmpty
+              ? null
+              : raw['order_code'].toString().trim(),
+          'odo_km': (bOdo != null && bOdo > 0) ? bOdo : null,
+          'km_ocr': (bOcr != null && bOcr > 0) ? bOcr : null,
+          'liters_filled': null,
+          'photo_url': bPhoto.isEmpty ? null : bPhoto,
+          'extra_photo_url': null,
+          'recorded_by': driver,
+          'recorded_at': raw['requested_at'] ?? raw['updated_at'],
+          'note': station.isNotEmpty
+              ? 'Đề xuất đổ dầu #$fid | Cây dầu: $station'
+              : 'Đề xuất đổ dầu #$fid',
+          'anomaly_flag': raw['ai_anomaly_flag'] == true,
+          'anomaly_note': (raw['ai_anomaly_note'] ?? '').toString().trim().isEmpty
+              ? null
+              : raw['ai_anomaly_note'].toString().trim(),
+        });
+      }
+
+      final aOdo = toNum(raw['after_odo_km']) ?? toNum(raw['ai_after_odo_km']);
+      final aOcr = toNum(raw['ai_after_odo_km']);
+      final aPhoto = (raw['after_taplo_photo_url'] ?? '').toString().trim();
+      final receipt = (raw['fuel_receipt_photo_url'] ?? '').toString().trim();
+      final liters =
+          toNum(raw['liters_filled']) ?? toNum(raw['ai_liters_filled']);
+      if ((aOdo != null && aOdo > 0) || aPhoto.isNotEmpty) {
+        rawRecords.add({
+          'uid': 'fuel_after:$fid',
+          'id': null,
+          'plate_number': plate,
+          'driver_name': driver,
+          'source_type': 'fuel_after',
+          'source_id': fid,
+          'order_code': (raw['order_code'] ?? '').toString().trim().isEmpty
+              ? null
+              : raw['order_code'].toString().trim(),
+          'odo_km': (aOdo != null && aOdo > 0) ? aOdo : null,
+          'km_ocr': (aOcr != null && aOcr > 0) ? aOcr : null,
+          'liters_filled': (liters != null && liters > 0) ? liters : null,
+          'photo_url': aPhoto.isEmpty ? null : aPhoto,
+          'extra_photo_url': receipt.isEmpty ? null : receipt,
+          'recorded_by': driver,
+          'recorded_at': raw['completed_at'] ?? raw['requested_at'],
+          'note': station.isNotEmpty
+              ? 'Nghiệm thu đổ dầu #$fid | Cây dầu: $station'
+              : 'Nghiệm thu đổ dầu #$fid',
+          'anomaly_flag': raw['ai_anomaly_flag'] == true,
+          'anomaly_note': (raw['ai_anomaly_note'] ?? '').toString().trim().isEmpty
+              ? null
+              : raw['ai_anomaly_note'].toString().trim(),
+        });
+      }
+    }
+
+    for (final raw in orders) {
+      if (raw is! Map) continue;
+      final plate = normPlate(raw['assigned_vehicle_plate']);
+      if (plate.isEmpty) continue;
+      final oid = raw['id'];
+      final orderCode = (raw['order_code'] ?? '').toString().trim();
+      final driver = (raw['driver_name'] ?? '').toString().trim();
+
+      final b1Odo = toNum(raw['pump_slip_before_odo_km']);
+      final b1Photo = (raw['pump_slip_before_photo_url'] ?? '').toString().trim();
+      if ((b1Odo != null && b1Odo > 0) || b1Photo.isNotEmpty) {
+        rawRecords.add({
+          'uid': 'order_b1:$oid',
+          'id': null,
+          'plate_number': plate,
+          'driver_name':
+              (raw['pump_slip_before_by'] ?? driver).toString().trim(),
+          'source_type': 'order_pump_slip_before',
+          'source_id': oid,
+          'order_code': orderCode.isEmpty ? null : orderCode,
+          'odo_km': (b1Odo != null && b1Odo > 0) ? b1Odo : null,
+          'km_ocr': null,
+          'liters_filled': null,
+          'photo_url': b1Photo.isEmpty ? null : b1Photo,
+          'extra_photo_url': null,
+          'recorded_by':
+              (raw['pump_slip_before_by'] ?? driver).toString().trim(),
+          'recorded_at': raw['pump_slip_before_time'] ?? raw['updated_at'],
+          'note': (raw['pump_slip_before_note'] ?? 'B1. Vào nhà máy').toString(),
+          'anomaly_flag': false,
+          'anomaly_note': null,
+        });
+      }
+
+      final b3Odo = toNum(raw['arrival_photo_odo_km']);
+      final b3Photo = (raw['arrival_photo_url'] ?? '').toString().trim();
+      if ((b3Odo != null && b3Odo > 0) || b3Photo.isNotEmpty) {
+        rawRecords.add({
+          'uid': 'order_b3:$oid',
+          'id': null,
+          'plate_number': plate,
+          'driver_name': driver,
+          'source_type': 'order_arrival_photo',
+          'source_id': oid,
+          'order_code': orderCode.isEmpty ? null : orderCode,
+          'odo_km': (b3Odo != null && b3Odo > 0) ? b3Odo : null,
+          'km_ocr': null,
+          'liters_filled': null,
+          'photo_url': b3Photo.isEmpty ? null : b3Photo,
+          'extra_photo_url': null,
+          'recorded_by': driver,
+          'recorded_at': raw['arrival_photo_time'] ?? raw['updated_at'],
+          'note': (raw['arrival_photo_note'] ?? 'B3. Đến công trình').toString(),
+          'anomaly_flag': false,
+          'anomaly_note': null,
+        });
+      }
+    }
+
+    // Nhóm theo biển số để tính delta Km và phát hiện bất thường
+    final byPlate = <String, List<Map<String, dynamic>>>{};
+    for (final rec in rawRecords) {
+      final plate = normPlate(rec['plate_number']);
+      final vinfo = vehicleMap[plate] ?? {};
+      final st = (rec['source_type'] ?? 'manual_odo').toString().toLowerCase();
+      final odo = toNum(rec['odo_km']);
+      final ocr = toNum(rec['km_ocr']);
+      final dt = toDt(rec['recorded_at']);
+      final item = <String, dynamic>{
+        ...rec,
+        'plate_number': plate,
+        'vehicle_type':
+            (rec['vehicle_type'] ?? vinfo['vehicle_type'] ?? '').toString().trim(),
+        'driver_name':
+            (rec['driver_name'] ??
+                    vinfo['driver_name'] ??
+                    vinfo['gps_driver_name'] ??
+                    '')
+                .toString()
+                .trim(),
+        'source_type': st,
+        'source_label': sourceLabels[st] ?? st,
+        'km_diff_ocr': (odo != null && ocr != null)
+            ? double.parse((odo - ocr).toStringAsFixed(2))
+            : null,
+        '_dt': dt,
+      };
+      byPlate.putIfAbsent(plate, () => []).add(item);
+    }
+
+    final enrichedAll = <Map<String, dynamic>>[];
+    byPlate.forEach((plate, list) {
+      list.sort((a, b) {
+        final dtA = (a['_dt'] as DateTime?) ?? DateTime(1970);
+        final dtB = (b['_dt'] as DateTime?) ?? DateTime(1970);
+        return dtA.compareTo(dtB);
+      });
+      double? prevOdo;
+      for (final item in list) {
+        final odo = toNum(item['odo_km']);
+        final ocr = toNum(item['km_ocr']);
+        final reasons = <String>[];
+        if ((item['anomaly_note'] ?? '').toString().trim().isNotEmpty) {
+          reasons.add(item['anomaly_note'].toString().trim());
+        }
+        double? delta;
+        if (odo != null && prevOdo != null) {
+          delta = double.parse((odo - prevOdo).toStringAsFixed(2));
+          if (delta < 0) {
+            item['anomaly_flag'] = true;
+            reasons.add(
+              'Chỉ số ODO lùi ${delta.abs().toStringAsFixed(0)} km so với mốc liền trước (${prevOdo.toStringAsFixed(0)} km)',
+            );
+          }
+        }
+        if (odo != null && ocr != null && (odo - ocr).abs() > 20) {
+          item['anomaly_flag'] = true;
+          reasons.add(
+            'Km xác nhận (${odo.toStringAsFixed(0)} km) lệch Km AI OCR (${ocr.toStringAsFixed(0)} km) hơn 20 km',
+          );
+        }
+        item['prev_odo_km'] = odo != null ? prevOdo : null;
+        item['delta_km'] = delta;
+        item['anomaly_note'] = reasons.isEmpty ? null : reasons.toSet().join(' | ');
+        if (odo != null) prevOdo = odo;
+        enrichedAll.add(item);
+      }
+    });
+
+    final plateQ =
+        (plateNumber != null &&
+            plateNumber.trim().isNotEmpty &&
+            plateNumber.trim().toUpperCase() != 'ALL')
+        ? normPlate(plateNumber)
+        : '';
+    final stQ = (sourceType ?? '').trim().toLowerCase();
+    final dtFrom = (dateFrom != null && dateFrom.trim().isNotEmpty)
+        ? toDt(dateFrom.trim())
+        : null;
+    final dtTo = (dateTo != null && dateTo.trim().isNotEmpty)
+        ? toDt('${dateTo.trim()}T23:59:59')
+        : null;
+    final searchQ = (search ?? '').trim().toLowerCase();
+
+    bool matchSource(String st) {
+      if (stQ.isEmpty || stQ == 'all') return true;
+      if (stQ == 'fuel') return st == 'fuel_before' || st == 'fuel_after';
+      if (stQ == 'delivery') {
+        return st == 'order_pump_slip_before' || st == 'order_arrival_photo';
+      }
+      if (stQ == 'maintenance') {
+        return st == 'maintenance_before' || st == 'maintenance_after';
+      }
+      if (stQ == 'tire') return st == 'tire_before' || st == 'tire_after';
+      return st == stQ;
+    }
+
+    final filtered = enrichedAll.where((it) {
+      if (plateQ.isNotEmpty && it['plate_number'] != plateQ) return false;
+      if (!matchSource((it['source_type'] ?? '').toString())) return false;
+      final dt = it['_dt'] as DateTime?;
+      if (dtFrom != null && (dt == null || dt.isBefore(dtFrom))) return false;
+      if (dtTo != null && (dt == null || dt.isAfter(dtTo))) return false;
+      if (onlyAnomaly && it['anomaly_flag'] != true) return false;
+      if (searchQ.isNotEmpty) {
+        final hay = [
+          it['plate_number'],
+          it['vehicle_type'],
+          it['driver_name'],
+          it['source_label'],
+          it['order_code'],
+          it['note'],
+          it['anomaly_note'],
+          it['odo_km'],
+        ].map((e) => (e ?? '').toString().toLowerCase()).join(' ');
+        if (!hay.contains(searchQ)) return false;
+      }
+      return true;
+    }).toList();
+
+    filtered.sort((a, b) {
+      final dtA = (a['_dt'] as DateTime?) ?? DateTime(1970);
+      final dtB = (b['_dt'] as DateTime?) ?? DateTime(1970);
+      return dtB.compareTo(dtA);
+    });
+
+    final targetPlates = <String>{...vehicleMap.keys, ...byPlate.keys};
+    if (plateQ.isNotEmpty) {
+      targetPlates
+        ..clear()
+        ..add(plateQ);
+    }
+
+    final vehicleNorms = <Map<String, dynamic>>[];
+    for (final plate in targetPlates.toList()..sort()) {
+      final fullChain = byPlate[plate] ?? const <Map<String, dynamic>>[];
+      final fullOdo = fullChain.where((e) => toNum(e['odo_km']) != null).toList();
+      final periodChain = fullChain.where((it) {
+        final dt = it['_dt'] as DateTime?;
+        if (dtFrom != null && (dt == null || dt.isBefore(dtFrom))) return false;
+        if (dtTo != null && (dt == null || dt.isAfter(dtTo))) return false;
+        return true;
+      }).toList();
+      final periodOdo = periodChain
+          .where((e) => toNum(e['odo_km']) != null)
+          .toList();
+      final vinfo = vehicleMap[plate] ?? {};
+      final latestOdo = fullOdo.isNotEmpty ? toNum(fullOdo.last['odo_km']) : null;
+      final firstPeriodOdo = periodOdo.isNotEmpty
+          ? toNum(periodOdo.first['odo_km'])
+          : null;
+      final lastPeriodOdo = periodOdo.isNotEmpty
+          ? toNum(periodOdo.last['odo_km'])
+          : null;
+      final totalDist =
+          (firstPeriodOdo != null &&
+              lastPeriodOdo != null &&
+              periodOdo.length >= 2)
+          ? double.parse(
+              ((lastPeriodOdo - firstPeriodOdo) > 0
+                      ? (lastPeriodOdo - firstPeriodOdo)
+                      : 0.0)
+                  .toStringAsFixed(2),
+            )
+          : 0.0;
+      double totalLiters = 0;
+      for (final it in periodChain) {
+        final l = toNum(it['liters_filled']);
+        if (l != null && l > 0) totalLiters += l;
+      }
+      const fuelNorm = 32.0;
+      double? actualL100;
+      String fuelStatus = 'no_data';
+      if (totalLiters > 0 && totalDist > 0) {
+        actualL100 = double.parse(
+          ((totalLiters / totalDist) * 100).toStringAsFixed(2),
+        );
+        if (actualL100 > fuelNorm * 1.10) {
+          fuelStatus = 'over_norm';
+        } else if (actualL100 > fuelNorm * 1.05) {
+          fuelStatus = 'warning';
+        } else {
+          fuelStatus = 'ok';
+        }
+      }
+      final anomCnt = periodChain.where((e) => e['anomaly_flag'] == true).length;
+      vehicleNorms.add({
+        'plate_number': plate,
+        'vehicle_type': (vinfo['vehicle_type'] ?? '').toString().trim(),
+        'driver_name':
+            (vinfo['driver_name'] ?? vinfo['gps_driver_name'] ?? '')
+                .toString()
+                .trim(),
+        'record_count': periodChain.length,
+        'total_record_count': fullChain.length,
+        'anomaly_count': anomCnt,
+        'latest_odo_km': latestOdo,
+        'first_odo_km': firstPeriodOdo,
+        'total_distance_km': totalDist,
+        'total_liters_filled': double.parse(totalLiters.toStringAsFixed(2)),
+        'fuel_norm_l_per_100km': fuelNorm,
+        'actual_l_per_100km': actualL100,
+        'fuel_status': fuelStatus,
+        'oil_change_cycle_km': 10000.0,
+        'last_oil_change_km': null,
+        'next_oil_change_km': null,
+        'km_to_next_oil_change': null,
+        'oil_progress_pct': null,
+        'oil_status': 'unset',
+        'tire_change_cycle_km': 60000.0,
+        'last_tire_change_km': null,
+        'next_tire_change_km': null,
+        'km_to_next_tire_change': null,
+        'tire_progress_pct': null,
+        'tire_status': 'unset',
+      });
+    }
+
+    vehicleNorms.sort((a, b) {
+      final hasA = a['latest_odo_km'] != null || (a['record_count'] as int) > 0;
+      final hasB = b['latest_odo_km'] != null || (b['record_count'] as int) > 0;
+      if (hasA != hasB) return hasA ? -1 : 1;
+      return (a['plate_number'] as String).compareTo(
+        b['plate_number'] as String,
+      );
+    });
+
+    final cleanItems = filtered.take(limit).map((e) {
+      final m = Map<String, dynamic>.from(e);
+      m.remove('_dt');
+      return m;
+    }).toList();
+
+    final plates = (<String>{...vehicleMap.keys, ...byPlate.keys}.toList()
+      ..sort());
+
+    return {
+      'fallback_mode': true,
+      'items': cleanItems,
+      'summary': {
+        'total_records': cleanItems.length,
+        'vehicle_count': cleanItems.map((e) => e['plate_number']).toSet().length,
+        'total_fleet_vehicles': vehicleNorms.length,
+        'anomaly_count': cleanItems.where((e) => e['anomaly_flag'] == true).length,
+        'total_distance_km': vehicleNorms.fold<double>(
+          0,
+          (sum, v) => sum + ((v['total_distance_km'] as num?)?.toDouble() ?? 0),
+        ),
+        'total_liters_filled': vehicleNorms.fold<double>(
+          0,
+          (sum, v) =>
+              sum + ((v['total_liters_filled'] as num?)?.toDouble() ?? 0),
+        ),
+        'over_fuel_norm_count': vehicleNorms
+            .where(
+              (v) =>
+                  v['fuel_status'] == 'over_norm' ||
+                  v['fuel_status'] == 'warning',
+            )
+            .length,
+        'overdue_oil_count': 0,
+        'overdue_tire_count': 0,
+      },
+      'vehicle_norms': vehicleNorms,
+      'plates': plates,
+      'source_types': const [
+        {'code': 'ALL', 'label': 'Tất cả nghiệp vụ'},
+        {'code': 'inspection', 'label': 'Kiểm tra xe đầu ngày (5 ảnh)'},
+        {'code': 'order_pump_slip_before', 'label': 'Giao hàng - B1. Vào nhà máy'},
+        {'code': 'order_arrival_photo', 'label': 'Giao hàng - B3. Đến công trình'},
+        {'code': 'fuel_before', 'label': 'Đổ dầu - Trước khi đổ'},
+        {'code': 'fuel_after', 'label': 'Đổ dầu - Sau khi đổ'},
+        {'code': 'maintenance', 'label': 'Thay nhớt / Bảo dưỡng định kỳ'},
+        {'code': 'tire', 'label': 'Thay lốp'},
+        {'code': 'manual_odo', 'label': 'Ghi nhận ODO chuẩn hóa'},
+      ],
+    };
+  }
+
+  /// T7: Cập nhật định mức nhiên liệu (L/100km), chu kỳ bảo dưỡng và chu kỳ thay lốp cho xe.
+  static Future<Map<String, dynamic>> updateVehicleOdoNorm({
+    required String plateNumber,
+    required double fuelNormLPer100km,
+    required double oilChangeCycleKm,
+    required double tireChangeCycleKm,
+    double? lastOilChangeKm,
+    double? lastTireChangeKm,
+    String? note,
+  }) async {
+    try {
+      final encodedPlate = Uri.encodeComponent(plateNumber.trim());
+      final body = <String, dynamic>{
+        'fuel_norm_l_per_100km': fuelNormLPer100km,
+        'oil_change_cycle_km': oilChangeCycleKm,
+        'tire_change_cycle_km': tireChangeCycleKm,
+        if (lastOilChangeKm != null) 'last_oil_change_km': lastOilChangeKm,
+        if (lastTireChangeKm != null) 'last_tire_change_km': lastTireChangeKm,
+        if (note != null) 'note': note,
+      };
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/odo-history/norms/$encodedPlate'),
+            headers: await _headers(),
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 20));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {'ok': true, 'data': Map<String, dynamic>.from(decoded)};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'ok': false,
+        'message':
+            detail?.toString() ??
+            'Không lưu được cấu hình định mức (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi kết nối API định mức ODO: $e'};
+    }
+  }
+
+  /// T7: Ghi nhận bổ sung mốc ODO (Bảo dưỡng/Thay nhớt, Thay lốp hoặc chuẩn hóa ODO).
+  static Future<Map<String, dynamic>> createManualOdoRecord({
+    required String plateNumber,
+    required String sourceType,
+    required double odoKm,
+    double? kmOcr,
+    double? litersFilled,
+    String? orderCode,
+    String? photoUrl,
+    String? note,
+  }) async {
+    try {
+      final body = <String, dynamic>{
+        'plate_number': plateNumber.trim(),
+        'source_type': sourceType.trim(),
+        'odo_km': odoKm,
+        if (kmOcr != null && kmOcr > 0) 'km_ocr': kmOcr,
+        if (litersFilled != null && litersFilled > 0)
+          'liters_filled': litersFilled,
+        if (orderCode != null && orderCode.trim().isNotEmpty)
+          'order_code': orderCode.trim(),
+        if (photoUrl != null && photoUrl.trim().isNotEmpty)
+          'photo_url': photoUrl.trim(),
+        if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+      };
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/odo-history/manual'),
+            headers: await _headers(),
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 20));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if ((res.statusCode == 200 || res.statusCode == 201) && decoded is Map) {
+        return {'ok': true, 'data': Map<String, dynamic>.from(decoded)};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'ok': false,
+        'message':
+            detail?.toString() ??
+            'Không ghi nhận được mốc ODO (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi kết nối API ghi mốc ODO: $e'};
+    }
+  }
+
+  /// T7: Xuất báo cáo Excel (.xlsx) chuỗi lịch sử ODO và bảng đối chiếu định mức.
+  static Future<Map<String, dynamic>> exportOdoHistoryExcel({
+    String? plateNumber,
+    String? sourceType,
+    String? dateFrom,
+    String? dateTo,
+    String? search,
+    bool onlyAnomaly = false,
+  }) async {
+    try {
+      final headers = await _headers();
+      headers['Accept'] =
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json';
+      final payload = <String, dynamic>{
+        if (plateNumber != null &&
+            plateNumber.trim().isNotEmpty &&
+            plateNumber.trim().toUpperCase() != 'ALL')
+          'plate_number': plateNumber.trim(),
+        if (sourceType != null &&
+            sourceType.trim().isNotEmpty &&
+            sourceType.trim().toUpperCase() != 'ALL')
+          'source_type': sourceType.trim(),
+        if (dateFrom != null && dateFrom.trim().isNotEmpty)
+          'date_from': dateFrom.trim(),
+        if (dateTo != null && dateTo.trim().isNotEmpty)
+          'date_to': dateTo.trim(),
+        if (search != null && search.trim().isNotEmpty) 'search': search.trim(),
+        'only_anomaly': onlyAnomaly,
+      };
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/odo-history/export-excel'),
+            headers: headers,
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 60));
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+        String filename =
+            'Lich_Su_ODO_Dinh_Muc_${DateTime.now().millisecondsSinceEpoch}.xlsx';
+        final cd = res.headers['content-disposition'] ?? '';
+        final match = RegExp(r'filename="?([^";]+)"?').firstMatch(cd);
+        if (match != null && (match.group(1) ?? '').trim().isNotEmpty) {
+          filename = match.group(1)!.trim();
+        }
+        return {
+          'ok': true,
+          'bytes': Uint8List.fromList(res.bodyBytes),
+          'filename': filename,
+        };
+      }
+      String message = 'Không xuất được file Excel ODO (${res.statusCode})';
+      if (res.bodyBytes.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+          if (decoded is Map && decoded['detail'] != null) {
+            message = decoded['detail'].toString();
+          }
+        } catch (_) {}
+      }
+      return {'ok': false, 'message': message};
+    } catch (e) {
+      return {
+        'ok': false,
+        'message': 'Không thể kết nối API xuất Excel ODO: $e',
+      };
+    }
+  }
+
+  /// T7: Yêu cầu AI đọc lại chỉ số ODO từ ảnh đồng hồ Taplo của một bản ghi lịch sử ODO
+  /// (hoặc áp dụng nhanh chỉ số Km AI đã đọc làm Km xác nhận) và lưu đồng bộ vào DB.
+  static Future<Map<String, dynamic>> reocrOdoHistoryRecord({
+    int? historyId,
+    required String sourceType,
+    int? sourceId,
+    required String plateNumber,
+    String? photoUrl,
+    String? orderCode,
+    String? recordedAt,
+    String? recordedBy,
+    String? note,
+    String? extraPhotoUrl,
+    double? litersFilled,
+    bool overwriteConfirmed = false,
+    double? applyOdoKm,
+  }) async {
+    try {
+      final payload = <String, dynamic>{
+        'history_id': ?historyId,
+        'source_type': sourceType.trim(),
+        'source_id': ?sourceId,
+        'plate_number': plateNumber.trim(),
+        if (photoUrl != null && photoUrl.trim().isNotEmpty)
+          'photo_url': photoUrl.trim(),
+        if (orderCode != null && orderCode.trim().isNotEmpty)
+          'order_code': orderCode.trim(),
+        if (recordedAt != null && recordedAt.trim().isNotEmpty)
+          'recorded_at': recordedAt.trim(),
+        if (recordedBy != null && recordedBy.trim().isNotEmpty)
+          'recorded_by': recordedBy.trim(),
+        if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+        if (extraPhotoUrl != null && extraPhotoUrl.trim().isNotEmpty)
+          'extra_photo_url': extraPhotoUrl.trim(),
+        if (litersFilled != null && litersFilled > 0)
+          'liters_filled': litersFilled,
+        'overwrite_confirmed': overwriteConfirmed,
+        if (applyOdoKm != null && applyOdoKm > 0) 'apply_odo_km': applyOdoKm,
+      };
+      final timeout = (applyOdoKm != null && applyOdoKm > 0)
+          ? const Duration(seconds: 25)
+          : const Duration(seconds: 110);
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/odo-history/ai-reocr'),
+            headers: await _headers(),
+            body: jsonEncode(payload),
+          )
+          .timeout(timeout);
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {'ok': true, ...Map<String, dynamic>.from(decoded)};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'ok': false,
+        'message':
+            detail?.toString() ??
+            'Không thể chạy AI đọc lại chỉ số ODO (${res.statusCode})',
+      };
+    } catch (e) {
+      return {
+        'ok': false,
+        'message': 'Lỗi kết nối API AI đọc lại ODO: $e',
+      };
     }
   }
 

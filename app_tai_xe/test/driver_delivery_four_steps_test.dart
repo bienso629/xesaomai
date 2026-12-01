@@ -166,11 +166,12 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(find.text('CHỜ XÁC NHẬN'), findsOneWidget);
+      expect(find.text('ĐÃ HOÀN THÀNH'), findsOneWidget);
       for (int i = 1; i <= 4; i++) {
         expect(find.byKey(ValueKey('driver_delivery_step_$i')), findsNothing);
       }
       expect(find.textContaining('Đã hoàn thành đủ 4/4 bước'), findsOneWidget);
+      expect(find.textContaining('trạng thái Hoàn thành'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
     },
