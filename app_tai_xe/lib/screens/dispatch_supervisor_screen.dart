@@ -23,6 +23,7 @@ import '../widgets/inline_autocomplete_field.dart';
 import '../widgets/assign_order_approve_dialog.dart';
 import '../widgets/driver_activity_history_dialog.dart';
 import '../widgets/order_attachments_section.dart';
+import '../widgets/blinking_fuel_history_button.dart';
 import '../widgets/virtualized_load_more_table.dart';
 import '../models/reminder_model.dart';
 import '../models/breakdown_model.dart';
@@ -217,6 +218,13 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     // Hồ sơ cá nhân thì tải lại danh sách Tài khoản cho khớp.
     if (widget.activeTab == 3 && !_isLoading) {
       _syncUsersIfAvatarChanged();
+    }
+    // Khi chuyển sang tab Đội xe & Phương tiện -> làm mới danh sách đề xuất đổ dầu
+    // ngay lập tức để nút "Lịch sử dầu" nhấp nháy kịp thời với các yêu cầu mới nhất.
+    if (oldWidget.activeTab != widget.activeTab &&
+        widget.activeTab == 2 &&
+        !_isLoading) {
+      _refreshRealtimeReportsSilently();
     }
   }
 
@@ -2825,6 +2833,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         final paginatedVehicles = totalItems == 0
             ? []
             : filteredVehicles.sublist(0, endIndex);
+        final pendingFuelCountByPlate = countPendingFuelRequestsByPlate(
+          _fuelRequests,
+        );
 
         if (widget.onVehicleCountChanged != null) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -3483,46 +3494,30 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                         Row(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
-                                            OutlinedButton.icon(
-                                              style: OutlinedButton.styleFrom(
-                                                foregroundColor:
-                                                    Colors.orange.shade900,
-                                                side: BorderSide(
-                                                  color: Colors.orange.shade300,
-                                                ),
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 8,
-                                                    ),
-                                                minimumSize: const Size(0, 32),
-                                                tapTargetSize:
-                                                    MaterialTapTargetSize
-                                                        .shrinkWrap,
-                                                shape: RoundedRectangleBorder(
-                                                  borderRadius:
-                                                      BorderRadius.circular(4),
-                                                ),
+                                            BlinkingFuelHistoryButton(
+                                              key: ValueKey(
+                                                'fuel_history_btn_$plate',
                                               ),
-                                              icon: const Icon(
-                                                Icons.local_gas_station_outlined,
-                                                size: 14,
-                                              ),
-                                              label: const Text(
-                                                "Lịch sử dầu",
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  fontWeight: FontWeight.bold,
-                                                ),
-                                              ),
-                                              onPressed: () =>
-                                                  FuelRequestHistoryScreen
-                                                      .showModal(
-                                                context,
-                                                initialPlate: plate,
-                                                initialDriverName: driverName,
-                                                onDataMutated:
-                                                    _refreshRealtimeReportsSilently,
-                                              ),
+                                              plateNumber: plate,
+                                              pendingCount:
+                                                  pendingFuelCountByPlate[
+                                                      normalizeFuelPlateKey(
+                                                        plate,
+                                                      )] ??
+                                                  0,
+                                              onPressed: () async {
+                                                await FuelRequestHistoryScreen
+                                                    .showModal(
+                                                  context,
+                                                  initialPlate: plate,
+                                                  initialDriverName: driverName,
+                                                  onDataMutated:
+                                                      _refreshRealtimeReportsSilently,
+                                                );
+                                                if (mounted) {
+                                                  _refreshRealtimeReportsSilently();
+                                                }
+                                              },
                                             ),
                                             const SizedBox(width: 6),
                                             OutlinedButton.icon(

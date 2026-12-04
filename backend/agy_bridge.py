@@ -141,11 +141,15 @@ def _parse_agy_json(stdout_text: str) -> Dict[str, Any]:
         raise ValueError(f"Không phân tích được JSON từ agy CLI: {raw[:400]}")
 
 
+VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+
+
 def _invoke_agy(
     *,
     prompt: str,
     conversation_id: Optional[str],
     model: Optional[str],
+    effort: Optional[str],
     json_schema: Optional[Dict[str, Any]],
     timeout_seconds: int,
 ) -> Dict[str, Any]:
@@ -153,6 +157,9 @@ def _invoke_agy(
         raise FileNotFoundError(f"Không tìm thấy agy CLI tại {AGY_BIN}")
 
     effective_model = (model or DEFAULT_MODEL or "").strip()
+    effective_effort = (effort or "").strip().lower()
+    if effective_effort not in VALID_EFFORTS:
+        effective_effort = ""
     cmd = [
         AGY_BIN,
         "--output-format",
@@ -166,6 +173,8 @@ def _invoke_agy(
     ]
     if effective_model:
         cmd.extend(["--model", effective_model])
+    if effective_effort:
+        cmd.extend(["--effort", effective_effort])
     if conversation_id:
         cmd.extend(["--conversation", conversation_id])
     if json_schema:
@@ -211,6 +220,7 @@ def execute_vehicle_turn(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Thiếu nội dung prompt")
     conversation_id = (payload.get("conversation_id") or "").strip() or None
     model = (payload.get("model") or DEFAULT_MODEL or "").strip() or None
+    effort = (payload.get("effort") or "").strip().lower() or None
     json_schema = payload.get("json_schema")
     if json_schema is not None and not isinstance(json_schema, dict):
         raise ValueError("json_schema phải là JSON object")
@@ -238,6 +248,7 @@ def execute_vehicle_turn(payload: Dict[str, Any]) -> Dict[str, Any]:
                 prompt=final_prompt,
                 conversation_id=conversation_id,
                 model=model,
+                effort=effort,
                 json_schema=json_schema,
                 timeout_seconds=timeout_seconds,
             )
@@ -249,6 +260,7 @@ def execute_vehicle_turn(payload: Dict[str, Any]) -> Dict[str, Any]:
                         prompt=final_prompt,
                         conversation_id=None,
                         model=model,
+                        effort=effort,
                         json_schema=json_schema,
                         timeout_seconds=timeout_seconds,
                     )

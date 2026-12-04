@@ -1,7 +1,9 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import '../config/api_config.dart';
 import '../services/admin_service.dart';
+import '../services/app_state.dart';
 import '../widgets/center_loading_overlay.dart';
 import '../widgets/virtualized_load_more_table.dart';
 
@@ -12,6 +14,14 @@ class FuelRequestHistoryScreen extends StatefulWidget {
   final String? initialDriverName;
   final void Function(int filtered, int total)? onCountChanged;
   final VoidCallback? onDataMutated;
+  final bool? isAdminOverride;
+  final Future<List<dynamic>> Function()? loadRequestsOverride;
+  final Future<List<dynamic>> Function()? loadGasStationsOverride;
+  final Future<Map<String, dynamic>> Function(
+    int requestId,
+    Map<String, dynamic> payload,
+  )?
+  updateRequestOverride;
 
   const FuelRequestHistoryScreen({
     super.key,
@@ -19,6 +29,10 @@ class FuelRequestHistoryScreen extends StatefulWidget {
     this.initialDriverName,
     this.onCountChanged,
     this.onDataMutated,
+    this.isAdminOverride,
+    this.loadRequestsOverride,
+    this.loadGasStationsOverride,
+    this.updateRequestOverride,
   });
 
   static Future<void> showModal(
@@ -169,13 +183,29 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
     return v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
   }
 
+  bool _isAdminUser(BuildContext context) {
+    if (widget.isAdminOverride != null) return widget.isAdminOverride!;
+    try {
+      final state = Provider.of<AppState>(context, listen: false);
+      final username = (state.currentUsername ?? '').trim().toLowerCase();
+      final roles = state.userRoles
+          .map((r) => r.trim().toLowerCase())
+          .toList();
+      return username == 'admin' || roles.contains('admin');
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> _loadRequests() async {
     if (mounted) setState(() => _isLoading = true);
     try {
-      final raw = await AdminService.fetchFuelRequests(
-        plateNumber: _plateScope,
-        limit: 500,
-      );
+      final raw = widget.loadRequestsOverride != null
+          ? await widget.loadRequestsOverride!()
+          : await AdminService.fetchFuelRequests(
+              plateNumber: _plateScope,
+              limit: 500,
+            );
       final list = raw
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
@@ -748,11 +778,38 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                           ),
                           const SizedBox(width: 8),
                         ],
+                        if (_isAdminUser(context)) ...[
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.blue.shade800,
+                              side: BorderSide(color: Colors.blue.shade300),
+                              minimumSize: const Size(0, 36),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            icon: const Icon(Icons.edit, size: 15),
+                            label: const Text(
+                              'Sửa thông tin',
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            onPressed: () async {
+                              final updated = await _showEditDialog(req);
+                              if (updated != null && dialogCtx.mounted) {
+                                setDialogState(() {
+                                  req = updated;
+                                });
+                              }
+                            },
+                          ),
+                          const SizedBox(width: 8),
+                        ],
                         ElevatedButton(
                           style: ElevatedButton.styleFrom(
                             backgroundColor: Colors.blue.shade800,
                             foregroundColor: Colors.white,
                             elevation: 0,
+                            minimumSize: const Size(64, 36),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(4),
                             ),
@@ -770,6 +827,66 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
         );
       },
     );
+  }
+
+  /// Hộp thoại chỉnh sửa thông tin đề xuất đổ dầu (CHỈ dành riêng cho Admin).
+  Future<Map<String, dynamic>?> _showEditDialog(
+    Map<String, dynamic> initialReq,
+  ) async {
+    if (!_isAdminUser(context)) return null;
+    final int? reqId = int.tryParse('${initialReq['id'] ?? ''}');
+    if (reqId == null) return null;
+
+    final result = await showDialog<Map<String, dynamic>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _FuelRequestAdminEditDialog(
+        requestId: reqId,
+        initialReq: initialReq,
+        beforePhotoUrl: _imgUrl('${initialReq['before_taplo_photo_url'] ?? ''}'),
+        afterPhotoUrl: _imgUrl('${initialReq['after_taplo_photo_url'] ?? ''}'),
+        receiptPhotoUrl: _imgUrl(
+          '${initialReq['fuel_receipt_photo_url'] ?? ''}',
+        ),
+        requestedAtLabel: _fmtDateTime(initialReq['requested_at']),
+        photoBoxBuilder: _photoBox,
+        loadGasStations: () async {
+          try {
+            final raw = widget.loadGasStationsOverride != null
+                ? await widget.loadGasStationsOverride!()
+                : await AdminService.fetchGasStations();
+            return raw
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList();
+          } catch (_) {
+            return const [];
+          }
+        },
+        onSubmit: (payload) {
+          if (widget.updateRequestOverride != null) {
+            return widget.updateRequestOverride!(reqId, payload);
+          }
+          return AdminService.updateFuelRequest(reqId, payload: payload);
+        },
+      ),
+    );
+
+    if (result != null && mounted) {
+      await _loadRequests();
+      widget.onDataMutated?.call();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.green.shade700,
+            content: Text(
+              'Đã cập nhật thông tin yêu cầu đổ dầu #$reqId (xe ${result['plate_number'] ?? initialReq['plate_number'] ?? ''}).',
+            ),
+          ),
+        );
+      }
+    }
+    return result;
   }
 
   Widget _stepRow(String label, String time, String note) {
@@ -1254,8 +1371,8 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                       rowHeight: 68,
                       horizontalMargin: 16,
                       columnSpacing: 16,
-                      minTableWidth: 1080,
-                      columnFlexes: const [16, 11, 14, 15, 16, 11, 16, 16],
+                      minTableWidth: 1120,
+                      columnFlexes: const [15, 11, 13, 14, 15, 11, 15, 20],
                       hasMore: hasMore,
                       onLoadMore: () {
                         if (visibleCount < total) {
@@ -1376,6 +1493,35 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                                     onPressed: () => _showDetail(it),
                                     child: const Text('Chi tiết', style: TextStyle(fontSize: 11.5)),
                                   ),
+                                  if (_isAdminUser(context)) ...[
+                                    const SizedBox(width: 6),
+                                    OutlinedButton.icon(
+                                      style: OutlinedButton.styleFrom(
+                                        foregroundColor: Colors.blue.shade800,
+                                        side: BorderSide(
+                                          color: Colors.blue.shade300,
+                                        ),
+                                        minimumSize: const Size(0, 32),
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                        ),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(4),
+                                        ),
+                                      ),
+                                      icon: const Icon(Icons.edit, size: 13.5),
+                                      label: const Text(
+                                        'Sửa',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      onPressed: () => _showEditDialog(it),
+                                    ),
+                                  ],
                                   if (st == 'pending') ...[
                                     const SizedBox(width: 6),
                                     ElevatedButton(
@@ -1421,4 +1567,646 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
       style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: fg),
     ),
   );
+}
+
+class _FuelRequestAdminEditDialog extends StatefulWidget {
+  final int requestId;
+  final Map<String, dynamic> initialReq;
+  final String beforePhotoUrl;
+  final String afterPhotoUrl;
+  final String receiptPhotoUrl;
+  final String requestedAtLabel;
+  final Widget Function(String title, String url) photoBoxBuilder;
+  final Future<List<Map<String, dynamic>>> Function() loadGasStations;
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> payload)
+  onSubmit;
+
+  const _FuelRequestAdminEditDialog({
+    required this.requestId,
+    required this.initialReq,
+    required this.beforePhotoUrl,
+    required this.afterPhotoUrl,
+    required this.receiptPhotoUrl,
+    required this.requestedAtLabel,
+    required this.photoBoxBuilder,
+    required this.loadGasStations,
+    required this.onSubmit,
+  });
+
+  @override
+  State<_FuelRequestAdminEditDialog> createState() =>
+      _FuelRequestAdminEditDialogState();
+}
+
+class _FuelRequestAdminEditDialogState
+    extends State<_FuelRequestAdminEditDialog> {
+  late final TextEditingController _plateCtrl;
+  late final TextEditingController _beforeOdoCtrl;
+  late final TextEditingController _afterOdoCtrl;
+  late final TextEditingController _litersCtrl;
+  late final TextEditingController _requestNoteCtrl;
+  late final TextEditingController _approvedNoteCtrl;
+  late final TextEditingController _completionNoteCtrl;
+  late final TextEditingController _reasonCtrl;
+
+  late String _selectedStatus;
+  int? _selectedStationId;
+  late final String _initialStationName;
+  late final bool _hadAiAnomaly;
+  late bool _clearAiAnomaly;
+  bool _isSaving = false;
+  bool _isLoadingStations = true;
+  String? _formError;
+  List<Map<String, dynamic>> _stations = [];
+
+  static String _numText(dynamic raw) {
+    if (raw == null) return '';
+    final v = raw is num ? raw.toDouble() : double.tryParse(raw.toString());
+    if (v == null) return '';
+    return v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final req = widget.initialReq;
+    _plateCtrl = TextEditingController(
+      text: '${req['plate_number'] ?? ''}'.trim(),
+    );
+    _beforeOdoCtrl = TextEditingController(
+      text: _numText(req['before_odo_km']),
+    );
+    _afterOdoCtrl = TextEditingController(text: _numText(req['after_odo_km']));
+    _litersCtrl = TextEditingController(text: _numText(req['liters_filled']));
+    _requestNoteCtrl = TextEditingController(
+      text: '${req['request_note'] ?? ''}'.trim(),
+    );
+    _approvedNoteCtrl = TextEditingController(
+      text: '${req['approved_note'] ?? ''}'.trim(),
+    );
+    _completionNoteCtrl = TextEditingController(
+      text: '${req['completion_note'] ?? ''}'.trim(),
+    );
+    _reasonCtrl = TextEditingController();
+
+    final rawSt = '${req['status'] ?? 'pending'}'.trim().toLowerCase();
+    _selectedStatus =
+        const ['pending', 'approved', 'completed', 'rejected'].contains(rawSt)
+        ? rawSt
+        : 'pending';
+    _selectedStationId = int.tryParse('${req['gas_station_id'] ?? ''}');
+    _initialStationName =
+        '${req['resolved_gas_station_name'] ?? req['gas_station_name'] ?? ''}'
+            .trim();
+    _hadAiAnomaly = req['ai_anomaly_flag'] == true;
+    _clearAiAnomaly = _hadAiAnomaly;
+
+    _fetchStations();
+  }
+
+  Future<void> _fetchStations() async {
+    final loaded = await widget.loadGasStations();
+    if (!mounted) return;
+    setState(() {
+      _stations = loaded;
+      _isLoadingStations = false;
+      if (_selectedStationId != null &&
+          !_stations.any(
+            (s) => int.tryParse('${s['id'] ?? ''}') == _selectedStationId,
+          )) {
+        _selectedStationId = null;
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _plateCtrl.dispose();
+    _beforeOdoCtrl.dispose();
+    _afterOdoCtrl.dispose();
+    _litersCtrl.dispose();
+    _requestNoteCtrl.dispose();
+    _approvedNoteCtrl.dispose();
+    _completionNoteCtrl.dispose();
+    _reasonCtrl.dispose();
+    super.dispose();
+  }
+
+  double? _parseOptNumber(String raw, String fieldLabel) {
+    final cleaned = raw.trim().replaceAll(',', '.');
+    if (cleaned.isEmpty) return null;
+    final parsed = double.tryParse(cleaned);
+    if (parsed == null || parsed < 0) {
+      throw FormatException('$fieldLabel phải là số không âm hợp lệ.');
+    }
+    return parsed;
+  }
+
+  Future<void> _submitEdit() async {
+    if (_isSaving) return;
+    final plateVal = _plateCtrl.text.trim();
+    if (plateVal.isEmpty) {
+      setState(() => _formError = 'Biển số xe không được để trống.');
+      return;
+    }
+    double? beforeOdo;
+    double? afterOdo;
+    double? liters;
+    try {
+      beforeOdo = _parseOptNumber(_beforeOdoCtrl.text, 'ODO trước khi đổ');
+      afterOdo = _parseOptNumber(_afterOdoCtrl.text, 'ODO sau khi đổ');
+      liters = _parseOptNumber(_litersCtrl.text, 'Số lít dầu');
+    } on FormatException catch (e) {
+      setState(() => _formError = e.message);
+      return;
+    }
+    if (beforeOdo != null &&
+        afterOdo != null &&
+        beforeOdo > 0 &&
+        afterOdo > 0 &&
+        afterOdo < beforeOdo) {
+      setState(
+        () => _formError = 'ODO sau khi đổ không thể nhỏ hơn ODO trước khi đổ.',
+      );
+      return;
+    }
+
+    setState(() {
+      _isSaving = true;
+      _formError = null;
+    });
+
+    final payload = <String, dynamic>{
+      'plate_number': plateVal,
+      'before_odo_km': beforeOdo,
+      'after_odo_km': afterOdo,
+      'liters_filled': liters,
+      'status': _selectedStatus,
+      'request_note': _requestNoteCtrl.text.trim(),
+      'approved_note': _approvedNoteCtrl.text.trim(),
+      'completion_note': _completionNoteCtrl.text.trim(),
+      'gas_station_id': ?_selectedStationId,
+      if (_hadAiAnomaly) 'clear_ai_anomaly': _clearAiAnomaly,
+      if (_reasonCtrl.text.trim().isNotEmpty)
+        'edit_reason': _reasonCtrl.text.trim(),
+    };
+
+    final res = await widget.onSubmit(payload);
+    if (!mounted) return;
+    if (res['success'] == true) {
+      final updated = res['data'] is Map
+          ? Map<String, dynamic>.from(res['data'] as Map)
+          : <String, dynamic>{...widget.initialReq, ...payload};
+      Navigator.pop(context, updated);
+    } else {
+      setState(() {
+        _isSaving = false;
+        _formError = '${res['message'] ?? 'Không thể cập nhật đề xuất đổ dầu.'}';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.of(context).size;
+    final drvName =
+        '${widget.initialReq['resolved_driver_name'] ?? widget.initialReq['driver_name'] ?? '--'}';
+    final hasAnyPhoto =
+        widget.beforePhotoUrl.isNotEmpty ||
+        widget.afterPhotoUrl.isNotEmpty ||
+        widget.receiptPhotoUrl.isNotEmpty;
+
+    return Dialog(
+      backgroundColor: Colors.white,
+      surfaceTintColor: Colors.white,
+      constraints: BoxConstraints(
+        minWidth: 340,
+        maxWidth: math.min(760.0, size.width * 0.94),
+        maxHeight: size.height * 0.92,
+      ),
+      insetPadding: const EdgeInsets.all(16),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 12, 12),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.blue.shade50,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Icon(
+                    Icons.edit_note,
+                    color: Colors.blue.shade800,
+                    size: 20,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              'Chỉnh sửa yêu cầu đổ dầu #${widget.requestId}',
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.bold,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.red.shade50,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: Colors.red.shade200),
+                            ),
+                            child: Text(
+                              'Chỉ Admin',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.red.shade800,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Tài xế: $drvName • Thời gian đề xuất: ${widget.requestedAtLabel}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.grey.shade700,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 20),
+                  tooltip: 'Đóng',
+                  onPressed: _isSaving ? null : () => Navigator.pop(context),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (hasAnyPhoto) ...[
+                    Text(
+                      'Ảnh chứng từ đối chiếu nhanh (bấm vào ảnh để phóng to):',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.blueGrey.shade700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: widget.photoBoxBuilder(
+                            '1. Taplo trước đổ',
+                            widget.beforePhotoUrl,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: widget.photoBoxBuilder(
+                            '2. Taplo sau đổ',
+                            widget.afterPhotoUrl,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: widget.photoBoxBuilder(
+                            '3. Phiếu nhận dầu',
+                            widget.receiptPhotoUrl,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _plateCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Biển số xe *',
+                            hintText: 'VD: 50E-477.23',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          initialValue: _selectedStatus,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Trạng thái đề xuất',
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'pending',
+                              child: Text('Chờ duyệt'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'approved',
+                              child: Text('Đang mở QR'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'completed',
+                              child: Text('Đã hoàn tất'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'rejected',
+                              child: Text('Đã từ chối'),
+                            ),
+                          ],
+                          onChanged: _isSaving
+                              ? null
+                              : (val) {
+                                  if (val != null) {
+                                    setState(() => _selectedStatus = val);
+                                  }
+                                },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Builder(
+                    builder: (context) {
+                      final seenStationIds = <int>{};
+                      final stationItems = <DropdownMenuItem<int?>>[
+                        DropdownMenuItem<int?>(
+                          value: null,
+                          child: Text(
+                            _initialStationName.isNotEmpty
+                                ? 'Giữ nguyên ($_initialStationName)'
+                                : 'Không chọn cây dầu trong danh mục',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ];
+                      for (final s in _stations) {
+                        final sid = int.tryParse('${s['id'] ?? ''}');
+                        if (sid == null || !seenStationIds.add(sid)) continue;
+                        final sname = '${s['name'] ?? '--'}';
+                        stationItems.add(
+                          DropdownMenuItem<int?>(
+                            value: sid,
+                            child: Text(sname, overflow: TextOverflow.ellipsis),
+                          ),
+                        );
+                      }
+                      final effectiveStationId =
+                          (_selectedStationId != null &&
+                              seenStationIds.contains(_selectedStationId))
+                          ? _selectedStationId
+                          : null;
+                      return DropdownButtonFormField<int?>(
+                        key: ValueKey(
+                          'gs_dropdown_${stationItems.length}_$effectiveStationId',
+                        ),
+                        initialValue: effectiveStationId,
+                        isExpanded: true,
+                        decoration: InputDecoration(
+                          labelText: 'Cây dầu',
+                          helperText: _isLoadingStations
+                              ? 'Đang tải danh mục cây dầu...'
+                              : null,
+                        ),
+                        items: stationItems,
+                        onChanged: _isSaving
+                            ? null
+                            : (val) => setState(() => _selectedStationId = val),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _beforeOdoCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true,
+                          ),
+                          decoration: const InputDecoration(
+                            labelText: 'ODO trước khi đổ (km)',
+                            hintText: 'VD: 123456',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          controller: _afterOdoCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true,
+                          ),
+                          decoration: const InputDecoration(
+                            labelText: 'ODO sau khi đổ (km)',
+                            hintText: 'VD: 123789',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          controller: _litersCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(
+                            decimal: true,
+                          ),
+                          decoration: const InputDecoration(
+                            labelText: 'Số lít dầu thực đổ (lít)',
+                            hintText: 'VD: 185.5',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _requestNoteCtrl,
+                    maxLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'Ghi chú đề xuất của tài xế',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _approvedNoteCtrl,
+                          maxLines: 2,
+                          decoration: const InputDecoration(
+                            labelText: 'Ghi chú phê duyệt',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: TextField(
+                          controller: _completionNoteCtrl,
+                          maxLines: 2,
+                          decoration: const InputDecoration(
+                            labelText: 'Ghi chú nghiệm thu',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (_hadAiAnomaly) ...[
+                    const SizedBox(height: 10),
+                    Material(
+                      color: Colors.orange.shade50,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(4),
+                        side: BorderSide(color: Colors.orange.shade200),
+                      ),
+                      child: CheckboxListTile(
+                        value: _clearAiAnomaly,
+                        hoverColor: Colors.transparent,
+                        dense: true,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        title: const Text(
+                          'Xác nhận số liệu đã đối chiếu đúng và gỡ cờ "AI cảnh báo lệch"',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        subtitle:
+                            '${widget.initialReq['ai_anomaly_note'] ?? ''}'
+                                .trim()
+                                .isNotEmpty
+                            ? Text(
+                                'Cảnh báo hiện tại: ${widget.initialReq['ai_anomaly_note']}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: Colors.red.shade800,
+                                ),
+                              )
+                            : null,
+                        onChanged: _isSaving
+                            ? null
+                            : (v) =>
+                                setState(() => _clearAiAnomaly = v ?? true),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _reasonCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Lý do chỉnh sửa (tùy chọn - lưu nhật ký)',
+                      hintText:
+                          'VD: Cập nhật lại đúng số lít và ODO theo ảnh phiếu nhận dầu',
+                    ),
+                  ),
+                  if (_formError != null) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.red.shade200),
+                      ),
+                      child: Text(
+                        _formError!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.red.shade800,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(72, 36),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  onPressed: _isSaving ? null : () => Navigator.pop(context),
+                  child: const Text('Hủy'),
+                ),
+                const SizedBox(width: 10),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.blue.shade800,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    minimumSize: const Size(120, 36),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  icon: _isSaving
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.save_outlined, size: 16),
+                  label: Text(
+                    _isSaving ? 'Đang lưu...' : 'Lưu thay đổi',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  onPressed: _isSaving ? null : _submitEdit,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

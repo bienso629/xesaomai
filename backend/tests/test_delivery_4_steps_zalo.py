@@ -213,7 +213,8 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
         self.assertEqual(resolved_prod["group_name"], "NHÓM KHÁCH THẬT")
         self.assertFalse(resolved_prod.get("is_test_override", False))
 
-    def test_submit_order_attachment_pushes_all_4_steps_to_test_group(self):
+    def test_submit_order_attachment_pushes_only_step4_delivery_slip_to_test_group(self):
+        self.assertEqual(backend_main.ZALO_OA_AUTO_PUSH_STEP_TYPES, ("delivery_slip",))
         driver = {"id": 57, "username": "taixe_test", "full_name": "Kim Vết", "roles": ["driver"]}
         base_order = {
             "id": 888,
@@ -279,15 +280,20 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                  patch.object(backend_main, "log_driver_activity"):
                 backend_main.submit_order_attachment(888, payload, current_user=driver)
 
-            dispatch_mock.assert_called_once()
-            kw = dispatch_mock.call_args.kwargs
-            self.assertEqual(kw["order_id"], 888)
-            self.assertEqual(kw["ptype"], ptype)
-            self.assertEqual(kw["group_id"], "614a90dc56b3bfede6a2")
-            self.assertEqual(kw["group_name"], "TEST GỬI ẢNH")
-            self.assertTrue(kw["image_url"].endswith(saved_rel))
-            self.assertIn(expected_title, kw["message_text"])
-            self.assertIn("Công ty Sonadezi", kw["message_text"])
+            if ptype == "delivery_slip":
+                dispatch_mock.assert_called_once()
+                kw = dispatch_mock.call_args.kwargs
+                self.assertEqual(kw["order_id"], 888)
+                self.assertEqual(kw["ptype"], "delivery_slip")
+                self.assertEqual(kw["group_id"], "614a90dc56b3bfede6a2")
+                self.assertEqual(kw["group_name"], "TEST GỬI ẢNH")
+                self.assertTrue(kw["image_url"].endswith(saved_rel))
+                self.assertEqual(kw["photo_path"], saved_rel)
+                self.assertIn(expected_title, kw["message_text"])
+                self.assertIn("Công ty Sonadezi", kw["message_text"])
+            else:
+                # B1, B2, B3 KHÔNG được tự động gửi lên nhóm Zalo OA
+                dispatch_mock.assert_not_called()
             current_state = next_state
 
         # Ảnh báo hỏng (breakdown) KHÔNG được đẩy sang nhóm Zalo giao hàng
@@ -693,6 +699,344 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
         self.assertIn("SET delivery_slip_photo_url = %s", update_sql)
         self.assertIn("THEN 'completed'", update_sql)
         self.assertIn("Hoàn thành đơn hàng", log_mock.call_args.kwargs.get("action_detail", ""))
+
+    def test_slip_ocr_normalization_and_zalo_formatting(self):
+        import vehicle_ai_module
+
+        # 1. Phiếu cân dạng kg (VD: Nhà máy Vĩnh Tân 1) -> tự quy đổi sang tấn chuẩn
+        vt1_norm = vehicle_ai_module.normalize_slip_ocr_payload(
+            {
+                "readable": True,
+                "document_type": "Phiếu cân",
+                "slip_number": "2026080100169",
+                "slip_date": "01/08/2026",
+                "weigh_in_time": "16:07:38",
+                "weigh_out_time": "16:34:09",
+                "plate_number": "50H88260",
+                "sender_name": "NHA MAY NHIET DIEN BOT VINH TAN 1",
+                "receiver_name": "CONG TY CPTMXM SAO MAI",
+                "product_name": "TRO BAY VTPC1",
+                "tare_weight_kg": 18380,
+                "gross_weight_kg": 52260,
+                "net_weight_kg": 33880,
+                "confidence": 0.96,
+                "summary": "Phiếu cân tro bay VT1 đủ 33,88 tấn",
+            },
+            expected_plate="50H-882.60",
+        )
+        self.assertTrue(vt1_norm["readable"])
+        self.assertEqual(vt1_norm["net_weight_kg"], 33880.0)
+        self.assertEqual(vt1_norm["net_weight_tons"], 33.88)
+        self.assertEqual(vt1_norm["verification_warnings"], [])
+        vt1_text = vehicle_ai_module.format_slip_ocr_for_zalo(vt1_norm)
+        self.assertIn("--- NỘI DUNG PHIẾU CÂN / GIAO HÀNG (AI ĐỌC ĐỐI CHIẾU) ---", vt1_text)
+        self.assertIn("2026080100169", vt1_text)
+        self.assertIn("33,88 tấn (33.880 kg)", vt1_text)
+        self.assertIn("18,38 tấn (18.380 kg)", vt1_text)
+        self.assertIn("52,26 tấn (52.260 kg)", vt1_text)
+
+        # 2. Phiếu xuất kho dạng tấn (VD: INSEE) + cảnh báo khi biển số trên phiếu khác lệnh
+        insee_norm = vehicle_ai_module.normalize_slip_ocr_payload(
+            {
+                "readable": True,
+                "document_type": "Phiếu xuất kho",
+                "slip_number": "0070181",
+                "delivery_order_no": "7201307443",
+                "slip_date": "04/08/2026",
+                "weigh_out_time": "15:47:00",
+                "plate_number": "50H-88260",
+                "trailer_number": "50RM-10642",
+                "sender_name": "Thi Vai",
+                "receiver_name": "CÔNG TY CỔ PHẦN ĐẦU TƯ",
+                "product_name": "Xi Măng INSEE Easy Flow",
+                "tare_weight_tons": 18.4,
+                "gross_weight_tons": 49.34,
+                "net_weight_tons": 30.94,
+                "seal_numbers": "L0826-1,603346,603347",
+                "receiver_signed": True,
+                "receiver_signer_name": "Phong",
+                "confidence": 0.98,
+                "summary": "Phiếu xuất kho INSEE 30,94 tấn",
+            },
+            expected_plate="50H-449.66",
+        )
+        self.assertEqual(insee_norm["net_weight_kg"], 30940.0)
+        self.assertEqual(insee_norm["net_weight_tons"], 30.94)
+        self.assertEqual(len(insee_norm["verification_warnings"]), 1)
+        self.assertIn("khác biển số lệnh", insee_norm["verification_warnings"][0])
+        insee_text = vehicle_ai_module.format_slip_ocr_for_zalo(insee_norm)
+        self.assertIn("0070181 | Mã nhận hàng: 7201307443", insee_text)
+        self.assertIn("30,94 tấn (30.940 kg)", insee_text)
+        self.assertIn("Đã ký nhận (Phong)", insee_text)
+        self.assertIn("Lưu ý đối chiếu:", insee_text)
+
+        # 3. Tự sửa lỗi đơn vị khi AI đưa kg vào ô tấn & đảo gross/tare
+        fixed_norm = vehicle_ai_module.normalize_slip_ocr_payload(
+            {
+                "readable": True,
+                "slip_number": "PC-99",
+                "gross_weight_tons": 18000,
+                "tare_weight_tons": 53080,
+                "net_weight_tons": 35080,
+                "plate_number": "50H-882.60",
+                "product_name": "Tro bay",
+            },
+            expected_plate="50H-882.60",
+        )
+        self.assertEqual(fixed_norm["gross_weight_tons"], 53.08)
+        self.assertEqual(fixed_norm["tare_weight_tons"], 18.0)
+        self.assertEqual(fixed_norm["net_weight_tons"], 35.08)
+        self.assertEqual(fixed_norm["net_weight_kg"], 35080.0)
+
+        # 4. Ảnh mờ không đọc được -> thông báo rõ ràng, lịch sự
+        blur_norm = vehicle_ai_module.normalize_slip_ocr_payload(
+            {"readable": False, "summary": "Ảnh bị nhòe"},
+        )
+        self.assertFalse(blur_norm["readable"])
+        blur_text = vehicle_ai_module.format_slip_ocr_for_zalo(blur_norm)
+        self.assertIn("vui lòng đối chiếu trực tiếp trên ảnh phiếu đính kèm", blur_text)
+
+    def test_delivery_slip_background_worker_runs_ai_ocr_and_pushes_to_test_group(self):
+        fake_ocr_result = {
+            "success": True,
+            "readable": True,
+            "extracted": {
+                "readable": True,
+                "slip_number": "0070181",
+                "plate_number": "50H-449.66",
+                "product_name": "Xi Măng INSEE Easy Flow",
+                "tare_weight_kg": 18400.0,
+                "tare_weight_tons": 18.4,
+                "gross_weight_kg": 49340.0,
+                "gross_weight_tons": 49.34,
+                "net_weight_kg": 30940.0,
+                "net_weight_tons": 30.94,
+                "receiver_signed": True,
+                "receiver_signer_name": "Phong",
+            },
+            "zalo_section": (
+                "--- NỘI DUNG PHIẾU CÂN / GIAO HÀNG (AI ĐỌC ĐỐI CHIẾU) ---\n"
+                "- Số phiếu: 0070181\n"
+                "- Biển số trên phiếu: 50H-449.66\n"
+                "- Khối lượng hàng (Net): 30,94 tấn (30.940 kg)\n"
+                "- Ký nhận khách hàng: Đã ký nhận (Phong)"
+            ),
+            "summary": "Số phiếu 0070181 | KL hàng 30,94 tấn",
+        }
+
+        class _SyncThread:
+            def __init__(self, target, daemon=True):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        with patch.object(backend_main, "_is_zalo_oa_enabled", return_value=True), \
+             patch.object(backend_main.threading, "Thread", _SyncThread), \
+             patch.object(backend_main, "run_order_slip_ocr", return_value=fake_ocr_result) as ocr_mock, \
+             patch.object(backend_main, "_save_order_slip_ocr_result") as save_ocr_mock, \
+             patch.object(
+                 backend_main,
+                 "_zalo_send_group_photo_message",
+                 return_value={"ok": True, "mode": "media"},
+             ) as send_mock, \
+             patch.object(backend_main, "_update_order_zalo_push_result") as upd_mock:
+            backend_main._dispatch_order_step_zalo_background(
+                order_id=901,
+                ptype="delivery_slip",
+                group_id="614a90dc56b3bfede6a2",
+                group_name="TEST GỬI ẢNH",
+                message_text="[CẬP NHẬT GIAO HÀNG - B4. Giao hàng xong]\n- Mã lệnh: SM-901",
+                image_url="https://saomai-api.type.vn/uploads/orders/b4_901.jpg",
+                photo_path="/uploads/orders/b4_901.jpg",
+                plate_number="50H-449.66",
+                order_code="SM-901",
+                actor="Nguyễn Văn A",
+            )
+
+        ocr_mock.assert_called_once()
+        self.assertEqual(ocr_mock.call_args.kwargs["photo_url"], "/uploads/orders/b4_901.jpg")
+        self.assertEqual(ocr_mock.call_args.kwargs["plate_number"], "50H-449.66")
+        save_ocr_mock.assert_called_once_with(901, "delivery_slip", fake_ocr_result)
+        send_mock.assert_called_once()
+        sent_gid, sent_text = send_mock.call_args.args
+        self.assertEqual(sent_gid, "614a90dc56b3bfede6a2")
+        self.assertIn("[CẬP NHẬT GIAO HÀNG - B4. Giao hàng xong]", sent_text)
+        self.assertIn("--- NỘI DUNG PHIẾU CÂN / GIAO HÀNG (AI ĐỌC ĐỐI CHIẾU) ---", sent_text)
+        self.assertIn("30,94 tấn (30.940 kg)", sent_text)
+        self.assertLessEqual(len(sent_text), 2000)
+        self.assertEqual(
+            send_mock.call_args.kwargs["image_url"],
+            "https://saomai-api.type.vn/uploads/orders/b4_901.jpg",
+        )
+        upd_mock.assert_called_once()
+        self.assertEqual(upd_mock.call_args.args[2], "sent")
+
+    def test_delivery_slip_zalo_push_graceful_fallback_when_ai_ocr_fails(self):
+        class _SyncThread:
+            def __init__(self, target, daemon=True):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        base_msg = "[CẬP NHẬT GIAO HÀNG - B4. Giao hàng xong]\n- Mã lệnh: SM-902"
+        with patch.object(backend_main, "_is_zalo_oa_enabled", return_value=True), \
+             patch.object(backend_main.threading, "Thread", _SyncThread), \
+             patch.object(backend_main, "run_order_slip_ocr", side_effect=RuntimeError("AGY timeout")), \
+             patch.object(
+                 backend_main,
+                 "_zalo_send_group_photo_message",
+                 return_value={"ok": True, "mode": "media"},
+             ) as send_mock, \
+             patch.object(backend_main, "_update_order_zalo_push_result") as upd_mock:
+            backend_main._dispatch_order_step_zalo_background(
+                order_id=902,
+                ptype="delivery_slip",
+                group_id="614a90dc56b3bfede6a2",
+                group_name="TEST GỬI ẢNH",
+                message_text=base_msg,
+                image_url="https://saomai-api.type.vn/uploads/orders/b4_902.jpg",
+                photo_path="/uploads/orders/b4_902.jpg",
+                plate_number="50H-449.66",
+                order_code="SM-902",
+                actor="Nguyễn Văn B",
+            )
+
+        # AI OCR lỗi vẫn phải gửi tin nhắn + ảnh chứng từ gốc bình thường lên nhóm Zalo
+        send_mock.assert_called_once()
+        self.assertEqual(send_mock.call_args.args[0], "614a90dc56b3bfede6a2")
+        self.assertEqual(send_mock.call_args.args[1], base_msg)
+        upd_mock.assert_called_once()
+        self.assertEqual(upd_mock.call_args.args[2], "sent")
+
+    def test_b1_taplo_step_does_not_invoke_slip_ocr(self):
+        class _SyncThread:
+            def __init__(self, target, daemon=True):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        with patch.object(backend_main, "_is_zalo_oa_enabled", return_value=True), \
+             patch.object(backend_main.threading, "Thread", _SyncThread), \
+             patch.object(backend_main, "run_order_slip_ocr") as ocr_mock, \
+             patch.object(
+                 backend_main,
+                 "_zalo_send_group_photo_message",
+                 return_value={"ok": True, "mode": "media"},
+             ) as send_mock, \
+             patch.object(backend_main, "_update_order_zalo_push_result"):
+            backend_main._dispatch_order_step_zalo_background(
+                order_id=903,
+                ptype="pump_slip_before",
+                group_id="614a90dc56b3bfede6a2",
+                group_name="TEST GỬI ẢNH",
+                message_text="[CẬP NHẬT GIAO HÀNG - B1. Vào nhà máy]",
+                image_url="https://saomai-api.type.vn/uploads/orders/b1_903.jpg",
+                photo_path="/uploads/orders/b1_903.jpg",
+                plate_number="50H-449.66",
+            )
+
+        ocr_mock.assert_not_called()
+        send_mock.assert_called_once()
+
+    def test_zalo_resend_delivery_slip_reuses_cached_ocr(self):
+        staff = {"username": "admin", "full_name": "Quản trị", "roles": ["admin"]}
+        cached_ocr = {
+            "readable": True,
+            "document_type": "Phiếu giao hàng",
+            "slip_number": "SM-555",
+            "plate_number": "50H-882.60",
+            "product_name": "Tro bay Vĩnh Tân",
+            "net_weight_kg": 33880.0,
+            "net_weight_tons": 33.88,
+            "receiver_signed": True,
+            "receiver_signer_name": "Trần Văn Sơn",
+        }
+        ord_row = {
+            "id": 904,
+            "order_code": "SM-904",
+            "assigned_vehicle_plate": "50H-882.60",
+            "driver_name": "Lê Văn Tùng",
+            "product_name": "Tro bay",
+            "delivery_slip_photo_url": "/uploads/orders/b4_904.jpg",
+            "delivery_slip_time": datetime(2026, 12, 2, 7, 30, tzinfo=timezone.utc),
+            "delivery_slip_note": "Đã giao đủ",
+            "delivery_slip_ocr_json": cached_ocr,
+        }
+        cur = MagicMock()
+        cur.fetchone.return_value = ord_row
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+
+        with patch.object(backend_main, "_is_zalo_oa_enabled", return_value=True), \
+             patch.object(backend_main, "get_db", return_value=conn), \
+             patch.object(
+                 backend_main,
+                 "_resolve_order_zalo_group",
+                 return_value={
+                     "group_id": "614a90dc56b3bfede6a2",
+                     "group_name": "TEST GỬI ẢNH",
+                     "customer_name": "DIC Phú Mỹ",
+                 },
+             ), \
+             patch.object(backend_main, "run_order_slip_ocr") as ocr_mock, \
+             patch.object(
+                 backend_main,
+                 "_zalo_send_group_photo_message",
+                 return_value={"ok": True, "mode": "media"},
+             ) as send_mock, \
+             patch.object(backend_main, "_update_order_zalo_push_result"):
+            resp = backend_main.resend_order_step_to_zalo(
+                904,
+                backend_main.OrderZaloResendRequest(photo_type="delivery_slip"),
+                current_user=staff,
+            )
+
+        self.assertTrue(resp["success"])
+        self.assertTrue(resp["slip_ocr_included"])
+        ocr_mock.assert_not_called()
+        sent_text = send_mock.call_args.args[1]
+        self.assertIn("SM-555", sent_text)
+        self.assertIn("33,88 tấn (33.880 kg)", sent_text)
+        self.assertIn("Đã ký nhận (Trần Văn Sơn)", sent_text)
+
+    def test_weigh_slip_save_ocr_backfills_code_and_tonnage_and_kg_display(self):
+        cur = MagicMock()
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+
+        ocr_res = {
+            "success": True,
+            "readable": True,
+            "summary": "Số phiếu 2026080100169 | KL hàng 33,88 tấn",
+            "extracted": {
+                "readable": True,
+                "slip_number": "2026080100169",
+                "net_weight_kg": 33880.0,
+                "net_weight_tons": 33.88,
+            },
+        }
+        with patch.object(backend_main, "get_db", return_value=conn):
+            backend_main._save_order_slip_ocr_result(905, "weigh_slip", ocr_res)
+
+        sql, params = cur.execute.call_args.args
+        self.assertIn("SET weigh_slip_ocr_json = %s::jsonb", sql)
+        self.assertIn("weigh_slip_code = COALESCE", sql)
+        self.assertIn("weigh_slip_tonnage = COALESCE", sql)
+        self.assertEqual(params[2], "2026080100169")
+        self.assertEqual(params[3], 33.88)
+        conn.commit.assert_called_once()
+
+        # Kiểm tra định dạng khi tài xế gõ nhầm kg (35340) vào ô tấn của B2
+        msg_kg = backend_main._format_order_step_zalo_message(
+            {"id": 696, "order_code": "00037", "assigned_vehicle_plate": "50H-914.39"},
+            "weigh_slip",
+            "Tài xế A",
+            tonnage=35340.0,
+        )
+        self.assertIn("35.34 tấn (35.340 kg)", msg_kg)
 
 
 if __name__ == "__main__":

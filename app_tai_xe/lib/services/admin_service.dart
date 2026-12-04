@@ -1075,6 +1075,38 @@ class AdminService {
     }
   }
 
+  /// Chỉnh sửa thông tin đề xuất đổ dầu khi có sai lệch (CHỈ dành riêng cho Quản trị viên admin)
+  static Future<Map<String, dynamic>> updateFuelRequest(
+    int requestId, {
+    required Map<String, dynamic> payload,
+  }) async {
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/fuel-requests/$requestId'),
+            headers: await _headers(),
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 12));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200) {
+        return {'success': true, 'data': decoded};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message':
+            detail?.toString() ??
+            'Không thể cập nhật đề xuất đổ dầu (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối API: $e'};
+    }
+  }
+
   // ============ YÊU CẦU BÁO NGHỈ TÀI XẾ (CHỜ ĐIỀU PHỐI / QUẢN LÝ DUYỆT) ============
 
   /// Lấy danh sách yêu cầu Báo nghỉ (Điều phối / Quản lý xem tất cả; Tài xế xem của mình)

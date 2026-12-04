@@ -35,6 +35,8 @@ from vehicle_ai_module import (
     register_vehicle_ai_routes,
     resolve_or_run_verified_taplo_odo,
     run_taplo_photo_ocr,
+    run_order_slip_ocr,
+    format_slip_ocr_for_zalo,
 )
 from odo_history_module import (
     ensure_odo_history_tables,
@@ -531,7 +533,8 @@ def get_current_user(token: str = Depends(oauth2_scheme)):
 
 def require_admin(current_user: dict = Depends(get_current_user)):
     # Chỉ tài khoản admin tối cao mới có quyền thực hiện
-    if current_user["username"] != "admin" and "admin" not in current_user.get("roles", []):
+    user_roles = [str(r).strip().lower() for r in current_user.get("roles", [])]
+    if str(current_user.get("username") or "").strip().lower() != "admin" and "admin" not in user_roles:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Chỉ Quản trị viên (admin) tối cao mới có quyền thực hiện thao tác này"
@@ -741,15 +744,19 @@ ORDER_ATTACHMENT_DDL = [
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_tonnage DOUBLE PRECISION",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_code VARCHAR(100)",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_ocr_json JSONB",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS weigh_slip_ocr_summary TEXT",
     # B3. Đến công trình (Đồng hồ taplo)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_url TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_note TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS arrival_photo_odo_km DOUBLE PRECISION",
-    # B4. Giao hàng xong (Biên bản giao hàng)
+    # B4. Giao hàng xong (Biên bản giao hàng / Phiếu cân bước cuối)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_photo_url TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_note TEXT",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_ocr_json JSONB",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_ocr_summary TEXT",
     # Báo hỏng xe
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS has_breakdown BOOLEAN DEFAULT FALSE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS breakdown_status VARCHAR(30)",
@@ -4444,7 +4451,11 @@ def _format_order_step_zalo_message(
         if tonnage is not None:
             try:
                 t_val = float(tonnage)
-                if t_val > 0:
+                if t_val >= 500:
+                    tons_conv = round(t_val / 1000.0, 3)
+                    kg_str = f"{int(round(t_val)):,}".replace(",", ".")
+                    lines.append(f"- Khối lượng phiếu cân: {tons_conv:g} tấn ({kg_str} kg)")
+                elif t_val > 0:
                     lines.append(f"- Khối lượng phiếu cân: {t_val:g} tấn")
             except Exception:
                 pass
@@ -4576,6 +4587,145 @@ def _update_order_zalo_push_result(
             conn.close()
 
 
+ORDER_SLIP_OCR_STEP_TYPES = ("weigh_slip", "delivery_slip")
+
+
+def _save_order_slip_ocr_result(
+    order_id: int,
+    ptype: str,
+    ocr_result: dict,
+) -> None:
+    if ptype not in ORDER_SLIP_OCR_STEP_TYPES:
+        return
+    extracted = ocr_result.get("extracted")
+    if not isinstance(extracted, dict):
+        return
+    summary_txt = str(ocr_result.get("summary") or "").strip()[:500]
+    conn = None
+    cur = None
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        if ptype == "weigh_slip":
+            ai_slip_code = (extracted.get("slip_number") or "").strip()[:100] or None
+            ai_net_tons = extracted.get("net_weight_tons") if extracted.get("readable") else None
+            cur.execute(
+                """UPDATE orders
+                   SET weigh_slip_ocr_json = %s::jsonb,
+                       weigh_slip_ocr_summary = %s,
+                       weigh_slip_code = COALESCE(NULLIF(TRIM(COALESCE(weigh_slip_code, '')), ''), %s),
+                       weigh_slip_tonnage = COALESCE(NULLIF(weigh_slip_tonnage, 0), %s),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s""",
+                (
+                    json.dumps(extracted, ensure_ascii=False),
+                    summary_txt or None,
+                    ai_slip_code,
+                    ai_net_tons,
+                    order_id,
+                ),
+            )
+        else:
+            cur.execute(
+                f"""UPDATE orders
+                    SET {ptype}_ocr_json = %s::jsonb,
+                        {ptype}_ocr_summary = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s""",
+                (
+                    json.dumps(extracted, ensure_ascii=False),
+                    summary_txt or None,
+                    order_id,
+                ),
+            )
+        conn.commit()
+    except Exception as e:
+        print(f"[order_slip_ocr] Không lưu được kết quả OCR {ptype} đơn #{order_id}: {e}")
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+def _compose_zalo_message_with_ocr(base_message: str, ocr_section: str) -> str:
+    clean_base = (base_message or "").strip()
+    clean_ocr = (ocr_section or "").strip()
+    if not clean_ocr:
+        return clean_base[:2000]
+    combined = f"{clean_base}\n{clean_ocr}" if clean_base else clean_ocr
+    if len(combined) <= 2000:
+        return combined
+    # Bảo toàn tối đa nội dung gốc + phần OCR không vượt giới hạn 2000 ký tự của Zalo OA
+    allowed_ocr = max(120, 2000 - len(clean_base) - 4)
+    return f"{clean_base}\n{clean_ocr[:allowed_ocr].rstrip()}..."[:2000]
+
+
+def _enrich_order_zalo_message_with_slip_ocr(
+    *,
+    order_id: int,
+    ptype: str,
+    base_message: str,
+    photo_path: Optional[str],
+    plate_number: Optional[str] = None,
+    order_code: Optional[str] = None,
+    actor: Optional[str] = None,
+    existing_ocr_json: Optional[dict] = None,
+) -> tuple[str, Optional[dict]]:
+    """
+    Chạy AI Vision OCR đọc ảnh Phiếu cân / Biên bản giao hàng (B2 & B4)
+    rồi nối nội dung trích xuất vào tin nhắn Zalo gửi nhóm cho khách hàng đối chiếu.
+    Luôn fallback an toàn về base_message nếu AI lỗi để không cản trở gửi ảnh.
+    """
+    if ptype not in ORDER_SLIP_OCR_STEP_TYPES:
+        return base_message, None
+
+    # Tái sử dụng kết quả OCR đã lưu nếu có (dùng khi bấm Gửi lại Zalo)
+    if isinstance(existing_ocr_json, dict) and existing_ocr_json.get("readable"):
+        cached_section = format_slip_ocr_for_zalo(existing_ocr_json)
+        if cached_section:
+            return _compose_zalo_message_with_ocr(base_message, cached_section), existing_ocr_json
+
+    if not (photo_path or "").strip():
+        return base_message, None
+
+    meta = DELIVERY_STEP_META.get(ptype) or {}
+    step_label = f"{meta.get('title', ptype)} ({meta.get('doc_label', 'Phiếu cân')})"
+    try:
+        ocr_res = run_order_slip_ocr(
+            get_db=get_db,
+            upload_dir=UPLOAD_DIR,
+            photo_url=photo_path,
+            plate_number=plate_number,
+            order_code=order_code,
+            step_label=step_label,
+            triggered_by=actor or "Hệ thống tự động",
+        )
+        if ocr_res.get("success"):
+            _save_order_slip_ocr_result(order_id, ptype, ocr_res)
+            zalo_section = (ocr_res.get("zalo_section") or "").strip()
+            if zalo_section:
+                print(
+                    f"[order_slip_ocr] Đã đọc AI OCR {ptype} đơn #{order_id} "
+                    f"(readable={ocr_res.get('readable')}, summary={ocr_res.get('summary')})"
+                )
+                return _compose_zalo_message_with_ocr(base_message, zalo_section), ocr_res.get("extracted")
+        else:
+            print(
+                f"[order_slip_ocr] AI OCR {ptype} đơn #{order_id} không thành công: "
+                f"{ocr_res.get('message')}"
+            )
+    except Exception as ocr_err:
+        print(f"[order_slip_ocr] Lỗi ngoại lệ khi AI OCR {ptype} đơn #{order_id}: {ocr_err}")
+
+    return base_message, None
+
+
 def _dispatch_order_step_zalo_background(
     *,
     order_id: int,
@@ -4584,6 +4734,10 @@ def _dispatch_order_step_zalo_background(
     group_name: str,
     message_text: str,
     image_url: str,
+    photo_path: Optional[str] = None,
+    plate_number: Optional[str] = None,
+    order_code: Optional[str] = None,
+    actor: Optional[str] = None,
 ) -> None:
     if not ZALO_OA_ORDER_PUSH_ENABLED or not _is_zalo_oa_enabled():
         _update_order_zalo_push_result(
@@ -4596,7 +4750,18 @@ def _dispatch_order_step_zalo_background(
 
     def _worker():
         try:
-            result = _zalo_send_group_photo_message(group_id, message_text, image_url=image_url)
+            final_message_text = message_text
+            if ptype in ORDER_SLIP_OCR_STEP_TYPES and (photo_path or "").strip():
+                final_message_text, _ = _enrich_order_zalo_message_with_slip_ocr(
+                    order_id=order_id,
+                    ptype=ptype,
+                    base_message=message_text,
+                    photo_path=photo_path,
+                    plate_number=plate_number,
+                    order_code=order_code,
+                    actor=actor,
+                )
+            result = _zalo_send_group_photo_message(group_id, final_message_text, image_url=image_url)
             if result.get("ok"):
                 _update_order_zalo_push_result(
                     order_id,
@@ -4751,10 +4916,12 @@ class OrderZaloResendRequest(BaseModel):
     photo_type: str
 
 
-# Bật tính năng gửi chứng từ 4 bước đơn hàng lên nhóm Zalo OA.
-# Chế độ TEST: khi ZALO_OA_ORDER_TEST_GROUP_ID khác rỗng, toàn bộ 4 bước giao hàng
-# luôn định tuyến về nhóm test (KHÔNG gửi sang nhóm khách hàng thực tế).
+# Bật tính năng gửi chứng từ bước cuối (B4. Giao hàng xong / Phiếu giao) lên nhóm Zalo OA.
+# Các bước B1, B2, B3 chỉ lưu chứng từ nội bộ, KHÔNG tự động gửi lên nhóm Zalo OA.
+# Chế độ TEST: khi ZALO_OA_ORDER_TEST_GROUP_ID khác rỗng, bước B4 luôn định tuyến về
+# nhóm test "TEST GỬI ẢNH" (KHÔNG gửi sang nhóm khách hàng thực tế).
 ZALO_OA_ORDER_PUSH_ENABLED = True
+ZALO_OA_AUTO_PUSH_STEP_TYPES = ("delivery_slip",)
 ZALO_OA_ORDER_TEST_GROUP_ID = os.getenv(
     "ZALO_OA_ORDER_TEST_GROUP_ID",
     "614a90dc56b3bfede6a2",
@@ -4812,10 +4979,11 @@ def resend_order_step_to_zalo(
             )
         odo_val = ord_row.get(meta["odo_col"]) if meta.get("odo_col") else None
         note_val = ord_row.get(meta["note_col"]) if meta.get("note_col") else None
+        driver_disp = ord_row.get("driver_name") or current_user.get("full_name") or "Tài xế"
         msg_text = _format_order_step_zalo_message(
             ord_row,
             ptype,
-            ord_row.get("driver_name") or current_user.get("full_name") or "Tài xế",
+            driver_disp,
             customer_name=zalo_info.get("customer_name") or "",
             product_name=ord_row.get("product_name") or "",
             odo_km=odo_val,
@@ -4824,10 +4992,30 @@ def resend_order_step_to_zalo(
             note=note_val,
             event_time=ord_row.get(meta["time_col"]),
         )
+        existing_ocr_json = (
+            ord_row.get(f"{ptype}_ocr_json")
+            if ptype in ORDER_SLIP_OCR_STEP_TYPES
+            else None
+        )
+        ord_plate = (ord_row.get("assigned_vehicle_plate") or "").strip()
+        ord_code_val = (ord_row.get("order_code") or f"#{order_id}").strip()
         public_img = _build_public_upload_url(photo_url)
     finally:
         cur.close()
         conn.close()
+
+    ocr_extracted = None
+    if ptype in ORDER_SLIP_OCR_STEP_TYPES:
+        msg_text, ocr_extracted = _enrich_order_zalo_message_with_slip_ocr(
+            order_id=order_id,
+            ptype=ptype,
+            base_message=msg_text,
+            photo_path=photo_url,
+            plate_number=ord_plate,
+            order_code=ord_code_val,
+            actor=current_user.get("full_name") or current_user.get("username") or "Điều phối",
+            existing_ocr_json=existing_ocr_json if isinstance(existing_ocr_json, dict) else None,
+        )
 
     try:
         res = _zalo_send_group_photo_message(group_id, msg_text, image_url=public_img)
@@ -4852,6 +5040,8 @@ def resend_order_step_to_zalo(
         "group_name": zalo_info.get("group_name") or "",
         "mode": res.get("mode"),
         "warning": res.get("warning"),
+        "slip_ocr_included": bool(ocr_extracted is not None),
+        "slip_ocr": ocr_extracted,
     }
 
 
@@ -5832,6 +6022,7 @@ def create_rest_request(
         conn.close()
 
 
+
 @app.post("/api/v1/rest-requests/{request_id}/review")
 def review_rest_request(
     request_id: int,
@@ -5978,6 +6169,7 @@ def review_rest_request(
         conn.close()
 
 
+
 @app.post("/api/v1/rest-requests/{request_id}/cancel")
 def cancel_rest_request(
     request_id: int,
@@ -6041,6 +6233,7 @@ def cancel_rest_request(
     finally:
         cur.close()
         conn.close()
+
 
 
 # ----------------- DỊCH VỤ GPS BÌNH ANH -----------------
@@ -8039,6 +8232,21 @@ class FuelRequestComplete(BaseModel):
     gps_lng: Optional[float] = None
 
 
+class FuelRequestAdminUpdate(BaseModel):
+    plate_number: Optional[str] = None
+    gas_station_id: Optional[int] = None
+    gas_station_name: Optional[str] = None
+    before_odo_km: Optional[float] = None
+    after_odo_km: Optional[float] = None
+    liters_filled: Optional[float] = None
+    status: Optional[str] = None
+    request_note: Optional[str] = None
+    approved_note: Optional[str] = None
+    completion_note: Optional[str] = None
+    clear_ai_anomaly: Optional[bool] = None
+    edit_reason: Optional[str] = None
+
+
 def _resolve_qr_for_vehicle_and_station(cur, plate_number: str, gas_station_id: Optional[int] = None):
     norm = _normalize_plate(plate_number)
     if gas_station_id is not None:
@@ -8534,6 +8742,7 @@ def create_fuel_request(
         conn.close()
 
 
+
 @app.post("/api/v1/fuel-requests/{request_id}/review")
 def review_fuel_request(
     request_id: int,
@@ -8667,6 +8876,7 @@ def review_fuel_request(
     finally:
         cur.close()
         conn.close()
+
 
 
 @app.post("/api/v1/fuel-requests/{request_id}/complete")
@@ -8860,6 +9070,274 @@ def complete_fuel_request(
             request_id=request_id,
             stage="after",
         )
+        return result
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+VALID_FUEL_REQUEST_STATUSES = ("pending", "approved", "completed", "rejected")
+
+
+@app.put("/api/v1/fuel-requests/{request_id}")
+@app.patch("/api/v1/fuel-requests/{request_id}")
+def admin_update_fuel_request(
+    request_id: int,
+    body: FuelRequestAdminUpdate,
+    current_user: dict = Depends(require_admin),
+):
+    """Chỉ Quản trị viên (admin) mới được phép chỉnh sửa thông tin đề xuất đổ dầu khi có sai lệch."""
+    fields_set = set(getattr(body, "model_fields_set", set()) or set())
+    if not fields_set:
+        raise HTTPException(status_code=400, detail="Không có trường dữ liệu nào cần cập nhật.")
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM fuel_requests WHERE id = %s", (request_id,))
+        existing = cur.fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Không tìm thấy đề xuất đổ dầu")
+
+        updates: List[str] = []
+        params: List[Any] = []
+        changes_desc: List[str] = []
+
+        def _fmt_val(v: Any) -> str:
+            if v is None or v == "":
+                return "--"
+            if isinstance(v, float):
+                return f"{v:g}"
+            return str(v)
+
+        new_plate = existing.get("plate_number")
+        if "plate_number" in fields_set:
+            cleaned_plate = _clean(body.plate_number)
+            if not cleaned_plate:
+                raise HTTPException(status_code=400, detail="Biển số xe không được để trống.")
+            if cleaned_plate != existing.get("plate_number"):
+                updates.append("plate_number = %s")
+                params.append(cleaned_plate)
+                changes_desc.append(f"Biển số: {_fmt_val(existing.get('plate_number'))} -> {cleaned_plate}")
+            new_plate = cleaned_plate
+
+        new_station_id = existing.get("gas_station_id")
+        if "gas_station_id" in fields_set:
+            if body.gas_station_id is not None:
+                cur.execute(
+                    "SELECT id, name FROM gas_stations WHERE id = %s LIMIT 1",
+                    (body.gas_station_id,),
+                )
+                gs_row = cur.fetchone()
+                if not gs_row:
+                    raise HTTPException(status_code=404, detail="Không tìm thấy cây dầu đã chọn.")
+                new_station_id = gs_row["id"]
+                resolved_gs_name = gs_row["name"]
+                updates.append("gas_station_id = %s")
+                params.append(new_station_id)
+                updates.append("gas_station_name = %s")
+                params.append(resolved_gs_name)
+                if new_station_id != existing.get("gas_station_id") or resolved_gs_name != existing.get("gas_station_name"):
+                    changes_desc.append(
+                        f"Cây dầu: {_fmt_val(existing.get('gas_station_name'))} -> {resolved_gs_name}"
+                    )
+            else:
+                updates.append("gas_station_id = NULL")
+                new_station_id = None
+                if "gas_station_name" not in fields_set:
+                    updates.append("gas_station_name = NULL")
+        elif "gas_station_name" in fields_set:
+            cleaned_gs = _clean(body.gas_station_name)
+            if cleaned_gs != existing.get("gas_station_name"):
+                updates.append("gas_station_name = %s")
+                params.append(cleaned_gs)
+                changes_desc.append(
+                    f"Cây dầu: {_fmt_val(existing.get('gas_station_name'))} -> {_fmt_val(cleaned_gs)}"
+                )
+
+        new_before_odo = existing.get("before_odo_km")
+        if "before_odo_km" in fields_set:
+            if body.before_odo_km is not None:
+                val = float(body.before_odo_km)
+                if val < 0:
+                    raise HTTPException(status_code=400, detail="Chỉ số ODO trước đổ không hợp lệ (không được âm).")
+                new_before_odo = val if val > 0 else None
+            else:
+                new_before_odo = None
+            if new_before_odo != existing.get("before_odo_km"):
+                updates.append("before_odo_km = %s")
+                params.append(new_before_odo)
+                changes_desc.append(
+                    f"ODO trước: {_fmt_val(existing.get('before_odo_km'))} -> {_fmt_val(new_before_odo)} km"
+                )
+
+        new_after_odo = existing.get("after_odo_km")
+        if "after_odo_km" in fields_set:
+            if body.after_odo_km is not None:
+                val = float(body.after_odo_km)
+                if val < 0:
+                    raise HTTPException(status_code=400, detail="Chỉ số ODO sau đổ không hợp lệ (không được âm).")
+                new_after_odo = val if val > 0 else None
+            else:
+                new_after_odo = None
+            if new_after_odo != existing.get("after_odo_km"):
+                updates.append("after_odo_km = %s")
+                params.append(new_after_odo)
+                changes_desc.append(
+                    f"ODO sau: {_fmt_val(existing.get('after_odo_km'))} -> {_fmt_val(new_after_odo)} km"
+                )
+
+        if (
+            new_before_odo is not None
+            and new_after_odo is not None
+            and float(new_before_odo) > 0
+            and float(new_after_odo) > 0
+            and float(new_after_odo) < float(new_before_odo)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Chỉ số ODO sau đổ ({float(new_after_odo):g} km) không thể nhỏ hơn ODO trước đổ ({float(new_before_odo):g} km).",
+            )
+
+        new_liters = existing.get("liters_filled")
+        if "liters_filled" in fields_set:
+            if body.liters_filled is not None:
+                val = float(body.liters_filled)
+                if val < 0:
+                    raise HTTPException(status_code=400, detail="Số lít dầu không hợp lệ (không được âm).")
+                new_liters = val
+            else:
+                new_liters = None
+            if new_liters != existing.get("liters_filled"):
+                updates.append("liters_filled = %s")
+                params.append(new_liters)
+                changes_desc.append(
+                    f"Số lít: {_fmt_val(existing.get('liters_filled'))} -> {_fmt_val(new_liters)} lít"
+                )
+
+        new_status = (existing.get("status") or "pending").strip().lower()
+        actor_name = current_user.get("full_name") or current_user.get("username") or "admin"
+        if "status" in fields_set and body.status is not None:
+            st_norm = body.status.strip().lower()
+            if st_norm not in VALID_FUEL_REQUEST_STATUSES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Trạng thái không hợp lệ. Chỉ chấp nhận: {', '.join(VALID_FUEL_REQUEST_STATUSES)}.",
+                )
+            if st_norm != new_status:
+                updates.append("status = %s")
+                params.append(st_norm)
+                changes_desc.append(f"Trạng thái: {new_status} -> {st_norm}")
+                if st_norm == "approved" and existing.get("approved_at") is None:
+                    updates.append("approved_at = CURRENT_TIMESTAMP")
+                    updates.append("approved_by_id = COALESCE(approved_by_id, %s)")
+                    params.append(current_user.get("id"))
+                    updates.append("approved_by_name = COALESCE(approved_by_name, %s)")
+                    params.append(actor_name)
+                if st_norm == "completed" and existing.get("completed_at") is None:
+                    updates.append("completed_at = CURRENT_TIMESTAMP")
+                new_status = st_norm
+
+        for note_col in ("request_note", "approved_note", "completion_note"):
+            if note_col in fields_set:
+                cleaned_note = _clean(getattr(body, note_col))
+                if cleaned_note != existing.get(note_col):
+                    updates.append(f"{note_col} = %s")
+                    params.append(cleaned_note)
+                    changes_desc.append(f"Cập nhật {note_col}")
+
+        cleared_anomaly = False
+        if "clear_ai_anomaly" in fields_set and body.clear_ai_anomaly is not None:
+            if body.clear_ai_anomaly:
+                updates.append("ai_anomaly_flag = FALSE")
+                updates.append("ai_anomaly_note = NULL")
+                cleared_anomaly = True
+                if existing.get("ai_anomaly_flag"):
+                    changes_desc.append("Gỡ cờ cảnh báo lệch AI")
+            else:
+                updates.append("ai_anomaly_flag = TRUE")
+
+        if updates:
+            updates.append("updated_at = CURRENT_TIMESTAMP")
+            params.append(request_id)
+            cur.execute(
+                f"UPDATE fuel_requests SET {', '.join(updates)} WHERE id = %s",
+                tuple(params),
+            )
+
+            # Đồng bộ số ODO & số lít sang bảng lịch sử ODO để báo cáo T7 luôn nhất quán
+            try:
+                if (
+                    "before_odo_km" in fields_set
+                    or "plate_number" in fields_set
+                    or cleared_anomaly
+                ) and new_before_odo is not None and float(new_before_odo) > 0:
+                    cur.execute(
+                        """UPDATE vehicle_odo_history
+                           SET plate_number = %s,
+                               odo_km = %s,
+                               anomaly_flag = CASE WHEN %s THEN FALSE ELSE anomaly_flag END,
+                               anomaly_note = CASE WHEN %s THEN NULL ELSE anomaly_note END
+                           WHERE source_type = 'fuel_before' AND source_id = %s""",
+                        (new_plate, float(new_before_odo), cleared_anomaly, cleared_anomaly, request_id),
+                    )
+                if (
+                    "after_odo_km" in fields_set
+                    or "liters_filled" in fields_set
+                    or "plate_number" in fields_set
+                    or cleared_anomaly
+                ):
+                    cur.execute(
+                        """UPDATE vehicle_odo_history
+                           SET plate_number = %s,
+                               odo_km = COALESCE(%s, odo_km),
+                               liters_filled = %s,
+                               anomaly_flag = CASE WHEN %s THEN FALSE ELSE anomaly_flag END,
+                               anomaly_note = CASE WHEN %s THEN NULL ELSE anomaly_note END
+                           WHERE source_type = 'fuel_after' AND source_id = %s""",
+                        (
+                            new_plate,
+                            float(new_after_odo) if new_after_odo is not None and float(new_after_odo) > 0 else None,
+                            new_liters,
+                            cleared_anomaly,
+                            cleared_anomaly,
+                            request_id,
+                        ),
+                    )
+            except Exception as sync_err:
+                print(f"[fuel_admin_edit] Không đồng bộ được vehicle_odo_history cho #{request_id}: {sync_err}")
+
+            reason_txt = _clean(body.edit_reason)
+            detail_parts = [f"Admin {actor_name} chỉnh sửa đề xuất đổ dầu #{request_id} (xe {new_plate})"]
+            if changes_desc:
+                detail_parts.append("; ".join(changes_desc))
+            if reason_txt:
+                detail_parts.append(f"Lý do: {reason_txt}")
+            try:
+                log_driver_activity(
+                    cur,
+                    user_id=current_user.get("id"),
+                    username=current_user.get("username"),
+                    full_name=actor_name,
+                    role_code="admin",
+                    action="ADMIN_SUA_DO_DAU",
+                    action_detail=" | ".join(detail_parts),
+                    plate=new_plate,
+                )
+            except Exception:
+                pass
+
+            conn.commit()
+
+        rows = _fetch_fuel_requests(cur, request_id=request_id, include_qr_for_manager=True)
+        result = rows[0] if rows else {"id": request_id, "plate_number": new_plate, "status": new_status}
+        _emit_event("fuel_request_updated", result)
         return result
     except HTTPException:
         conn.rollback()
@@ -10525,6 +11003,8 @@ def submit_order_attachment(
                     weigh_slip_time = CURRENT_TIMESTAMP,
                     weigh_slip_tonnage = COALESCE(%s, weigh_slip_tonnage),
                     weigh_slip_code = COALESCE(%s, weigh_slip_code),
+                    weigh_slip_ocr_json = NULL,
+                    weigh_slip_ocr_summary = NULL,
                     {gps_sql}
                     status = CASE WHEN status IN ('waiting', 'assigned') THEN 'in_progress' ELSE status END,
                     updated_at = CURRENT_TIMESTAMP
@@ -10556,6 +11036,8 @@ def submit_order_attachment(
                 SET delivery_slip_photo_url = %s,
                     delivery_slip_time = CURRENT_TIMESTAMP,
                     delivery_slip_note = COALESCE(%s, delivery_slip_note),
+                    delivery_slip_ocr_json = NULL,
+                    delivery_slip_ocr_summary = NULL,
                     {gps_sql}
                     status = CASE WHEN status <> 'cancelled' THEN 'completed' ELSE status END,
                     updated_at = CURRENT_TIMESTAMP
@@ -10624,9 +11106,9 @@ def submit_order_attachment(
                 note=DELIVERY_STEP_META[ptype]["title"],
             )
 
-        # Chuẩn bị thông tin đẩy tự động ảnh chứng từ 4 bước giao hàng lên nhóm Zalo OA
+        # Chỉ tự động đẩy lên nhóm Zalo OA khi tài xế chụp B4. Giao hàng xong (Phiếu giao)
         zalo_push_job: Optional[dict] = None
-        if ptype in DELIVERY_STEP_SEQUENCE and ZALO_OA_ORDER_PUSH_ENABLED:
+        if ptype in ZALO_OA_AUTO_PUSH_STEP_TYPES and ZALO_OA_ORDER_PUSH_ENABLED:
             try:
                 target_ord = updated or existing
                 zalo_info = _resolve_order_zalo_group(cur, target_ord)
@@ -10686,6 +11168,10 @@ def submit_order_attachment(
                         "group_name": target_gname,
                         "message_text": msg_text,
                         "image_url": _build_public_upload_url(saved_path),
+                        "photo_path": saved_path,
+                        "plate_number": veh_plate,
+                        "order_code": ord_code,
+                        "actor": actor,
                     }
                 else:
                     cur.execute(

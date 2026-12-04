@@ -19,6 +19,8 @@ from pydantic import BaseModel
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = BASE_DIR / ".agy_bridge_token"
 DEFAULT_AI_MODEL = os.getenv("AGY_DEFAULT_MODEL", "").strip()
+SLIP_OCR_AI_MODEL = os.getenv("AGY_SLIP_OCR_MODEL", "gemini-4-hydrogen-low").strip()
+SLIP_OCR_AI_EFFORT = os.getenv("AGY_SLIP_OCR_EFFORT", "low").strip()
 MAX_TURNS_BEFORE_ROTATE = int(os.getenv("AGY_MAX_TURNS_BEFORE_ROTATE", "40"))
 
 _bridge_cache_lock = threading.Lock()
@@ -148,6 +150,49 @@ TAPLO_OCR_SCHEMA: Dict[str, Any] = {
     ],
 }
 
+WEIGH_SLIP_OCR_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "readable": {"type": "boolean"},
+        "document_type": {"type": ["string", "null"]},
+        "slip_number": {"type": ["string", "null"]},
+        "delivery_order_no": {"type": ["string", "null"]},
+        "slip_date": {"type": ["string", "null"]},
+        "weigh_in_time": {"type": ["string", "null"]},
+        "weigh_out_time": {"type": ["string", "null"]},
+        "plate_number": {"type": ["string", "null"]},
+        "trailer_number": {"type": ["string", "null"]},
+        "sender_name": {"type": ["string", "null"]},
+        "receiver_name": {"type": ["string", "null"]},
+        "delivery_address": {"type": ["string", "null"]},
+        "product_name": {"type": ["string", "null"]},
+        "gross_weight_kg": {"type": ["number", "null"]},
+        "tare_weight_kg": {"type": ["number", "null"]},
+        "net_weight_kg": {"type": ["number", "null"]},
+        "gross_weight_tons": {"type": ["number", "null"]},
+        "tare_weight_tons": {"type": ["number", "null"]},
+        "net_weight_tons": {"type": ["number", "null"]},
+        "bag_count": {"type": ["number", "null"]},
+        "seal_numbers": {"type": ["string", "null"]},
+        "driver_name": {"type": ["string", "null"]},
+        "receiver_signed": {"type": ["boolean", "null"]},
+        "receiver_signer_name": {"type": ["string", "null"]},
+        "note": {"type": ["string", "null"]},
+        "confidence": {"type": ["number", "null"]},
+        "summary": {"type": "string"},
+    },
+    "required": [
+        "readable",
+        "slip_number",
+        "plate_number",
+        "product_name",
+        "net_weight_kg",
+        "net_weight_tons",
+        "confidence",
+        "summary",
+    ],
+}
+
 
 def _normalize_plate(plate: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", (plate or "").upper())
@@ -235,6 +280,7 @@ def _call_bridge(
     prompt: str,
     conversation_id: Optional[str] = None,
     model: Optional[str] = None,
+    effort: Optional[str] = None,
     json_schema: Optional[Dict[str, Any]] = None,
     images: Optional[List[Dict[str, Any]]] = None,
     timeout_seconds: int = 90,
@@ -249,18 +295,21 @@ def _call_bridge(
     token = _get_bridge_token()
     if not token:
         raise RuntimeError("Thiếu token xác thực agy_bridge (.agy_bridge_token)")
+    payload_body: Dict[str, Any] = {
+        "plate_number": plate_number,
+        "conversation_id": conversation_id,
+        "prompt": prompt,
+        "model": (model or DEFAULT_AI_MODEL or "").strip() or None,
+        "json_schema": json_schema,
+        "images": images or [],
+        "timeout_seconds": timeout_seconds,
+    }
+    if (effort or "").strip():
+        payload_body["effort"] = (effort or "").strip().lower()
     resp = requests.post(
         f"{bridge_url}/chat",
         headers={"X-Bridge-Token": token, "Content-Type": "application/json"},
-        json={
-            "plate_number": plate_number,
-            "conversation_id": conversation_id,
-            "prompt": prompt,
-            "model": (model or DEFAULT_AI_MODEL or "").strip() or None,
-            "json_schema": json_schema,
-            "images": images or [],
-            "timeout_seconds": timeout_seconds,
-        },
+        json=payload_body,
         timeout=timeout_seconds + 20,
     )
     if resp.status_code != 200:
@@ -1141,6 +1190,473 @@ def resolve_or_run_verified_taplo_odo(
         "success": False,
         "readable": False,
         "message": f"{err_reason} Vui lòng chụp lại ảnh Đồng hồ Taplo rõ nét hơn.",
+    }
+
+
+def _clean_opt_str(val: Any, max_len: int = 240) -> Optional[str]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = re.sub(r"\s+", " ", str(val)).strip()
+    if not s or s.lower() in ("null", "none", "n/a", "na", "--", "-"):
+        return None
+    return s[:max_len]
+
+
+def _normalize_weight_pair(
+    kg_raw: Any,
+    tons_raw: Any,
+) -> tuple[Optional[float], Optional[float]]:
+    """Chuẩn hóa đồng bộ cặp (kg, tấn) cho cân xe tải chở xi măng / tro bay (thường 1 - 150 tấn)."""
+    kg_val = _to_float_or_none(kg_raw)
+    ton_val = _to_float_or_none(tons_raw)
+    if kg_val is not None and kg_val <= 0:
+        kg_val = None
+    if ton_val is not None and ton_val <= 0:
+        ton_val = None
+
+    # Nếu AI nhầm đưa số kg (>= 500) vào ô tấn -> đổi về kg
+    if ton_val is not None and ton_val >= 500:
+        if kg_val is None:
+            kg_val = ton_val
+        ton_val = round(ton_val / 1000.0, 3)
+
+    # Nếu AI nhầm đưa số tấn (< 200) vào ô kg trong khi chưa có ô tấn
+    if kg_val is not None and kg_val < 200:
+        if ton_val is None:
+            ton_val = round(kg_val, 3)
+            kg_val = round(ton_val * 1000.0, 1)
+        elif abs(kg_val - ton_val) < 0.05:
+            kg_val = round(ton_val * 1000.0, 1)
+
+    if kg_val is not None and ton_val is None:
+        ton_val = round(kg_val / 1000.0, 3)
+    elif ton_val is not None and kg_val is None:
+        kg_val = round(ton_val * 1000.0, 1)
+    elif kg_val is not None and ton_val is not None:
+        # Nếu 2 giá trị khớp gần đúng trong sai số làm tròn -> ưu tiên độ chính xác từ kg gốc
+        if abs((kg_val / 1000.0) - ton_val) <= 0.05:
+            ton_val = round(kg_val / 1000.0, 3)
+
+    if kg_val is not None:
+        kg_val = round(kg_val, 1)
+    if ton_val is not None:
+        ton_val = round(ton_val, 3)
+    return kg_val, ton_val
+
+
+def _fmt_vn_tons(val: float) -> str:
+    txt = f"{val:.3f}".rstrip("0").rstrip(".")
+    return txt.replace(".", ",")
+
+
+def _fmt_vn_kg(val: float) -> str:
+    if abs(val - round(val)) < 0.05:
+        return f"{int(round(val)):,}".replace(",", ".")
+    whole = int(val)
+    frac = f"{val - whole:.1f}"[2:]
+    return f"{whole:,}".replace(",", ".") + "," + frac
+
+
+def _fmt_weight_display(kg_val: Optional[float], ton_val: Optional[float]) -> Optional[str]:
+    if ton_val is not None and kg_val is not None:
+        return f"{_fmt_vn_tons(ton_val)} tấn ({_fmt_vn_kg(kg_val)} kg)"
+    if ton_val is not None:
+        return f"{_fmt_vn_tons(ton_val)} tấn"
+    if kg_val is not None:
+        return f"{_fmt_vn_kg(kg_val)} kg"
+    return None
+
+
+def _plates_match(ocr_plate: Optional[str], ocr_trailer: Optional[str], expected_plate: Optional[str]) -> bool:
+    exp = _normalize_plate(expected_plate or "")
+    if len(exp) < 5:
+        return True
+    candidates: List[str] = []
+    for raw in (ocr_plate, ocr_trailer):
+        if not raw:
+            continue
+        norm_full = _normalize_plate(raw)
+        if norm_full:
+            candidates.append(norm_full)
+        for part in re.split(r"[/,;|\s]+", raw):
+            npart = _normalize_plate(part)
+            if npart:
+                candidates.append(npart)
+    if not candidates:
+        return True
+    exp_digits = re.sub(r"[^0-9]", "", exp)
+    for cand in candidates:
+        if cand == exp or exp in cand or cand in exp:
+            return True
+        cand_digits = re.sub(r"[^0-9]", "", cand)
+        if len(exp_digits) >= 5 and len(cand_digits) >= 5 and cand_digits[-5:] == exp_digits[-5:]:
+            return True
+    return False
+
+
+_SLIP_DOC_TYPE_VI_MAP = {
+    "weigh_slip": "Phiếu cân",
+    "weighing_slip": "Phiếu cân",
+    "weight_ticket": "Phiếu cân",
+    "bill": "Phiếu cân",
+    "delivery_slip": "Phiếu giao hàng",
+    "delivery_note": "Phiếu giao hàng",
+    "despatch_docket": "Phiếu xuất kho",
+    "dispatch_docket": "Phiếu xuất kho",
+}
+
+
+def _normalize_doc_type_vi(raw: Any) -> Optional[str]:
+    val = _clean_opt_str(raw, 120)
+    if not val:
+        return None
+    key = re.sub(r"[\s-]+", "_", val.strip().lower())
+    return _SLIP_DOC_TYPE_VI_MAP.get(key, val)
+
+
+def normalize_slip_ocr_payload(
+    parsed: Dict[str, Any],
+    *,
+    expected_plate: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Chuẩn hóa dữ liệu JSON AI đọc từ ảnh Phiếu cân / Biên bản giao hàng."""
+    src = parsed if isinstance(parsed, dict) else {}
+
+    gross_kg, gross_tons = _normalize_weight_pair(src.get("gross_weight_kg"), src.get("gross_weight_tons"))
+    tare_kg, tare_tons = _normalize_weight_pair(src.get("tare_weight_kg"), src.get("tare_weight_tons"))
+    net_kg, net_tons = _normalize_weight_pair(src.get("net_weight_kg"), src.get("net_weight_tons"))
+
+    # Nếu phiếu ghi đủ Cân tổng và Cân bì nhưng bỏ trống Cân hàng (Net) -> tự tính
+    if net_kg is None and gross_kg is not None and tare_kg is not None and gross_kg > tare_kg:
+        net_kg = round(gross_kg - tare_kg, 1)
+        net_tons = round(net_kg / 1000.0, 3)
+
+    # Nếu AI lỡ đảo ngược gross < tare (nhầm cân vào / cân ra) -> tự sắp lại
+    if gross_kg is not None and tare_kg is not None and tare_kg > gross_kg:
+        gross_kg, tare_kg = tare_kg, gross_kg
+        gross_tons, tare_tons = tare_tons, gross_tons
+
+    bag_count_raw = _to_float_or_none(src.get("bag_count"))
+    bag_count: Optional[int] = None
+    if bag_count_raw is not None and bag_count_raw > 0:
+        bag_count = int(round(bag_count_raw))
+
+    receiver_signed_raw = src.get("receiver_signed")
+    receiver_signed: Optional[bool] = (
+        bool(receiver_signed_raw) if isinstance(receiver_signed_raw, bool) else None
+    )
+
+    cleaned: Dict[str, Any] = {
+        "document_type": _normalize_doc_type_vi(src.get("document_type")),
+        "slip_number": _clean_opt_str(src.get("slip_number"), 100),
+        "delivery_order_no": _clean_opt_str(src.get("delivery_order_no"), 100),
+        "slip_date": _clean_opt_str(src.get("slip_date"), 60),
+        "weigh_in_time": _clean_opt_str(src.get("weigh_in_time"), 60),
+        "weigh_out_time": _clean_opt_str(src.get("weigh_out_time"), 60),
+        "plate_number": _clean_opt_str(src.get("plate_number"), 60),
+        "trailer_number": _clean_opt_str(src.get("trailer_number"), 60),
+        "sender_name": _clean_opt_str(src.get("sender_name"), 180),
+        "receiver_name": _clean_opt_str(src.get("receiver_name"), 180),
+        "delivery_address": _clean_opt_str(src.get("delivery_address"), 220),
+        "product_name": _clean_opt_str(src.get("product_name"), 180),
+        "gross_weight_kg": gross_kg,
+        "tare_weight_kg": tare_kg,
+        "net_weight_kg": net_kg,
+        "gross_weight_tons": gross_tons,
+        "tare_weight_tons": tare_tons,
+        "net_weight_tons": net_tons,
+        "bag_count": bag_count,
+        "seal_numbers": _clean_opt_str(src.get("seal_numbers"), 200),
+        "driver_name": _clean_opt_str(src.get("driver_name"), 120),
+        "receiver_signed": receiver_signed,
+        "receiver_signer_name": _clean_opt_str(src.get("receiver_signer_name"), 120),
+        "note": _clean_opt_str(src.get("note"), 240),
+        "confidence": _to_float_or_none(src.get("confidence")),
+        "summary": _clean_opt_str(src.get("summary"), 320) or "",
+    }
+
+    has_meaningful_data = any(
+        cleaned.get(k) is not None
+        for k in (
+            "slip_number",
+            "delivery_order_no",
+            "net_weight_kg",
+            "gross_weight_kg",
+            "tare_weight_kg",
+            "plate_number",
+            "product_name",
+            "receiver_name",
+            "sender_name",
+        )
+    )
+    readable_flag = bool(src.get("readable")) if "readable" in src else has_meaningful_data
+    cleaned["readable"] = bool(readable_flag and has_meaningful_data)
+
+    warnings: List[str] = []
+    if cleaned["readable"]:
+        if expected_plate and cleaned.get("plate_number"):
+            if not _plates_match(cleaned.get("plate_number"), cleaned.get("trailer_number"), expected_plate):
+                warnings.append(
+                    f"Biển số trên phiếu ({cleaned['plate_number']}) khác biển số lệnh ({expected_plate})"
+                )
+        if gross_kg is not None and tare_kg is not None and net_kg is not None:
+            diff_kg = abs((gross_kg - tare_kg) - net_kg)
+            if diff_kg > 50:
+                warnings.append(
+                    f"Kiểm tra phép cân: Tổng - Bì = {_fmt_vn_kg(gross_kg - tare_kg)} kg, chênh {_fmt_vn_kg(diff_kg)} kg so với Net ({_fmt_vn_kg(net_kg)} kg)"
+                )
+    cleaned["verification_warnings"] = warnings
+    return cleaned
+
+
+def format_slip_ocr_for_zalo(
+    extracted: Dict[str, Any],
+    *,
+    max_length: int = 1100,
+) -> str:
+    """Định dạng nội dung Phiếu cân / Giao hàng do AI trích xuất để gửi nhóm Zalo cho khách hàng đối chiếu."""
+    if not isinstance(extracted, dict):
+        return ""
+
+    header = "--- NỘI DUNG PHIẾU CÂN / GIAO HÀNG (AI ĐỌC ĐỐI CHIẾU) ---"
+    if not extracted.get("readable"):
+        return (
+            f"{header}\n"
+            "- Trạng thái đọc tự động: Ảnh chưa đủ rõ để trích xuất đầy đủ số liệu, "
+            "vui lòng đối chiếu trực tiếp trên ảnh phiếu đính kèm."
+        )
+
+    lines: List[str] = [header]
+    if extracted.get("document_type"):
+        lines.append(f"- Loại phiếu: {extracted['document_type']}")
+
+    slip_no = extracted.get("slip_number")
+    do_no = extracted.get("delivery_order_no")
+    if slip_no and do_no and slip_no != do_no:
+        lines.append(f"- Số phiếu: {slip_no} | Mã nhận hàng: {do_no}")
+    elif slip_no:
+        lines.append(f"- Số phiếu: {slip_no}")
+    elif do_no:
+        lines.append(f"- Mã nhận hàng: {do_no}")
+
+    time_parts: List[str] = []
+    slip_date = extracted.get("slip_date")
+    w_in = extracted.get("weigh_in_time")
+    w_out = extracted.get("weigh_out_time")
+    has_date_in_times = any(
+        t and re.search(r"\d{2,4}[-/]\d{1,2}[-/]\d{2,4}", t)
+        for t in (w_in, w_out)
+    )
+    if slip_date and not has_date_in_times:
+        time_parts.append(slip_date)
+    if w_in and w_out and w_in != w_out:
+        time_parts.append(f"Vào {w_in} - Ra {w_out}")
+    elif w_out:
+        time_parts.append(w_out)
+    elif w_in:
+        time_parts.append(w_in)
+    elif slip_date and not time_parts:
+        time_parts.append(slip_date)
+    if time_parts:
+        lines.append(f"- Ngày / Giờ phiếu: {' | '.join(time_parts)}")
+
+    plate_disp = extracted.get("plate_number")
+    trailer_disp = extracted.get("trailer_number")
+    if plate_disp and trailer_disp and _normalize_plate(trailer_disp) not in _normalize_plate(plate_disp):
+        lines.append(f"- Biển số trên phiếu: {plate_disp} / Mooc: {trailer_disp}")
+    elif plate_disp:
+        lines.append(f"- Biển số trên phiếu: {plate_disp}")
+
+    if extracted.get("sender_name"):
+        lines.append(f"- Nơi xuất: {extracted['sender_name']}")
+    if extracted.get("receiver_name"):
+        lines.append(f"- Đơn vị nhận: {extracted['receiver_name']}")
+    if extracted.get("delivery_address"):
+        lines.append(f"- Địa chỉ giao: {extracted['delivery_address']}")
+    if extracted.get("product_name"):
+        lines.append(f"- Hàng hóa trên phiếu: {extracted['product_name']}")
+
+    tare_txt = _fmt_weight_display(extracted.get("tare_weight_kg"), extracted.get("tare_weight_tons"))
+    gross_txt = _fmt_weight_display(extracted.get("gross_weight_kg"), extracted.get("gross_weight_tons"))
+    net_txt = _fmt_weight_display(extracted.get("net_weight_kg"), extracted.get("net_weight_tons"))
+    if tare_txt:
+        lines.append(f"- Cân vào (Bì/Tare): {tare_txt}")
+    if gross_txt:
+        lines.append(f"- Cân ra (Tổng/Gross): {gross_txt}")
+    if net_txt:
+        lines.append(f"- Khối lượng hàng (Net): {net_txt}")
+
+    if extracted.get("bag_count"):
+        lines.append(f"- Số bao: {extracted['bag_count']} bao")
+    if extracted.get("seal_numbers"):
+        lines.append(f"- Số niêm / Seal: {extracted['seal_numbers']}")
+    if extracted.get("driver_name"):
+        lines.append(f"- Tài xế trên phiếu: {extracted['driver_name']}")
+
+    signed = extracted.get("receiver_signed")
+    signer_name = extracted.get("receiver_signer_name")
+    if signed is True:
+        lines.append(
+            f"- Ký nhận khách hàng: Đã ký nhận ({signer_name})"
+            if signer_name
+            else "- Ký nhận khách hàng: Đã có chữ ký xác nhận"
+        )
+    elif signer_name:
+        lines.append(f"- Người ký nhận: {signer_name}")
+    elif signed is False:
+        lines.append("- Ký nhận khách hàng: Chưa thấy chữ ký xác nhận")
+
+    if extracted.get("note"):
+        lines.append(f"- Ghi chú phiếu: {extracted['note']}")
+
+    warnings = extracted.get("verification_warnings") or []
+    for w in warnings:
+        lines.append(f"- Lưu ý đối chiếu: {w}")
+
+    out = "\n".join(lines).strip()
+    if len(out) > max_length:
+        out = out[: max_length - 3].rstrip() + "..."
+    return out
+
+
+def run_order_slip_ocr(
+    *,
+    get_db: Optional[Callable],
+    upload_dir: str,
+    photo_url: str,
+    plate_number: Optional[str] = None,
+    order_code: Optional[str] = None,
+    step_label: Optional[str] = None,
+    triggered_by: str = "Hệ thống tự động",
+    timeout_seconds: int = 90,
+) -> Dict[str, Any]:
+    """
+    Dùng Vision AI (AGY CLI Bridge) đọc trực tiếp ảnh Phiếu cân / Phiếu xuất kho / Biên bản giao hàng
+    và trả về dữ liệu chuẩn hóa + đoạn nội dung định sẵn để gửi nhóm Zalo khách hàng đối chiếu.
+    """
+    plate = (plate_number or "").strip() or "UNKNOWN"
+    step_txt = (step_label or "").strip() or "Phiếu cân / Giao hàng"
+    norm_photo_url = _normalize_upload_ref(photo_url)
+
+    image_entry = _read_upload_image_b64(
+        photo_url,
+        upload_dir,
+        f"Ảnh {step_txt}",
+        os.path.basename((norm_photo_url or "weigh_slip.jpg").split("?", 1)[0]) or "weigh_slip.jpg",
+    )
+    if not image_entry:
+        return {
+            "success": False,
+            "readable": False,
+            "message": "Không tìm thấy tệp ảnh phiếu cân / giao hàng trên máy chủ để AI đọc.",
+        }
+
+    prompt = (
+        "Bạn là chuyên viên kiểm soát chứng từ vận tải xi măng / vật liệu xây dựng. "
+        "Hãy đọc CHÍNH XÁC toàn bộ thông tin thực tế hiển thị trên ảnh chụp Phiếu cân / Phiếu xuất kho / Phiếu giao hàng đính kèm.\n"
+        "Quy tắc bắt buộc:\n"
+        "1) Ảnh có thể bị xoay ngang 90 độ, xoay ngược 180 độ, viết tay (Phiếu giao hàng Sao Mai), in kim mờ, hoặc song ngữ Việt - Anh - Trung (Phiếu cân Nhà máy Vĩnh Tân 1, Phiếu xuất kho INSEE, phiếu cân điện tử công trình). Hãy tự điều chỉnh góc nhìn để đọc chính xác từng dòng.\n"
+        "2) TUYỆT ĐỐI chỉ trích xuất những gì nhìn thấy thực tế trên ảnh, KHÔNG suy đoán hay tự bịa số liệu. Trường nào không có trên ảnh thì trả null.\n"
+        "3) Phân biệt chính xác đơn vị khối lượng:\n"
+        "   - Nếu phiếu ghi bằng kg (ví dụ: Gross 52260 kg, Tare 18380 kg, Net 33880 kg, hoặc viết tay 33,880 kg / 35.080 kg) thì điền vào gross_weight_kg / tare_weight_kg / net_weight_kg (số thuần tính bằng kg, ví dụ 33880) và quy đổi chia 1000 sang gross_weight_tons / tare_weight_tons / net_weight_tons (ví dụ 33.88).\n"
+        "   - Nếu phiếu ghi bằng Tấn (ví dụ: Cân vào 18.4, Cân ra 49.34, Số lượng 30.94 tấn) thì điền vào *_weight_tons (ví dụ 30.94) và nhân 1000 sang *_weight_kg (ví dụ 30940).\n"
+        "   - Chú ý trên phiếu giao hàng viết tay chỉ ghi 1 dòng 'Khối lượng' thì đó là khối lượng hàng thực giao (net_weight_kg / net_weight_tons).\n"
+        "4) Trích xuất đầy đủ các trường nếu có trên phiếu: document_type (tên loại phiếu, vd Phiếu cân / Phiếu xuất kho / Phiếu giao hàng), slip_number (Số phiếu / NO), delivery_order_no (Mã số nhận hàng / DO), slip_date (Ngày trên phiếu), weigh_in_time (Giờ cân vào/bì), weigh_out_time (Giờ cân ra/tổng hoặc giờ xuất), plate_number (Biển số xe đầu kéo), trailer_number (Số rơ-moóc nếu có), sender_name (Nơi xuất hàng / Nhà máy), receiver_name (Đơn vị nhận hàng / Khách hàng / Công trình), delivery_address (Địa chỉ giao hàng), product_name (Tên hàng hóa / loại vật tư), bag_count (Số bao nếu là hàng bao), seal_numbers (Số niêm / Seal), driver_name (Tên tài xế), receiver_signed (true nếu thấy chữ ký bên nhận hàng / thủ kho, false nếu mục ký nhận còn trống, null nếu không có mục ký), receiver_signer_name (tên người ký nhận nếu đọc được), note (ghi chú đáng chú ý khác trên phiếu).\n"
+        "5) Nếu ảnh quá mờ, bị cắt mất thông tin hoặc không phải ảnh phiếu cân / phiếu giao hàng thì đặt readable=false và giải thích ngắn gọn trong summary.\n"
+        "Trả về JSON đúng theo schema đã khai báo."
+    )
+
+    try:
+        # Dùng phiên sạch riêng (conversation_id=None) + model nhẹ (gemini-4-hydrogen-low, effort=low)
+        # để tránh nhiễu số liệu từ chuyến trước và giữ tốc độ đọc nhanh (~10-25 giây).
+        bridge_plate_key = f"{plate}_SLIP"
+        bridge_res = _call_bridge(
+            plate_number=bridge_plate_key,
+            prompt=prompt,
+            conversation_id=None,
+            model=SLIP_OCR_AI_MODEL or DEFAULT_AI_MODEL or None,
+            effort=SLIP_OCR_AI_EFFORT or None,
+            json_schema=WEIGH_SLIP_OCR_SCHEMA,
+            images=[image_entry],
+            timeout_seconds=timeout_seconds,
+        )
+    except Exception as e:
+        return {
+            "success": False,
+            "readable": False,
+            "message": f"Không gọi được dịch vụ AI đọc phiếu cân: {e}",
+        }
+
+    parsed = bridge_res.get("structured_output")
+    if not isinstance(parsed, dict):
+        try:
+            parsed = json.loads(bridge_res.get("response") or "{}")
+        except Exception:
+            parsed = {}
+
+    extracted = normalize_slip_ocr_payload(parsed, expected_plate=plate if plate != "UNKNOWN" else None)
+    zalo_section = format_slip_ocr_for_zalo(extracted)
+    summary_text = extracted.get("summary") or ""
+    if not summary_text:
+        net_disp = _fmt_weight_display(extracted.get("net_weight_kg"), extracted.get("net_weight_tons"))
+        parts = []
+        if extracted.get("slip_number"):
+            parts.append(f"Số phiếu {extracted['slip_number']}")
+        if net_disp:
+            parts.append(f"KL hàng {net_disp}")
+        if extracted.get("product_name"):
+            parts.append(extracted["product_name"])
+        summary_text = " | ".join(parts) if parts else (
+            "Đã đọc ảnh phiếu cân / giao hàng" if extracted.get("readable") else "Ảnh phiếu chưa rõ"
+        )
+
+    # Lưu nhật ký AI vào vehicle_ai_messages (không để lỗi log làm gián đoạn kết quả OCR)
+    if get_db is not None:
+        conn = None
+        cur = None
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            ord_suffix = f" - Đơn {order_code}" if (order_code or "").strip() else ""
+            log_header = f"[AI OCR {step_txt}{ord_suffix} - Xe {plate}]"
+            log_content = f"{log_header}\n{zalo_section}"
+            saved_images = [norm_photo_url] if norm_photo_url else []
+            cur.execute(
+                """INSERT INTO vehicle_ai_messages
+                       (plate_number, agy_conversation_id, role, message_type, sender_name, content, image_urls, extracted_json)
+                   VALUES (%s, %s, 'assistant', 'order_slip_ocr', %s, %s, %s::jsonb, %s::jsonb)""",
+                (
+                    plate,
+                    bridge_res.get("conversation_id"),
+                    f"AGY CLI ({triggered_by})",
+                    log_content,
+                    json.dumps(saved_images, ensure_ascii=False),
+                    json.dumps(extracted, ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+        except Exception as log_err:
+            print(f"[vehicle_ai] Không ghi được log order_slip_ocr cho xe {plate}: {log_err}")
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            if cur:
+                cur.close()
+            if conn:
+                conn.close()
+
+    return {
+        "success": True,
+        "readable": bool(extracted.get("readable")),
+        "plate_number": plate,
+        "extracted": extracted,
+        "zalo_section": zalo_section,
+        "summary": summary_text,
+        "conversation_id": bridge_res.get("conversation_id"),
+        "duration_seconds": bridge_res.get("duration_seconds"),
     }
 
 
