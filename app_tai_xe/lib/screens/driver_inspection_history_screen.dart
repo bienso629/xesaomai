@@ -7,7 +7,13 @@ import '../services/app_state.dart';
 import '../config/api_config.dart';
 
 class DriverInspectionHistoryScreen extends StatefulWidget {
-  const DriverInspectionHistoryScreen({super.key});
+  final Future<List<dynamic>> Function({String? plateNumber, String? date})?
+      fetchInspectionsOverride;
+
+  const DriverInspectionHistoryScreen({
+    super.key,
+    this.fetchInspectionsOverride,
+  });
 
   @override
   State<DriverInspectionHistoryScreen> createState() => _DriverInspectionHistoryScreenState();
@@ -39,7 +45,8 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
         ? "${_filterDate!.year.toString().padLeft(4, '0')}-${_filterDate!.month.toString().padLeft(2, '0')}-${_filterDate!.day.toString().padLeft(2, '0')}"
         : null;
 
-    final data = await AdminService.fetchInspections(date: dateStr);
+    final data = await (widget.fetchInspectionsOverride ??
+        AdminService.fetchInspections)(date: dateStr);
 
     if (mounted) {
       final state = context.read<AppState>();
@@ -250,6 +257,57 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
     );
   }
 
+  bool _isRetakeRequested(Map<String, dynamic> record) {
+    return (record['flag_status'] ?? '').toString().trim().toLowerCase() ==
+        'rejected';
+  }
+
+  Widget _buildRejectedHiddenNotice({required bool embedded}) {
+    final box = Container(
+      key: const Key('driver_inspection_rejected_photos_hidden'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+      decoration: BoxDecoration(
+        color: Colors.red.shade50,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: Colors.red.shade200),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisSize: embedded ? MainAxisSize.min : MainAxisSize.max,
+        children: [
+          Icon(
+            Icons.hide_image_outlined,
+            size: 38,
+            color: Colors.red.shade700,
+          ),
+          const SizedBox(height: 10),
+          Text(
+            "5 ảnh chụp chưa đạt yêu cầu",
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+              color: Colors.red.shade800,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            "Lượt kiểm tra này bị Yêu cầu chụp lại. Vui lòng chụp lại đủ 5 ảnh mới.",
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 12.5,
+              color: Colors.grey.shade800,
+              height: 1.4,
+            ),
+          ),
+        ],
+      ),
+    );
+    final padded = Padding(padding: const EdgeInsets.all(14), child: box);
+    return embedded ? padded : Expanded(child: padded);
+  }
+
   Widget _buildRecordDetail(Map<String, dynamic> record, {bool embedded = false}) {
     final plate = record['plate_number'] ?? 'Không rõ';
     final date = record['check_date'] ?? 'Không rõ';
@@ -258,6 +316,7 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
     final kmConfirmed = record['km_confirmed'];
     final status = record['flag_status'];
     final reason = record['flag_reason'] ?? '';
+    final isRejected = _isRetakeRequested(record);
 
     return Card(
       elevation: 0,
@@ -338,34 +397,37 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
                 ],
               ),
             ),
-          Builder(
-            builder: (_) {
-              final grid = Padding(
-                padding: const EdgeInsets.all(14),
-                child: LayoutBuilder(
-                  builder: (ctx, constraints) {
-                    final isSmall = constraints.maxWidth < 600;
-                    return GridView.count(
-                      shrinkWrap: embedded,
-                      physics: embedded ? const NeverScrollableScrollPhysics() : null,
-                      crossAxisCount: isSmall ? 2 : 3,
-                      crossAxisSpacing: 10,
-                      mainAxisSpacing: 10,
-                      childAspectRatio: isSmall ? 1.35 : 1.25,
-                      children: [
-                        _buildPhotoThumbnail("1. Gầm trước", record['img_front_underbody'], Icons.directions_car),
-                        _buildPhotoThumbnail("2. Gầm sau", record['img_rear_underbody'], Icons.directions_car_filled),
-                        _buildPhotoThumbnail("3. Hông trái", record['img_left_side'], Icons.compare_arrows),
-                        _buildPhotoThumbnail("4. Hông phải", record['img_right_side'], Icons.compare_arrows),
-                        _buildPhotoThumbnail("5. Táp-lô (ODO)", record['img_dashboard'], Icons.speed),
-                      ],
-                    );
-                  },
-                ),
-              );
-              return embedded ? grid : Expanded(child: grid);
-            },
-          ),
+          if (isRejected)
+            _buildRejectedHiddenNotice(embedded: embedded)
+          else
+            Builder(
+              builder: (_) {
+                final grid = Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: LayoutBuilder(
+                    builder: (ctx, constraints) {
+                      final isSmall = constraints.maxWidth < 600;
+                      return GridView.count(
+                        shrinkWrap: embedded,
+                        physics: embedded ? const NeverScrollableScrollPhysics() : null,
+                        crossAxisCount: isSmall ? 2 : 3,
+                        crossAxisSpacing: 10,
+                        mainAxisSpacing: 10,
+                        childAspectRatio: isSmall ? 1.35 : 1.25,
+                        children: [
+                          _buildPhotoThumbnail("1. Gầm trước", record['img_front_underbody'], Icons.directions_car),
+                          _buildPhotoThumbnail("2. Gầm sau", record['img_rear_underbody'], Icons.directions_car_filled),
+                          _buildPhotoThumbnail("3. Hông trái", record['img_left_side'], Icons.compare_arrows),
+                          _buildPhotoThumbnail("4. Hông phải", record['img_right_side'], Icons.compare_arrows),
+                          _buildPhotoThumbnail("5. Táp-lô (ODO)", record['img_dashboard'], Icons.speed),
+                        ],
+                      );
+                    },
+                  ),
+                );
+                return embedded ? grid : Expanded(child: grid);
+              },
+            ),
         ],
       ),
     );
@@ -452,10 +514,14 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
                                     title: Row(
                                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                       children: [
-                                        Text(
-                                          plate,
-                                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: isSelected ? Colors.blue.shade900 : Colors.black87),
+                                        Expanded(
+                                          child: Text(
+                                            plate,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: isSelected ? Colors.blue.shade900 : Colors.black87),
+                                          ),
                                         ),
+                                        const SizedBox(width: 6),
                                         _buildStatusBadge(status),
                                       ],
                                     ),

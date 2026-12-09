@@ -20,7 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Optional, List, Any
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, WebSocket, WebSocketDisconnect, Body, Request
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, WebSocket, WebSocketDisconnect, Body, Query, Request
 from fastapi.staticfiles import StaticFiles
 from importlib import import_module
 from io import BytesIO
@@ -37,6 +37,8 @@ from vehicle_ai_module import (
     run_taplo_photo_ocr,
     run_order_slip_ocr,
     format_slip_ocr_for_zalo,
+    _plates_match,
+    _normalize_plate,
 )
 from odo_history_module import (
     ensure_odo_history_tables,
@@ -646,6 +648,33 @@ ZALO_OA_DDL = [
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (group_id, zalo_user_id)
     )""",
+    # Nhật ký tin nhắn trên các nhóm chat Zalo OA (thu nhận realtime qua webhook + tin OA gửi ra)
+    """CREATE TABLE IF NOT EXISTS zalo_oa_group_messages (
+        id SERIAL PRIMARY KEY,
+        group_id VARCHAR(64) NOT NULL,
+        zalo_msg_id VARCHAR(128),
+        event_name VARCHAR(64) NOT NULL,
+        direction VARCHAR(16) NOT NULL DEFAULT 'incoming',
+        sender_id VARCHAR(64),
+        sender_name VARCHAR(255),
+        sender_avatar TEXT,
+        msg_type VARCHAR(32) NOT NULL DEFAULT 'text',
+        text_content TEXT,
+        attachments JSONB DEFAULT '[]'::jsonb,
+        quote_msg_id VARCHAR(128),
+        sent_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        received_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        raw_payload JSONB
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_zalo_group_messages_group_time ON zalo_oa_group_messages (group_id, sent_at DESC, id DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_zalo_group_messages_group_msgid ON zalo_oa_group_messages (group_id, zalo_msg_id) WHERE zalo_msg_id IS NOT NULL AND TRIM(zalo_msg_id) <> ''",
+    # Kết quả AI kiểm tra phiếu cân / phiếu giao gửi lên nhóm Zalo OA để tự động hoàn thành đơn hàng
+    "ALTER TABLE zalo_oa_group_messages ADD COLUMN IF NOT EXISTS slip_check_status VARCHAR(32)",
+    "ALTER TABLE zalo_oa_group_messages ADD COLUMN IF NOT EXISTS slip_check_order_id INT",
+    "ALTER TABLE zalo_oa_group_messages ADD COLUMN IF NOT EXISTS slip_check_order_code VARCHAR(64)",
+    "ALTER TABLE zalo_oa_group_messages ADD COLUMN IF NOT EXISTS slip_check_summary TEXT",
+    "ALTER TABLE zalo_oa_group_messages ADD COLUMN IF NOT EXISTS slip_check_json JSONB",
+    "ALTER TABLE zalo_oa_group_messages ADD COLUMN IF NOT EXISTS slip_checked_at TIMESTAMP WITH TIME ZONE",
     # Bảng cấu hình hệ thống (vd: bật/tắt kết nối Zalo OA)
     """CREATE TABLE IF NOT EXISTS system_settings (
         key VARCHAR(100) PRIMARY KEY,
@@ -771,6 +800,36 @@ ORDER_ATTACHMENT_DDL = [
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS repair_note TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS repair_time TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS repair_by VARCHAR(150)",
+    # Nâng cấp các cột thời gian chứng từ cũ từ TIMESTAMP WITHOUT TIME ZONE sang TIMESTAMPTZ
+    # (tránh PostgreSQL trả về naive datetime theo giờ máy chủ dẫn tới lệch +7 giờ khi format GMT+7)
+    """DO $$
+    DECLARE
+        col_name TEXT;
+    BEGIN
+        FOREACH col_name IN ARRAY ARRAY[
+            'pump_slip_before_time',
+            'weigh_slip_time',
+            'arrival_photo_time',
+            'delivery_slip_time',
+            'breakdown_time',
+            'repair_time'
+        ] LOOP
+            IF EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'orders'
+                  AND column_name = col_name
+                  AND data_type = 'timestamp without time zone'
+            ) THEN
+                EXECUTE format(
+                    'ALTER TABLE orders ALTER COLUMN %I TYPE TIMESTAMP WITH TIME ZONE USING %I AT TIME ZONE current_setting(''TIMEZONE'')',
+                    col_name,
+                    col_name
+                );
+            END IF;
+        END LOOP;
+    END $$;""",
     # Lịch sử chỉ số Km ODO theo từng sự kiện chụp Taplo của xe
     """CREATE TABLE IF NOT EXISTS vehicle_odo_history (
         id SERIAL PRIMARY KEY,
@@ -3378,6 +3437,19 @@ def _zalo_status_payload():
         enabled_info = _get_zalo_oa_enabled_info(cur=cur)
         cur.execute("SELECT COUNT(*) AS cnt FROM zalo_oa_chat_groups")
         group_count = int((cur.fetchone() or {}).get("cnt") or 0)
+        total_group_messages = 0
+        test_group_message_count = 0
+        try:
+            cur.execute("SELECT COUNT(*) AS cnt FROM zalo_oa_group_messages")
+            total_group_messages = int((cur.fetchone() or {}).get("cnt") or 0)
+            if (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip():
+                cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM zalo_oa_group_messages WHERE group_id = %s",
+                    ((ZALO_OA_ORDER_TEST_GROUP_ID or "").strip(),),
+                )
+                test_group_message_count = int((cur.fetchone() or {}).get("cnt") or 0)
+        except Exception:
+            conn.rollback()
         cur.execute(
             """SELECT COUNT(*) AS cnt FROM customers
                WHERE is_active = TRUE
@@ -3403,6 +3475,8 @@ def _zalo_status_payload():
         "oa_id": row["oa_id"] if row else None,
         "authorized_by": row["authorized_by"] if row else None,
         "group_count": group_count,
+        "total_group_messages": total_group_messages,
+        "test_group_message_count": test_group_message_count,
         "linked_customer_count": linked_customer_count,
         "order_auto_push_enabled": bool(ZALO_OA_ORDER_PUSH_ENABLED),
         "order_push_test_group_id": ZALO_OA_ORDER_TEST_GROUP_ID or None,
@@ -3682,61 +3756,551 @@ def zalo_oa_groups(current_user: dict = Depends(require_dispatch_staff)):
         conn.close()
 
 
-# --- Zalo OA: Nhóm chat GMF (học group_id qua webhook + gửi tin vào nhóm) ---
-def _upsert_chat_group_member(gid: str, uid: str):
+# --- Zalo OA: Nhóm chat GMF (học group_id + theo dõi toàn bộ tin nhắn nhóm qua webhook) ---
+_ZALO_GROUP_WEBHOOK_EVENTS = (
+    "user_send_group_chat",
+    "user_send_group_text",
+    "user_send_group_image",
+    "user_send_group_video",
+    "user_send_group_audio",
+    "user_send_group_file",
+    "user_send_group_sticker",
+    "user_send_group_gif",
+    "user_send_group_location",
+    "user_send_group_link",
+    "user_send_group_business_card",
+    "oa_send_group_chat",
+    "oa_send_group_text",
+    "oa_send_group_image",
+    "oa_send_group_video",
+    "oa_send_group_audio",
+    "oa_send_group_file",
+    "oa_send_group_sticker",
+    "oa_send_group_gif",
+    "oa_send_group_list",
+    "user_join_group",
+    "user_leave_group",
+    "oa_join_group",
+    "oa_leave_group",
+    "add_user_to_group",
+    "remove_user_from_group",
+    "change_group_name",
+    "group_chat",
+)
+
+_ZALO_GROUP_SYSTEM_EVENTS = {
+    "user_join_group": "Thành viên tham gia nhóm",
+    "user_leave_group": "Thành viên rời khỏi nhóm",
+    "oa_join_group": "Zalo OA đã tham gia nhóm",
+    "oa_leave_group": "Zalo OA đã rời khỏi nhóm",
+    "add_user_to_group": "Đã thêm thành viên vào nhóm",
+    "remove_user_from_group": "Đã xóa thành viên khỏi nhóm",
+    "change_group_name": "Đã đổi tên nhóm",
+}
+
+
+def _is_zalo_group_event(event_name: str) -> bool:
+    ev = (event_name or "").strip().lower()
+    if not ev:
+        return False
+    return ev in _ZALO_GROUP_WEBHOOK_EVENTS or ("group" in ev)
+
+
+def _parse_zalo_webhook_timestamp(raw_ts) -> datetime:
+    if isinstance(raw_ts, datetime):
+        return _coerce_datetime_to_vn(raw_ts) or datetime.now(VN_TIMEZONE)
+    if raw_ts is not None:
+        raw_str = str(raw_ts).strip()
+        if raw_str:
+            try:
+                num = float(raw_str)
+                if num > 10**11:
+                    num = num / 1000.0
+                if num > 0:
+                    return datetime.fromtimestamp(num, tz=timezone.utc).astimezone(VN_TIMEZONE)
+            except (TypeError, ValueError, OverflowError, OSError):
+                parsed = _coerce_datetime_to_vn(raw_str)
+                if parsed is not None:
+                    return parsed
+    return datetime.now(VN_TIMEZONE)
+
+
+def _normalize_zalo_group_attachments(raw_attachments) -> list:
+    if not isinstance(raw_attachments, list):
+        return []
+    out = []
+    for item in raw_attachments:
+        if not isinstance(item, dict):
+            continue
+        payload_obj = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        coords = payload_obj.get("coordinates") if isinstance(payload_obj.get("coordinates"), dict) else {}
+        att_type = str(item.get("type") or payload_obj.get("type") or "other").strip().lower()
+        if att_type == "photo":
+            att_type = "image"
+        url = str(
+            payload_obj.get("url")
+            or payload_obj.get("href")
+            or item.get("url")
+            or item.get("href")
+            or ""
+        ).strip()
+        thumbnail = str(
+            payload_obj.get("thumbnail")
+            or payload_obj.get("thumb")
+            or item.get("thumbnail")
+            or item.get("thumb")
+            or (url if att_type in ("image", "sticker", "gif") else "")
+        ).strip()
+        name = str(
+            payload_obj.get("name")
+            or payload_obj.get("title")
+            or item.get("name")
+            or item.get("title")
+            or ""
+        ).strip()
+        description = str(
+            payload_obj.get("description")
+            or item.get("description")
+            or ""
+        ).strip()
+        size_val = payload_obj.get("size") if payload_obj.get("size") is not None else item.get("size")
+        lat = coords.get("latitude") if coords.get("latitude") is not None else payload_obj.get("latitude")
+        lng = coords.get("longitude") if coords.get("longitude") is not None else payload_obj.get("longitude")
+        norm = {"type": att_type}
+        if url:
+            norm["url"] = url
+        if thumbnail:
+            norm["thumbnail"] = thumbnail
+        if name:
+            norm["name"] = name
+        if description:
+            norm["description"] = description
+        if size_val is not None and str(size_val).strip() != "":
+            norm["size"] = str(size_val).strip()
+        if lat is not None and lng is not None:
+            norm["lat"] = lat
+            norm["lng"] = lng
+        out.append(norm)
+    return out
+
+
+def _format_zalo_message_preview(
+    msg_type: Optional[str],
+    text_content: Optional[str],
+    attachments: Optional[list] = None,
+) -> str:
+    text = " ".join((text_content or "").split()).strip()
+    if text:
+        return text[:160]
+    mtype = (msg_type or "").strip().lower()
+    atts = attachments if isinstance(attachments, list) else []
+    first_att = atts[0] if atts and isinstance(atts[0], dict) else {}
+    if mtype in ("image", "photo"):
+        return "[Hình ảnh]"
+    if mtype == "file":
+        fname = str(first_att.get("name") or "").strip()
+        return f"[Tệp tin: {fname}]" if fname else "[Tệp tin]"
+    if mtype == "video":
+        return "[Video]"
+    if mtype == "audio":
+        return "[Tin nhắn thoại]"
+    if mtype == "sticker":
+        return "[Sticker]"
+    if mtype == "gif":
+        return "[Ảnh GIF]"
+    if mtype == "location":
+        return "[Vị trí]"
+    if mtype == "link":
+        return "[Liên kết]"
+    if mtype == "system":
+        return "[Thông báo nhóm]"
+    return "[Tin nhắn]"
+
+
+def _extract_zalo_group_message_from_webhook(payload: dict) -> Optional[dict]:
+    """Trích xuất chuẩn hóa thông tin tin nhắn nhóm từ webhook Zalo OA GMF."""
+    if not isinstance(payload, dict):
+        return None
+    event = str(payload.get("event_name") or payload.get("event") or "").strip()
+    m = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+    sender = payload.get("sender") if isinstance(payload.get("sender"), dict) else {}
+    recipient = payload.get("recipient") if isinstance(payload.get("recipient"), dict) else {}
+
+    gid = str(
+        recipient.get("id")
+        or m.get("chat_id")
+        or m.get("group_id")
+        or m.get("chatid")
+        or payload.get("group_id")
+        or payload.get("chat_id")
+        or ""
+    ).strip()
+    if not gid or not _is_zalo_group_event(event):
+        return None
+
+    ev_lower = event.lower()
+    oa_id = str(payload.get("oa_id") or "").strip()
+    sender_id = str(
+        sender.get("id")
+        or payload.get("from_id")
+        or payload.get("user_id")
+        or ""
+    ).strip()
+
+    if ev_lower in _ZALO_GROUP_SYSTEM_EVENTS:
+        direction = "system"
+    elif ev_lower.startswith("oa_send_") or str(payload.get("src") or "") == "0" or (oa_id and sender_id == oa_id):
+        direction = "outgoing"
+    else:
+        direction = "incoming"
+
+    gname = str(
+        m.get("title")
+        or m.get("group_name")
+        or m.get("topic")
+        or m.get("thread_name")
+        or m.get("name")
+        or m.get("chat_name")
+        or payload.get("group_name")
+        or payload.get("title")
+        or payload.get("thread_name")
+        or ""
+    ).strip()
+
+    sender_name = str(
+        sender.get("display_name")
+        or sender.get("name")
+        or payload.get("from_display_name")
+        or payload.get("sender_name")
+        or ""
+    ).strip()
+    if not sender_name and direction == "outgoing":
+        sender_name = "Zalo OA Sao Mai"
+
+    sender_avatar = str(
+        sender.get("avatar")
+        or payload.get("from_avatar")
+        or ""
+    ).strip()
+
+    zalo_msg_id = str(
+        m.get("msg_id")
+        or m.get("message_id")
+        or payload.get("msg_id")
+        or payload.get("message_id")
+        or ""
+    ).strip()
+    quote_msg_id = str(m.get("quote_msg_id") or payload.get("quote_msg_id") or "").strip() or None
+
+    attachments = _normalize_zalo_group_attachments(m.get("attachments"))
+    # Một số payload có ảnh/link đặt trực tiếp ở mức message thay vì mảng attachments
+    if not attachments and (m.get("url") or m.get("thumb") or m.get("thumbnail")):
+        direct_type = "image" if "image" in ev_lower or "photo" in ev_lower else (
+            "file" if "file" in ev_lower else (
+                "video" if "video" in ev_lower else (
+                    "audio" if "audio" in ev_lower else (
+                        "sticker" if "sticker" in ev_lower else (
+                            "gif" if "gif" in ev_lower else "link"
+                        )
+                    )
+                )
+            )
+        )
+        attachments = _normalize_zalo_group_attachments([{
+            "type": direct_type,
+            "url": m.get("url") or "",
+            "thumbnail": m.get("thumb") or m.get("thumbnail") or "",
+            "description": m.get("description") or "",
+            "name": m.get("file_name") or "",
+        }])
+
+    text_content = str(
+        m.get("text")
+        or m.get("message")
+        or payload.get("text")
+        or ""
+    ).strip()
+    if not text_content and attachments:
+        first_desc = str(attachments[0].get("description") or "").strip()
+        if first_desc:
+            text_content = first_desc
+    if not text_content and ev_lower in _ZALO_GROUP_SYSTEM_EVENTS:
+        text_content = _ZALO_GROUP_SYSTEM_EVENTS[ev_lower]
+
+    msg_type = "text"
+    if ev_lower in _ZALO_GROUP_SYSTEM_EVENTS:
+        msg_type = "system"
+    elif "image" in ev_lower or "photo" in ev_lower:
+        msg_type = "image"
+    elif "file" in ev_lower:
+        msg_type = "file"
+    elif "video" in ev_lower:
+        msg_type = "video"
+    elif "audio" in ev_lower:
+        msg_type = "audio"
+    elif "sticker" in ev_lower:
+        msg_type = "sticker"
+    elif "gif" in ev_lower:
+        msg_type = "gif"
+    elif "location" in ev_lower:
+        msg_type = "location"
+    elif "link" in ev_lower:
+        msg_type = "link"
+    elif attachments:
+        msg_type = attachments[0].get("type") or "other"
+    elif not text_content:
+        msg_type = "other"
+
+    sent_at = _parse_zalo_webhook_timestamp(
+        payload.get("timestamp") or m.get("timestamp") or payload.get("time") or m.get("time")
+    )
+
+    return {
+        "group_id": gid[:64],
+        "group_name": gname[:255],
+        "zalo_msg_id": zalo_msg_id[:128] or None,
+        "event_name": event[:64],
+        "direction": direction,
+        "sender_id": sender_id[:64] or None,
+        "sender_name": sender_name[:255] or None,
+        "sender_avatar": sender_avatar or None,
+        "msg_type": msg_type[:32],
+        "text_content": text_content or None,
+        "attachments": attachments,
+        "quote_msg_id": quote_msg_id[:128] if quote_msg_id else None,
+        "sent_at": sent_at,
+        "raw_payload": payload,
+    }
+
+
+def _upsert_chat_group_member(gid: str, uid: str, *, fallback_name: str = "") -> str:
     """Học thành viên nhóm hội thoại: lưu sender của event nhóm kèm tên hiển thị.
 
     Ưu tiên tên khách hàng trong DB (đã đồng bộ Zalo), nếu chưa có thì gọi API
     user/detail của Zalo lấy display_name. Lỗi Zalo không làm vỡ webhook.
+    Trả về display_name đã xác định được (hoặc chuỗi rỗng).
     """
     if not gid or not uid:
-        return
+        return (fallback_name or "").strip()
     conn = get_db()
     cur = conn.cursor()
+    resolved_name = (fallback_name or "").strip()
     try:
         cur.execute(
-            "SELECT 1 FROM zalo_oa_chat_group_members WHERE group_id=%s AND zalo_user_id=%s",
+            "SELECT display_name FROM zalo_oa_chat_group_members WHERE group_id=%s AND zalo_user_id=%s",
             (gid, uid),
         )
-        if cur.fetchone():
+        existing = cur.fetchone()
+        if existing:
+            cur_name = (existing.get("display_name") or "").strip()
+            final_name = cur_name or resolved_name
             cur.execute(
-                "UPDATE zalo_oa_chat_group_members SET updated_at = CURRENT_TIMESTAMP "
+                "UPDATE zalo_oa_chat_group_members "
+                "SET display_name = COALESCE(NULLIF(TRIM(display_name), ''), %s), updated_at = CURRENT_TIMESTAMP "
                 "WHERE group_id=%s AND zalo_user_id=%s",
-                (gid, uid),
+                (final_name, gid, uid),
             )
             conn.commit()
-            return
-        name = ""
-        try:
-            cur.execute("SELECT name FROM customers WHERE zalo_user_id=%s AND zalo_user_id <> '' LIMIT 1", (uid,))
-            c = cur.fetchone()
-            if c and c["name"]:
-                name = c["name"]
-        except Exception:
-            conn.rollback()
+            return final_name
+        name = resolved_name
+        if not name:
+            try:
+                cur.execute("SELECT name FROM customers WHERE zalo_user_id=%s AND zalo_user_id <> '' LIMIT 1", (uid,))
+                c = cur.fetchone()
+                if c and c["name"]:
+                    name = str(c["name"]).strip()
+            except Exception:
+                conn.rollback()
         if not name:
             try:
                 tok = _zalo_access_token()
                 d = _zalo_get("/v3.0/oa/user/detail", {"user_id": uid}, tok)
-                name = str(d.get("display_name") or d.get("name") or "")
+                name = str(d.get("display_name") or d.get("name") or "").strip()
             except Exception:
                 name = ""
         cur.execute(
             """INSERT INTO zalo_oa_chat_group_members (group_id, zalo_user_id, display_name)
                VALUES (%s, %s, %s)
                ON CONFLICT (group_id, zalo_user_id)
-               DO UPDATE SET display_name = EXCLUDED.display_name, updated_at = CURRENT_TIMESTAMP""",
+               DO UPDATE SET
+                 display_name = COALESCE(NULLIF(TRIM(EXCLUDED.display_name), ''), zalo_oa_chat_group_members.display_name),
+                 updated_at = CURRENT_TIMESTAMP""",
             (gid, uid, name),
         )
         conn.commit()
+        return name
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
+        return resolved_name
     finally:
         cur.close()
         conn.close()
+
+
+def _save_zalo_group_message(
+    *,
+    group_id: str,
+    event_name: str,
+    direction: str = "incoming",
+    zalo_msg_id: Optional[str] = None,
+    sender_id: Optional[str] = None,
+    sender_name: Optional[str] = None,
+    sender_avatar: Optional[str] = None,
+    msg_type: str = "text",
+    text_content: Optional[str] = None,
+    attachments: Optional[list] = None,
+    quote_msg_id: Optional[str] = None,
+    sent_at: Optional[datetime] = None,
+    raw_payload: Optional[dict] = None,
+) -> Optional[int]:
+    """Lưu tin nhắn nhóm Zalo OA vào CSDL, tự động chống trùng theo (group_id, zalo_msg_id)."""
+    gid = (group_id or "").strip()[:64]
+    if not gid:
+        return None
+    clean_msg_id = (zalo_msg_id or "").strip()[:128] or None
+    atts_json = json.dumps(attachments if isinstance(attachments, list) else [], ensure_ascii=False)
+    raw_json = json.dumps(raw_payload, ensure_ascii=False) if isinstance(raw_payload, dict) else None
+    sent_dt = _coerce_datetime_to_vn(sent_at) or datetime.now(VN_TIMEZONE)
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        if clean_msg_id:
+            cur.execute(
+                """INSERT INTO zalo_oa_group_messages (
+                       group_id, zalo_msg_id, event_name, direction,
+                       sender_id, sender_name, sender_avatar,
+                       msg_type, text_content, attachments,
+                       quote_msg_id, sent_at, received_at, raw_payload
+                   )
+                   VALUES (
+                       %s, %s, %s, %s,
+                       %s, %s, %s,
+                       %s, %s, %s::jsonb,
+                       %s, %s, CURRENT_TIMESTAMP, %s::jsonb
+                   )
+                   ON CONFLICT (group_id, zalo_msg_id)
+                   WHERE zalo_msg_id IS NOT NULL AND TRIM(zalo_msg_id) <> ''
+                   DO UPDATE SET
+                       sender_name = COALESCE(NULLIF(TRIM(EXCLUDED.sender_name), ''), zalo_oa_group_messages.sender_name),
+                       sender_avatar = COALESCE(NULLIF(TRIM(EXCLUDED.sender_avatar), ''), zalo_oa_group_messages.sender_avatar),
+                       text_content = COALESCE(NULLIF(TRIM(EXCLUDED.text_content), ''), zalo_oa_group_messages.text_content),
+                       attachments = CASE
+                           WHEN jsonb_array_length(COALESCE(EXCLUDED.attachments, '[]'::jsonb)) > 0
+                           THEN EXCLUDED.attachments
+                           ELSE zalo_oa_group_messages.attachments
+                       END,
+                       raw_payload = COALESCE(EXCLUDED.raw_payload, zalo_oa_group_messages.raw_payload)
+                   RETURNING id""",
+                (
+                    gid,
+                    clean_msg_id,
+                    (event_name or "group_message")[:64],
+                    (direction or "incoming")[:16],
+                    (sender_id or "").strip()[:64] or None,
+                    (sender_name or "").strip()[:255] or None,
+                    (sender_avatar or "").strip() or None,
+                    (msg_type or "text")[:32],
+                    text_content,
+                    atts_json,
+                    (quote_msg_id or "").strip()[:128] or None,
+                    sent_dt,
+                    raw_json,
+                ),
+            )
+        else:
+            cur.execute(
+                """INSERT INTO zalo_oa_group_messages (
+                       group_id, zalo_msg_id, event_name, direction,
+                       sender_id, sender_name, sender_avatar,
+                       msg_type, text_content, attachments,
+                       quote_msg_id, sent_at, received_at, raw_payload
+                   )
+                   VALUES (
+                       %s, NULL, %s, %s,
+                       %s, %s, %s,
+                       %s, %s, %s::jsonb,
+                       %s, %s, CURRENT_TIMESTAMP, %s::jsonb
+                   )
+                   RETURNING id""",
+                (
+                    gid,
+                    (event_name or "group_message")[:64],
+                    (direction or "incoming")[:16],
+                    (sender_id or "").strip()[:64] or None,
+                    (sender_name or "").strip()[:255] or None,
+                    (sender_avatar or "").strip() or None,
+                    (msg_type or "text")[:32],
+                    text_content,
+                    atts_json,
+                    (quote_msg_id or "").strip()[:128] or None,
+                    sent_dt,
+                    raw_json,
+                ),
+            )
+        row = cur.fetchone()
+        conn.commit()
+        return int(row["id"]) if row and row.get("id") is not None else None
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[zalo_oa_monitor] Không lưu được tin nhắn nhóm {gid}: {e}")
+        return None
+    finally:
+        cur.close()
+        conn.close()
+
+
+def _serialize_zalo_group_message_row(row: dict) -> dict:
+    sent_vn = _coerce_datetime_to_vn(row.get("sent_at") or row.get("received_at"))
+    atts = row.get("attachments")
+    if isinstance(atts, str):
+        try:
+            atts = json.loads(atts)
+        except Exception:
+            atts = []
+    if not isinstance(atts, list):
+        atts = []
+    direction = (row.get("direction") or "incoming").strip()
+    sender_name = (row.get("sender_name") or row.get("member_display_name") or "").strip()
+    if not sender_name:
+        if direction == "outgoing":
+            sender_name = "Zalo OA Sao Mai"
+        elif direction == "system":
+            sender_name = "Hệ thống nhóm"
+        else:
+            sender_name = (row.get("sender_id") or "Thành viên").strip()
+    msg_type = (row.get("msg_type") or "text").strip()
+    text_content = row.get("text_content") or ""
+    slip_checked_vn = _coerce_datetime_to_vn(row.get("slip_checked_at"))
+    return {
+        "id": row.get("id"),
+        "group_id": row.get("group_id"),
+        "zalo_msg_id": row.get("zalo_msg_id"),
+        "event_name": row.get("event_name") or "",
+        "direction": direction,
+        "sender_id": row.get("sender_id") or "",
+        "sender_name": sender_name,
+        "sender_avatar": row.get("sender_avatar") or "",
+        "msg_type": msg_type,
+        "text_content": text_content,
+        "preview": _format_zalo_message_preview(msg_type, text_content, atts),
+        "attachments": atts,
+        "quote_msg_id": row.get("quote_msg_id"),
+        "sent_at": sent_vn.isoformat() if sent_vn else None,
+        "sent_at_vn": sent_vn.strftime("%H:%M %d/%m/%Y") if sent_vn else "",
+        "slip_check_status": row.get("slip_check_status"),
+        "slip_check_order_id": row.get("slip_check_order_id"),
+        "slip_check_order_code": row.get("slip_check_order_code"),
+        "slip_check_summary": row.get("slip_check_summary"),
+        "slip_checked_at": slip_checked_vn.isoformat() if slip_checked_vn else None,
+        "slip_checked_at_vn": slip_checked_vn.strftime("%H:%M %d/%m/%Y") if slip_checked_vn else "",
+    }
 
 
 @app.get("/api/v1/zalo-oa/webhook")
@@ -3777,18 +4341,20 @@ async def zalo_oa_webhook_verify_post(request: Request):
 
 @app.post("/api/v1/zalo-oa/webhook")
 def zalo_oa_webhook(payload: dict = Body(default={})):
-    """Nhận sự kiện Zalo đẩy về để học group_id của nhóm chat có OA.
+    """Nhận sự kiện Zalo đẩy về để học group_id và lưu toàn bộ tin nhắn nhóm Zalo OA theo thời gian thực.
 
-    Zalo không có API liệt kê nhóm chat của OA; group_id chỉ nhận được qua
-    webhook khi OA được thêm vào nhóm hoặc có tin nhắn trong nhóm.
     Cấu hình tại Zalo Developer Console -> Ứng dụng -> Cấu hình -> Webhook
     (High-level webhook), URL: https://saomai-api.type.vn/api/v1/zalo-oa/webhook
     """
     event = str(payload.get("event_name") or payload.get("event") or "").strip()
-    m = payload.get("message") or {}
-    recipient = payload.get("recipient") or {}
+    extracted = _extract_zalo_group_message_from_webhook(payload)
+    if not extracted:
+        return {"received": True, "event": event, "group_id": None}
 
-    def upsert_group(gid, name, gtype, members):
+    gid = extracted["group_id"]
+    gname = extracted.get("group_name") or ""
+
+    def upsert_group(group_id_val, name_val, gtype_val, members_val):
         conn = get_db()
         cur = conn.cursor()
         try:
@@ -3799,48 +4365,64 @@ def zalo_oa_webhook(payload: dict = Body(default={})):
                      name = COALESCE(NULLIF(TRIM(EXCLUDED.name), ''), zalo_oa_chat_groups.name),
                      member_count = COALESCE(EXCLUDED.member_count, zalo_oa_chat_groups.member_count),
                      updated_at = CURRENT_TIMESTAMP""",
-                (gid, name, gtype, members),
+                (group_id_val, name_val, gtype_val, members_val),
             )
             conn.commit()
         finally:
             cur.close()
             conn.close()
 
-    # Zalo dat id nhom chat o nhieu vi tri tuy loai su kien:
-    # - user_send_group_*: recipient.id chinh la group_id (hex)
-    # - mot so su kien dat chat_id/group_id trong message
-    gid = str(
-        recipient.get("id")
-        or m.get("chat_id") or m.get("group_id") or m.get("chatid")
-        or payload.get("group_id") or ""
-    ).strip()
-    GROUP_EVENTS = (
-        "user_send_group_chat", "user_send_group_text", "user_send_group_image",
-        "user_send_group_video", "user_send_group_audio", "user_send_group_file",
-        "user_send_group_sticker", "user_send_group_gif", "user_send_group_location",
-        "user_join_group", "user_leave_group", "group_chat",
-    )
-    if event in GROUP_EVENTS and gid:
-        gname = (m.get("title") or m.get("group_name") or m.get("topic") or m.get("thread_name")
-                 or m.get("name") or m.get("chat_name") or payload.get("group_name")
-                 or payload.get("title") or payload.get("thread_name") or "")
-        upsert_group(gid, str(gname), "group", None)
-        # Học thành viên nhóm: sender của event là người vừa nhắn tin trong nhóm
-        sender_id = ""
+    try:
+        upsert_group(gid, gname, "group", None)
+    except Exception as e:
+        print(f"[zalo_oa_webhook] Không upsert được nhóm {gid}: {e}")
+
+    sender_id = extracted.get("sender_id") or ""
+    sender_name = extracted.get("sender_name") or ""
+    if sender_id and extracted.get("direction") != "outgoing":
         try:
-            sender_id = str((payload.get("sender") or {}).get("id") or "").strip()
+            resolved = _upsert_chat_group_member(gid, sender_id, fallback_name=sender_name)
+            if resolved:
+                sender_name = resolved
         except Exception:
-            sender_id = ""
-        if sender_id:
-            try:
-                _upsert_chat_group_member(gid, sender_id)
-            except Exception:
-                pass
-    return {"received": True, "event": event, "group_id": gid or None}
+            pass
+
+    saved_msg_id = _save_zalo_group_message(
+        group_id=gid,
+        event_name=extracted["event_name"],
+        direction=extracted["direction"],
+        zalo_msg_id=extracted.get("zalo_msg_id"),
+        sender_id=sender_id or None,
+        sender_name=sender_name or None,
+        sender_avatar=extracted.get("sender_avatar"),
+        msg_type=extracted["msg_type"],
+        text_content=extracted.get("text_content"),
+        attachments=extracted.get("attachments"),
+        quote_msg_id=extracted.get("quote_msg_id"),
+        sent_at=extracted.get("sent_at"),
+        raw_payload=extracted.get("raw_payload"),
+    )
+    slip_verify_dispatched = False
+    if (
+        saved_msg_id
+        and extracted.get("direction") == "incoming"
+        and _zalo_message_has_image_attachment(
+            extracted.get("msg_type"), extracted.get("attachments")
+        )
+    ):
+        _dispatch_zalo_group_slip_verify_background(saved_msg_id)
+        slip_verify_dispatched = True
+    return {
+        "received": True,
+        "event": event,
+        "group_id": gid,
+        "saved_message_id": saved_msg_id,
+        "slip_verify_dispatched": slip_verify_dispatched,
+    }
 
 
 def _zalo_query_saved_chat_groups(cur) -> list:
-    """Đọc danh sách nhóm Zalo OA đã lưu trong CSDL kèm thống kê số khách hàng đang gắn."""
+    """Đọc danh sách nhóm Zalo OA đã lưu trong CSDL kèm số khách hàng gắn và thống kê tin nhắn nhóm."""
     cur.execute(
         """SELECT group_id, name, type, member_count, avatar, group_link, description, status, updated_at
            FROM zalo_oa_chat_groups
@@ -3869,10 +4451,41 @@ def _zalo_query_saved_chat_groups(cur) -> list:
     except Exception:
         pass
 
+    msg_count_map = {}
+    last_msg_map = {}
+    try:
+        cur.execute(
+            """SELECT group_id, COUNT(*) AS cnt
+               FROM zalo_oa_group_messages
+               GROUP BY group_id"""
+        )
+        for mc in cur.fetchall():
+            msg_count_map[(mc["group_id"] or "").strip()] = int(mc.get("cnt") or 0)
+
+        cur.execute(
+            """SELECT DISTINCT ON (m.group_id)
+                      m.group_id, m.sender_id, m.sender_name, m.direction,
+                      m.msg_type, m.text_content, m.attachments, m.sent_at,
+                      gm.display_name AS member_display_name
+               FROM zalo_oa_group_messages m
+               LEFT JOIN zalo_oa_chat_group_members gm
+                      ON gm.group_id = m.group_id AND gm.zalo_user_id = m.sender_id
+               ORDER BY m.group_id, m.sent_at DESC, m.id DESC"""
+        )
+        for lm in cur.fetchall():
+            lm_dict = dict(lm)
+            gid_k = (lm_dict.get("group_id") or "").strip()
+            if gid_k:
+                last_msg_map[gid_k] = _serialize_zalo_group_message_row(lm_dict)
+    except Exception:
+        pass
+
+    test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
     groups = []
     for r in rows:
         gid = r["group_id"]
         linked = cust_map.get(gid, [])
+        last_msg = last_msg_map.get(gid)
         groups.append({
             "group_id": gid,
             "name": (r.get("name") or "").strip(),
@@ -3885,26 +4498,1696 @@ def _zalo_query_saved_chat_groups(cur) -> list:
             "customer_count": len(linked),
             "customers": linked[:30],
             "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
+            "is_test_group": bool(test_gid and gid == test_gid),
+            "message_count": msg_count_map.get(gid, 0),
+            "last_message_text": last_msg["preview"] if last_msg else "",
+            "last_message_type": last_msg["msg_type"] if last_msg else "",
+            "last_message_sender": last_msg["sender_name"] if last_msg else "",
+            "last_message_direction": last_msg["direction"] if last_msg else "",
+            "last_message_at": last_msg["sent_at"] if last_msg else None,
+            "last_message_at_vn": last_msg["sent_at_vn"] if last_msg else "",
         })
-    return groups
+
+    # Ghim nhóm test (TEST GỬI ẢNH) lên đầu tiên, kế tiếp là các nhóm có tin nhắn mới nhất, sau đó theo tên A-Z
+    def _group_sort_key(g: dict):
+        is_test = 0 if g.get("is_test_group") else 1
+        last_at = g.get("last_message_at") or ""
+        has_msg = 0 if last_at else 1
+        # Đảo ngược chuỗi ISO UTC+7 cho thứ tự mới nhất trước bằng tuple 2 bước phía dưới
+        name_val = (g.get("name") or "").strip()
+        unnamed = 1 if not name_val else 0
+        return (is_test, has_msg, unnamed, (name_val or g.get("group_id") or "").lower())
+
+    groups.sort(key=_group_sort_key)
+    # Trong nhóm các group có tin nhắn (không tính nhóm test đã ghim đầu), xếp theo last_message_at giảm dần
+    pinned = [g for g in groups if g.get("is_test_group")]
+    with_msgs = sorted(
+        [g for g in groups if not g.get("is_test_group") and g.get("last_message_at")],
+        key=lambda g: g.get("last_message_at") or "",
+        reverse=True,
+    )
+    without_msgs = [
+        g for g in groups if not g.get("is_test_group") and not g.get("last_message_at")
+    ]
+    return pinned + with_msgs + without_msgs
 
 
 @app.get("/api/v1/zalo-oa/chat-groups")
 def zalo_oa_chat_groups(current_user: dict = Depends(require_dispatch_staff)):
-    """Trả về danh sách nhóm hội thoại Zalo OA đã lưu trên phần mềm."""
+    """Trả về danh sách nhóm hội thoại Zalo OA đã lưu trên phần mềm kèm thống kê tin nhắn."""
     conn = get_db()
     cur = conn.cursor()
     try:
         tok_row = _zalo_token_row(cur)
         groups = _zalo_query_saved_chat_groups(cur)
+        total_messages = sum(int(g.get("message_count") or 0) for g in groups)
         return {
             "connected": bool(tok_row),
             "oa_id": tok_row["oa_id"] if tok_row else None,
+            "test_group_id": (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip() or None,
+            "test_group_name": (ZALO_OA_ORDER_TEST_GROUP_NAME or "").strip() or None,
+            "total_messages": total_messages,
             "groups": groups,
         }
     finally:
         cur.close()
         conn.close()
+
+
+@app.get("/api/v1/zalo-oa/chat-groups/{group_id}/messages")
+def zalo_oa_chat_group_messages(
+    group_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    before_id: Optional[int] = Query(None, ge=1),
+    after_id: Optional[int] = Query(None, ge=1),
+    search: Optional[str] = Query(None, max_length=200),
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Lấy danh sách tin nhắn đã ghi nhận của một nhóm Zalo OA theo thứ tự thời gian."""
+    gid = (group_id or "").strip()
+    if not gid:
+        raise HTTPException(status_code=400, detail="Thiếu mã nhóm Zalo OA")
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT group_id, name, type, member_count, avatar, group_link, description, status, updated_at
+               FROM zalo_oa_chat_groups
+               WHERE group_id = %s
+               LIMIT 1""",
+            (gid,),
+        )
+        g_row = cur.fetchone()
+        customers = []
+        try:
+            cur.execute(
+                """SELECT id, code, name
+                   FROM customers
+                   WHERE is_active = TRUE
+                     AND COALESCE(source, 'manual') <> 'zalo_oa'
+                     AND zalo_group_id = %s
+                   ORDER BY name ASC
+                   LIMIT 30""",
+                (gid,),
+            )
+            customers = [dict(c) for c in cur.fetchall()]
+        except Exception:
+            pass
+
+        where_parts = ["m.group_id = %s"]
+        params: list = [gid]
+        search_clean = (search or "").strip()
+        if search_clean:
+            like = f"%{search_clean}%"
+            where_parts.append(
+                "(COALESCE(m.text_content, '') ILIKE %s "
+                "OR COALESCE(m.sender_name, '') ILIKE %s "
+                "OR COALESCE(gm.display_name, '') ILIKE %s "
+                "OR COALESCE(m.attachments::text, '') ILIKE %s)"
+            )
+            params.extend([like, like, like, like])
+
+        cur.execute(
+            f"""SELECT COUNT(*) AS cnt
+                FROM zalo_oa_group_messages m
+                LEFT JOIN zalo_oa_chat_group_members gm
+                       ON gm.group_id = m.group_id AND gm.zalo_user_id = m.sender_id
+                WHERE {' AND '.join(where_parts)}""",
+            tuple(params),
+        )
+        total = int((cur.fetchone() or {}).get("cnt") or 0)
+
+        query_where = list(where_parts)
+        query_params = list(params)
+        if before_id is not None:
+            query_where.append(
+                "(m.sent_at, m.id) < (SELECT b.sent_at, b.id FROM zalo_oa_group_messages b WHERE b.id = %s)"
+            )
+            query_params.append(before_id)
+        if after_id is not None:
+            query_where.append(
+                "(m.sent_at, m.id) > (SELECT a.sent_at, a.id FROM zalo_oa_group_messages a WHERE a.id = %s)"
+            )
+            query_params.append(after_id)
+
+        if after_id is not None and before_id is None:
+            order_sql = "ORDER BY m.sent_at ASC, m.id ASC"
+            fetch_limit = limit
+        else:
+            order_sql = "ORDER BY m.sent_at DESC, m.id DESC"
+            fetch_limit = limit + 1
+
+        cur.execute(
+            f"""SELECT m.id, m.group_id, m.zalo_msg_id, m.event_name, m.direction,
+                       m.sender_id, m.sender_name, m.sender_avatar,
+                       m.msg_type, m.text_content, m.attachments,
+                       m.quote_msg_id, m.sent_at, m.received_at,
+                       m.slip_check_status, m.slip_check_order_id, m.slip_check_order_code,
+                       m.slip_check_summary, m.slip_checked_at,
+                       gm.display_name AS member_display_name
+                FROM zalo_oa_group_messages m
+                LEFT JOIN zalo_oa_chat_group_members gm
+                       ON gm.group_id = m.group_id AND gm.zalo_user_id = m.sender_id
+                WHERE {' AND '.join(query_where)}
+                {order_sql}
+                LIMIT %s""",
+            tuple(query_params + [fetch_limit]),
+        )
+        raw_rows = [dict(r) for r in cur.fetchall()]
+        has_more = False
+        if after_id is None or before_id is not None:
+            if len(raw_rows) > limit:
+                has_more = True
+                raw_rows = raw_rows[:limit]
+            raw_rows.reverse()
+
+        messages = [_serialize_zalo_group_message_row(r) for r in raw_rows]
+        test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
+        group_info = {
+            "group_id": gid,
+            "name": ((g_row or {}).get("name") or "").strip(),
+            "member_count": int((g_row or {}).get("member_count") or 0),
+            "avatar": (g_row or {}).get("avatar") or "",
+            "customers": customers,
+            "is_test_group": bool(test_gid and gid == test_gid),
+            "message_count": total,
+        }
+        return {
+            "group": group_info,
+            "messages": messages,
+            "has_more": has_more,
+            "total": total,
+        }
+    finally:
+        cur.close()
+        conn.close()
+
+
+class ZaloApiPermissionRequired(Exception):
+    """Ứng dụng Zalo chưa đăng ký hoặc chưa được duyệt quyền cho endpoint OpenAPI này (vd mã -212)."""
+
+
+_ZALO_GROUP_CONVERSATION_PERMISSION_HINT = (
+    "Zalo chưa cấp quyền API đọc lịch sử tin nhắn nhóm (/v3.0/oa/group/conversation - mã lỗi -212). "
+    "Vui lòng vào Zalo Developer Console (https://developers.zalo.me/) -> Chọn ứng dụng -> "
+    "Official Account -> Đăng ký / Xét duyệt quyền 'Quản lý thông tin nhóm / Lấy tin nhắn nhóm (GMF)', "
+    "sau đó cấp quyền kết nối lại Zalo OA để lấy access_token mới rồi bấm Đồng bộ tin cũ."
+)
+
+
+def _parse_zalo_conversation_history_item(
+    item: dict,
+    fallback_group_id: str,
+) -> Optional[dict]:
+    """Chuẩn hóa 1 phần tử tin nhắn trả về từ GET /v3.0/oa/group/conversation của Zalo OpenAPI v3.0."""
+    if not isinstance(item, dict):
+        return None
+    gid = str(item.get("group_id") or fallback_group_id or "").strip()[:64]
+    if not gid:
+        return None
+
+    raw_type = str(item.get("type") or "text").strip().lower()
+    if raw_type == "photo":
+        msg_type = "image"
+    elif raw_type == "voice":
+        msg_type = "audio"
+    elif raw_type in ("text", "image", "file", "video", "audio", "sticker", "gif", "location", "link"):
+        msg_type = raw_type
+    elif raw_type == "links":
+        msg_type = "link"
+    elif raw_type:
+        msg_type = raw_type[:32]
+    else:
+        msg_type = "text"
+
+    src_raw = item.get("src")
+    is_outgoing = str(src_raw) == "0" or src_raw == 0
+    direction = "outgoing" if is_outgoing else "incoming"
+
+    sender_id = str(item.get("from_id") or "").strip()[:64] or None
+    sender_name = str(item.get("from_display_name") or "").strip()[:255] or None
+    if not sender_name and is_outgoing:
+        sender_name = "Zalo OA Sao Mai"
+    sender_avatar = str(item.get("from_avatar") or "").strip() or None
+
+    zalo_msg_id = str(item.get("message_id") or item.get("msg_id") or "").strip()[:128] or None
+    text_content = str(
+        item.get("message")
+        or item.get("text")
+        or item.get("description")
+        or ""
+    ).strip()
+
+    attachments = []
+    if isinstance(item.get("attachments"), list):
+        attachments.extend(_normalize_zalo_group_attachments(item.get("attachments")))
+    if isinstance(item.get("links"), list):
+        for lk in item.get("links"):
+            if isinstance(lk, dict):
+                attachments.extend(_normalize_zalo_group_attachments([{
+                    "type": "link",
+                    "url": lk.get("url") or lk.get("href") or "",
+                    "thumbnail": lk.get("thumb") or lk.get("thumbnail") or "",
+                    "name": lk.get("title") or lk.get("name") or "",
+                    "description": lk.get("description") or "",
+                }]))
+    if not attachments:
+        url = str(item.get("url") or "").strip()
+        thumb = str(item.get("thumb") or item.get("thumbnail") or "").strip()
+        fname = str(item.get("file_name") or item.get("name") or "").strip()
+        size = item.get("size")
+        loc = item.get("location") if isinstance(item.get("location"), dict) else {}
+        lat = loc.get("latitude") if loc.get("latitude") is not None else item.get("latitude")
+        lng = loc.get("longitude") if loc.get("longitude") is not None else item.get("longitude")
+        if url or thumb or fname or (lat is not None and lng is not None):
+            att_type = msg_type if msg_type != "text" else ("image" if thumb else "link")
+            attachments = _normalize_zalo_group_attachments([{
+                "type": att_type,
+                "url": url,
+                "thumbnail": thumb,
+                "name": fname,
+                "size": size,
+                "description": item.get("description") or "",
+                "latitude": lat,
+                "longitude": lng,
+            }])
+
+    sent_at = _parse_zalo_webhook_timestamp(item.get("time") or item.get("timestamp"))
+    event_name = f"{'oa' if is_outgoing else 'user'}_history_group_{msg_type}"[:64]
+
+    return {
+        "group_id": gid,
+        "zalo_msg_id": zalo_msg_id,
+        "event_name": event_name,
+        "direction": direction,
+        "sender_id": sender_id,
+        "sender_name": sender_name,
+        "sender_avatar": sender_avatar,
+        "msg_type": msg_type,
+        "text_content": text_content or None,
+        "attachments": attachments,
+        "quote_msg_id": str(item.get("quote_msg_id") or "").strip()[:128] or None,
+        "sent_at": sent_at,
+        "raw_payload": item,
+    }
+
+
+def _zalo_fetch_group_conversation_history(
+    token: str,
+    group_id: str,
+    *,
+    max_messages: int = 200,
+    batch_size: int = 10,
+) -> list:
+    """Kéo lịch sử tin nhắn nhóm chat GMF từ Zalo OpenAPI GET /v3.0/oa/group/conversation."""
+    gid = (group_id or "").strip()
+    if not gid:
+        return []
+    safe_batch = max(1, min(int(batch_size or 10), 10))
+    safe_max = max(1, min(int(max_messages or 200), 1000))
+    headers = {
+        "access_token": token,
+        "appsecret_proof": _zalo_appsecret_proof(token),
+    }
+
+    collected = []
+    seen_ids = set()
+    offset = 0
+    max_pages = (safe_max // safe_batch) + 5
+
+    def _call_page(req_offset: int) -> dict:
+        last_payload = None
+        last_exc = None
+        transient_retries = 0
+        for attempt in range(_ZALO_RATE_MAX_RETRIES + 1):
+            try:
+                res = requests.get(
+                    f"{ZALO_OPENAPI_BASE}/v3.0/oa/group/conversation",
+                    headers=headers,
+                    params={
+                        "group_id": gid,
+                        "offset": req_offset,
+                        "count": safe_batch,
+                    },
+                    timeout=20,
+                )
+                last_payload = res.json()
+                last_exc = None
+            except Exception as e:
+                last_exc = e
+                if transient_retries < 2:
+                    transient_retries += 1
+                    time.sleep(0.5 * transient_retries)
+                    continue
+                raise RuntimeError(f"Không kết nối được Zalo OpenAPI: {e}")
+
+            err_code = int((last_payload or {}).get("error") or 0)
+            if err_code == -32 and attempt < _ZALO_RATE_MAX_RETRIES:
+                time.sleep(_ZALO_RATE_WAIT)
+                continue
+            break
+        if last_exc is not None:
+            raise RuntimeError(f"Không kết nối được Zalo OpenAPI: {last_exc}")
+        return last_payload or {}
+
+    for _ in range(max_pages):
+        effective_offset = offset
+        try:
+            payload = _call_page(offset)
+        except RuntimeError:
+            if collected:
+                # Đã kéo được các trang trước -> trả về dữ liệu đã thu thay vì làm hỏng cả lượt đồng bộ.
+                break
+            raise
+        err = int(payload.get("error") or 0)
+
+        # Zalo OpenAPI /v3.0/oa/group/conversation có lỗi nội bộ ở các mốc offset=40, 60, 80...
+        # trả {"error": -1, "message": "Error fetching messages: -2"} dù offset-1 / offset+1 vẫn trả đủ tin.
+        # Thử lùi 1 mốc (giữ đủ 100% tin nhắn, trùng 1 tin sẽ được seen_ids lọc), sau đó mới thử tiến 1 mốc.
+        if err == -1:
+            recovered = False
+            fallback_offsets = []
+            if offset > 0:
+                fallback_offsets.append(offset - 1)
+            fallback_offsets.append(offset + 1)
+            for alt_offset in fallback_offsets:
+                try:
+                    alt_payload = _call_page(alt_offset)
+                except RuntimeError:
+                    continue
+                alt_err = int(alt_payload.get("error") or 0)
+                if alt_err == 0:
+                    payload = alt_payload
+                    err = 0
+                    effective_offset = alt_offset
+                    recovered = True
+                    break
+            if not recovered and collected:
+                # Đã kéo được các trang trước đó -> dừng êm và trả dữ liệu đã thu thay vì ném lỗi 502.
+                break
+
+        if err != 0:
+            msg = str(payload.get("message") or f"Mã lỗi {err}")
+            if err in (-212, -210) or "not registed" in msg.lower() or "not registered" in msg.lower():
+                raise ZaloApiPermissionRequired(
+                    f"{_ZALO_GROUP_CONVERSATION_PERMISSION_HINT} (Chi tiết Zalo: {msg}, mã {err})"
+                )
+            if err in (-216, -124, -201, -14014, 401):
+                raise ZaloAuthRequired(f"Token Zalo OA hết hiệu lực ({msg})")
+            if err in (-32, -205) or "quota" in msg.lower() or "rate" in msg.lower():
+                raise ZaloRateLimited(msg)
+            if err == 404 and ("empty or invalid api" in msg.lower() or "empty api" in msg.lower()):
+                raise ZaloApiPermissionRequired(
+                    f"{_ZALO_GROUP_CONVERSATION_PERMISSION_HINT} (Chi tiết Zalo: {msg}, mã {err})"
+                )
+            raise RuntimeError(f"Zalo trả lỗi khi đọc lịch sử nhóm: {msg} (mã {err})")
+
+        raw_data = payload.get("data")
+        if isinstance(raw_data, dict):
+            batch = raw_data.get("messages") or raw_data.get("data") or []
+        elif isinstance(raw_data, list):
+            batch = raw_data
+        else:
+            batch = []
+
+        if not batch:
+            break
+
+        new_in_page = 0
+        for raw_item in batch:
+            parsed = _parse_zalo_conversation_history_item(raw_item, gid)
+            if not parsed:
+                continue
+            mid = parsed.get("zalo_msg_id")
+            if mid:
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+            collected.append(parsed)
+            new_in_page += 1
+            if len(collected) >= safe_max:
+                break
+
+        next_offset = effective_offset + len(batch)
+        if len(collected) >= safe_max or len(batch) < safe_batch or new_in_page == 0 or next_offset <= offset:
+            break
+        offset = next_offset
+
+    return collected
+
+
+def _zalo_get_valid_token_or_http_error() -> str:
+    """Lấy access token còn sống (có tự mượn hồi phục từ CRM nếu hết hạn), ném HTTP 409 nếu không có."""
+    try:
+        return _zalo_access_token()
+    except ZaloAuthRequired:
+        if _zalo_try_heal_from_crm():
+            try:
+                return _zalo_access_token()
+            except ZaloAuthRequired as e:
+                raise HTTPException(status_code=409, detail=str(e))
+        raise HTTPException(
+            status_code=409,
+            detail="Zalo OA chưa được cấp quyền hoặc phiên kết nối đã hết hạn. Vui lòng cấp quyền lại trong Cấu hình Zalo OA.",
+        )
+
+
+def _zalo_sync_single_group_history_with_token(
+    token: str,
+    group_id: str,
+    *,
+    max_messages: int = 200,
+) -> dict:
+    gid = (group_id or "").strip()
+    items = _zalo_fetch_group_conversation_history(
+        token,
+        gid,
+        max_messages=max_messages,
+    )
+    saved = 0
+    seen_members = set()
+    for msg in items:
+        sid = (msg.get("sender_id") or "").strip()
+        sname = (msg.get("sender_name") or "").strip()
+        if sid and sname and msg.get("direction") == "incoming" and (gid, sid) not in seen_members:
+            seen_members.add((gid, sid))
+            try:
+                _upsert_chat_group_member(gid, sid, fallback_name=sname)
+            except Exception:
+                pass
+        saved_id = _save_zalo_group_message(
+            group_id=msg["group_id"],
+            event_name=msg["event_name"],
+            direction=msg["direction"],
+            zalo_msg_id=msg.get("zalo_msg_id"),
+            sender_id=msg.get("sender_id"),
+            sender_name=msg.get("sender_name"),
+            sender_avatar=msg.get("sender_avatar"),
+            msg_type=msg["msg_type"],
+            text_content=msg.get("text_content"),
+            attachments=msg.get("attachments"),
+            quote_msg_id=msg.get("quote_msg_id"),
+            sent_at=msg.get("sent_at"),
+            raw_payload=msg.get("raw_payload"),
+        )
+        if saved_id is not None:
+            saved += 1
+    return {
+        "group_id": gid,
+        "fetched": len(items),
+        "saved": saved,
+    }
+
+
+class ZaloGroupHistorySyncIn(BaseModel):
+    max_messages: int = Field(default=200, ge=10, le=1000)
+
+
+class ZaloAllGroupsHistorySyncIn(BaseModel):
+    max_messages_per_group: int = Field(default=100, ge=10, le=500)
+    max_groups: int = Field(default=100, ge=1, le=200)
+
+
+@app.post("/api/v1/zalo-oa/chat-groups/messages/sync-all")
+def zalo_oa_sync_all_chat_groups_messages(
+    body: Optional[ZaloAllGroupsHistorySyncIn] = Body(default=None),
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Đồng bộ lịch sử tin nhắn cũ từ Zalo OA (/v3.0/oa/group/conversation) cho toàn bộ nhóm đã lưu."""
+    _require_zalo_oa_enabled("đồng bộ lịch sử tin nhắn nhóm Zalo OA")
+    if not _zalo_configured():
+        raise HTTPException(status_code=503, detail="Máy chủ chưa cấu hình ZALO_APP_ID / ZALO_APP_SECRET")
+
+    req = (
+        body
+        if isinstance(body, ZaloAllGroupsHistorySyncIn)
+        else ZaloAllGroupsHistorySyncIn()
+    )
+    token = _zalo_get_valid_token_or_http_error()
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        groups = _zalo_query_saved_chat_groups(cur)
+    finally:
+        cur.close()
+        conn.close()
+
+    target_groups = groups[: req.max_groups]
+    groups_synced = 0
+    total_fetched = 0
+    total_saved = 0
+    failed_groups = []
+
+    for g in target_groups:
+        gid = (g.get("group_id") or "").strip()
+        if not gid:
+            continue
+        try:
+            res = _zalo_sync_single_group_history_with_token(
+                token,
+                gid,
+                max_messages=req.max_messages_per_group,
+            )
+            groups_synced += 1
+            total_fetched += res["fetched"]
+            total_saved += res["saved"]
+        except ZaloApiPermissionRequired as perm_err:
+            # Nếu App chưa đăng ký quyền API -212 thì dừng ngay để không lãng phí quota gọi các nhóm sau
+            raise HTTPException(status_code=424, detail=str(perm_err))
+        except ZaloAuthRequired as auth_err:
+            raise HTTPException(status_code=409, detail=str(auth_err))
+        except ZaloRateLimited as rate_err:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Zalo OA đang giới hạn lượt gọi API ({rate_err}). Đã đồng bộ xong {groups_synced} nhóm ({total_saved} tin).",
+            )
+        except Exception as e:
+            failed_groups.append({"group_id": gid, "name": g.get("name") or gid, "error": str(e)})
+
+    return {
+        "success": True,
+        "groups_synced": groups_synced,
+        "total_groups": len(target_groups),
+        "total_fetched": total_fetched,
+        "total_saved": total_saved,
+        "failed_groups": failed_groups[:20],
+        "message": f"Đã đồng bộ lịch sử cho {groups_synced}/{len(target_groups)} nhóm ({total_saved} tin nhắn).",
+    }
+
+
+@app.post("/api/v1/zalo-oa/chat-groups/{group_id}/messages/sync")
+def zalo_oa_sync_chat_group_messages(
+    group_id: str,
+    body: Optional[ZaloGroupHistorySyncIn] = Body(default=None),
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Đồng bộ lịch sử tin nhắn cũ của một nhóm Zalo OA qua OpenAPI GET /v3.0/oa/group/conversation."""
+    _require_zalo_oa_enabled("đồng bộ lịch sử tin nhắn nhóm Zalo OA")
+    if not _zalo_configured():
+        raise HTTPException(status_code=503, detail="Máy chủ chưa cấu hình ZALO_APP_ID / ZALO_APP_SECRET")
+
+    gid = (group_id or "").strip()
+    if not gid:
+        raise HTTPException(status_code=400, detail="Thiếu mã nhóm Zalo OA")
+
+    req = (
+        body
+        if isinstance(body, ZaloGroupHistorySyncIn)
+        else ZaloGroupHistorySyncIn()
+    )
+    token = _zalo_get_valid_token_or_http_error()
+
+    try:
+        res = _zalo_sync_single_group_history_with_token(
+            token,
+            gid,
+            max_messages=req.max_messages,
+        )
+    except ZaloAuthRequired:
+        if _zalo_try_heal_from_crm():
+            try:
+                token = _zalo_access_token()
+                res = _zalo_sync_single_group_history_with_token(
+                    token,
+                    gid,
+                    max_messages=req.max_messages,
+                )
+            except ZaloApiPermissionRequired as perm_err:
+                raise HTTPException(status_code=424, detail=str(perm_err))
+            except ZaloAuthRequired as auth_err:
+                raise HTTPException(status_code=409, detail=str(auth_err))
+            except ZaloRateLimited as rate_err:
+                raise HTTPException(status_code=503, detail=f"Zalo OA đang giới hạn lượt gọi API ({rate_err}).")
+            except Exception as e:
+                raise HTTPException(status_code=502, detail=str(e))
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail="Phiên kết nối Zalo OA đã hết hạn. Vui lòng cấp quyền lại trong Cấu hình Zalo OA.",
+            )
+    except ZaloApiPermissionRequired as perm_err:
+        raise HTTPException(status_code=424, detail=str(perm_err))
+    except ZaloRateLimited as rate_err:
+        raise HTTPException(status_code=503, detail=f"Zalo OA đang giới hạn lượt gọi API ({rate_err}).")
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+    conn = get_db()
+    cur = conn.cursor()
+    total = res["saved"]
+    try:
+        cur.execute("SELECT COUNT(*) AS cnt FROM zalo_oa_group_messages WHERE group_id = %s", (gid,))
+        total = int((cur.fetchone() or {}).get("cnt") or 0)
+    finally:
+        cur.close()
+        conn.close()
+
+    return {
+        "success": True,
+        "group_id": gid,
+        "fetched": res["fetched"],
+        "saved": res["saved"],
+        "total": total,
+        "message": (
+            f"Đã đồng bộ {res['saved']} tin nhắn lịch sử từ Zalo OA (tổng cộng {total} tin trong nhóm)."
+            if res["fetched"] > 0
+            else f"Zalo OA không trả thêm tin nhắn cũ nào cho nhóm này (hiện có {total} tin)."
+        ),
+    }
+
+
+# ------------------------------------------------------------------------------
+# TỰ ĐỘNG KIỂM TRA PHIẾU CÂN / PHIẾU GIAO TRÊN NHÓM ZALO OA -> HOÀN THÀNH ĐƠN HÀNG
+# ------------------------------------------------------------------------------
+_ZALO_SLIP_VERIFY_SEM = threading.Semaphore(2)
+
+
+def _strip_vi_accents(text: str) -> str:
+    raw = str(text or "").replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", raw)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn").lower()
+
+
+def _zalo_extract_image_urls(attachments: Any) -> list:
+    if isinstance(attachments, str):
+        try:
+            attachments = json.loads(attachments)
+        except Exception:
+            attachments = []
+    if not isinstance(attachments, list):
+        return []
+    urls = []
+    seen = set()
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        atype = str(att.get("type") or "").strip().lower()
+        if atype and atype not in ("image", "photo", "other"):
+            continue
+        url = str(att.get("url") or att.get("thumbnail") or "").strip()
+        if not url or not (url.startswith("http://") or url.startswith("https://")):
+            continue
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+def _zalo_message_has_image_attachment(msg_type: Optional[str], attachments: Any) -> bool:
+    if str(msg_type or "").strip().lower() in ("image", "photo") and _zalo_extract_image_urls(attachments):
+        return True
+    if isinstance(attachments, str):
+        try:
+            attachments = json.loads(attachments)
+        except Exception:
+            attachments = []
+    if isinstance(attachments, list):
+        for att in attachments:
+            if isinstance(att, dict) and str(att.get("type") or "").strip().lower() in ("image", "photo"):
+                u = str(att.get("url") or att.get("thumbnail") or "").strip()
+                if u.startswith("http://") or u.startswith("https://"):
+                    return True
+    return False
+
+
+def _classify_zalo_slip_doc_kind(extracted: dict) -> Optional[str]:
+    """Phân loại ảnh OCR thành 'delivery_slip' (phiếu giao / xuất kho), 'weigh_slip' (phiếu cân), hoặc None."""
+    if not isinstance(extracted, dict):
+        return None
+    doc_raw = _strip_vi_accents(extracted.get("document_type") or "")
+    sum_raw = _strip_vi_accents(extracted.get("summary") or "")
+
+    delivery_keywords = (
+        "phieu giao",
+        "bien ban giao",
+        "phieu xuat kho",
+        "phieu xuat hang",
+        "lenh giao",
+        "xuat kho",
+        "giao nhan",
+        "delivery",
+        "dispatch",
+        "despatch",
+    )
+    weigh_keywords = (
+        "phieu can",
+        "can xe",
+        "can dien tu",
+        "tram can",
+        "weigh",
+        "weight ticket",
+        "bill",
+    )
+
+    if any(kw in doc_raw for kw in delivery_keywords):
+        return "delivery_slip"
+    if any(kw in doc_raw for kw in weigh_keywords):
+        return "weigh_slip"
+    if any(kw in sum_raw for kw in delivery_keywords):
+        return "delivery_slip"
+    if any(kw in sum_raw for kw in weigh_keywords):
+        return "weigh_slip"
+
+    # Nếu loại chứng từ để trống nhưng có đủ cấu trúc số liệu phiếu cân / giao hàng
+    has_gross_tare = (
+        extracted.get("gross_weight_kg") is not None
+        and extracted.get("tare_weight_kg") is not None
+    )
+    has_net = (
+        (extracted.get("net_weight_kg") or 0) > 0
+        or (extracted.get("net_weight_tons") or 0) > 0
+    )
+    if has_gross_tare and has_net:
+        return "weigh_slip"
+    if has_net and (extracted.get("delivery_order_no") or extracted.get("receiver_signed") is True):
+        return "delivery_slip"
+    return None
+
+
+def _validate_zalo_slip_ocr(extracted: dict) -> tuple[bool, Optional[str], list]:
+    """Kiểm tra chặt chẽ ảnh có phải Phiếu cân / Phiếu giao hợp lệ không."""
+    if not isinstance(extracted, dict) or not extracted.get("readable"):
+        summary = (extracted.get("summary") if isinstance(extracted, dict) else "") or ""
+        reason = summary.strip() or "Ảnh không rõ thông tin hoặc không phải phiếu cân / phiếu giao hàng."
+        return False, None, [reason]
+
+    reasons = []
+    doc_kind = _classify_zalo_slip_doc_kind(extracted)
+    if not doc_kind:
+        dtype = extracted.get("document_type") or "không xác định"
+        reasons.append(f"Chứng từ không phải Phiếu cân hoặc Phiếu giao hàng hợp lệ (loại đọc được: {dtype}).")
+
+    net_kg = extracted.get("net_weight_kg")
+    net_tons = extracted.get("net_weight_tons")
+    gross_kg = extracted.get("gross_weight_kg")
+    tare_kg = extracted.get("tare_weight_kg")
+    bag_count = extracted.get("bag_count")
+
+    has_valid_qty = any(
+        (v is not None and float(v) > 0)
+        for v in (net_kg, net_tons, gross_kg, bag_count)
+    )
+    if not has_valid_qty:
+        reasons.append("Phiếu thiếu thông tin khối lượng hoặc số lượng hàng hóa.")
+
+    if gross_kg is not None and tare_kg is not None and net_kg is not None:
+        if abs((float(gross_kg) - float(tare_kg)) - float(net_kg)) > 50:
+            reasons.append("Số liệu cân không khớp (Tổng - Bì chênh quá 50 kg so với khối lượng hàng Net).")
+
+    has_anchor = any(
+        str(extracted.get(k) or "").strip()
+        for k in ("delivery_order_no", "slip_number", "plate_number", "trailer_number")
+    )
+    if not has_anchor:
+        reasons.append("Phiếu thiếu cả mã đơn hàng / số phiếu lẫn biển số xe để đối chiếu.")
+
+    return (len(reasons) == 0), doc_kind, reasons
+
+
+def _extract_order_code_candidates(extracted: dict, text_content: str = "") -> list:
+    """Trích xuất danh sách mã đơn hàng ứng viên theo thứ tự ưu tiên từ kết quả OCR và nội dung tin nhắn."""
+    raw_candidates = []
+    if isinstance(extracted, dict):
+        for key in ("delivery_order_no", "slip_number"):
+            val = str(extracted.get(key) or "").strip()
+            if val:
+                raw_candidates.append(val)
+        for key in ("note", "summary"):
+            txt = str(extracted.get(key) or "")
+            if txt:
+                for m in re.finditer(
+                    r"(?:m[aã]\s*(?:đ[oơ]n|l[eệ]nh|s[oố]|nh[aậ]n\s*h[aà]ng)|DO|order)[\s:#=-]*([A-Za-z0-9][A-Za-z0-9_.-]{3,28})",
+                    txt,
+                    flags=re.IGNORECASE,
+                ):
+                    raw_candidates.append(m.group(1).strip())
+                for m in re.finditer(r"\b(\d{5,12}(?:-\d{2,4})?)\b", txt):
+                    raw_candidates.append(m.group(1).strip())
+
+    if text_content:
+        for m in re.finditer(
+            r"(?:m[aã]\s*(?:đ[oơ]n|l[eệ]nh|s[oố])|DO)[\s:#=-]*([A-Za-z0-9][A-Za-z0-9_.-]{3,28})",
+            text_content,
+            flags=re.IGNORECASE,
+        ):
+            raw_candidates.append(m.group(1).strip())
+        for m in re.finditer(r"\b(\d{5,12}(?:-\d{2,4})?)\b", text_content):
+            raw_candidates.append(m.group(1).strip())
+
+    seen = set()
+    result = []
+    for cand in raw_candidates:
+        cleaned = cand.strip(" .,:;#/\\()[]{}\"'")
+        if len(cleaned) < 4:
+            continue
+        k = cleaned.lower()
+        if k not in seen:
+            seen.add(k)
+            result.append(cleaned)
+    return result
+
+
+def _parse_slip_date_ymd(raw_date: Optional[str]) -> Optional[date]:
+    s = str(raw_date or "").strip()
+    if not s:
+        return None
+    m_iso = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except Exception:
+            pass
+    m_vn = re.search(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", s)
+    if m_vn:
+        try:
+            return date(int(m_vn.group(3)), int(m_vn.group(2)), int(m_vn.group(1)))
+        except Exception:
+            pass
+    return None
+
+
+def _find_matching_order_for_zalo_slip(
+    cur,
+    *,
+    group_id: str,
+    extracted: dict,
+    text_content: str = "",
+    msg_sent_at: Optional[datetime] = None,
+) -> dict:
+    """Đối chiếu phiếu cân / phiếu giao với đơn hàng trong CSDL (ưu tiên mã đơn + đối chiếu chéo biển số)."""
+    ocr_plate = str(extracted.get("plate_number") or "").strip()
+    ocr_trailer = str(extracted.get("trailer_number") or "").strip()
+    candidates = _extract_order_code_candidates(extracted, text_content)
+
+    # Ưu tiên 1: Khớp theo mã đơn hàng (order_code) + đối chiếu chéo biển số xe
+    for cand in candidates:
+        norm_cand = re.sub(r"[^A-Z0-9]", "", cand.upper())
+        if len(norm_cand) >= 5:
+            cur.execute(
+                """SELECT *
+                   FROM orders
+                   WHERE LOWER(TRIM(order_code)) = LOWER(TRIM(%s))
+                      OR REGEXP_REPLACE(UPPER(order_code), '[^A-Z0-9]', '', 'g') = %s
+                   ORDER BY CASE WHEN status NOT IN ('completed', 'delivered', 'cancelled') THEN 0 ELSE 1 END ASC,
+                            id DESC
+                   LIMIT 5""",
+                (cand, norm_cand),
+            )
+        else:
+            cur.execute(
+                """SELECT *
+                   FROM orders
+                   WHERE LOWER(TRIM(order_code)) = LOWER(TRIM(%s))
+                   ORDER BY CASE WHEN status NOT IN ('completed', 'delivered', 'cancelled') THEN 0 ELSE 1 END ASC,
+                            id DESC
+                   LIMIT 5""",
+                (cand,),
+            )
+        rows = [dict(r) for r in cur.fetchall()]
+        if not rows:
+            continue
+        # Nếu có nhiều dòng cùng mã chuẩn hóa, ưu tiên khớp chính xác hoặc khớp biển số
+        chosen = rows[0]
+        if len(rows) > 1 and (ocr_plate or ocr_trailer):
+            for r in rows:
+                if r.get("assigned_vehicle_plate") and _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate")):
+                    chosen = r
+                    break
+
+        ord_plate = str(chosen.get("assigned_vehicle_plate") or "").strip()
+        if ord_plate and (ocr_plate or ocr_trailer):
+            if not _plates_match(ocr_plate, ocr_trailer, ord_plate):
+                return {
+                    "status": "mismatch",
+                    "order": chosen,
+                    "match_method": "order_code_plate_mismatch",
+                    "reason": (
+                        f"Phiếu ghi mã đơn {chosen.get('order_code')} nhưng biển số trên phiếu "
+                        f"({ocr_plate or ocr_trailer}) không khớp biển số xe gán trên đơn ({ord_plate})."
+                    ),
+                }
+            return {
+                "status": "matched",
+                "order": chosen,
+                "match_method": "order_code_and_plate",
+                "reason": "",
+            }
+        return {
+            "status": "matched",
+            "order": chosen,
+            "match_method": "order_code",
+            "reason": "",
+        }
+
+    # Ưu tiên 2: Không khớp theo mã đơn -> đối chiếu theo biển số xe + nhóm khách hàng + khoảng ngày
+    if ocr_plate or ocr_trailer:
+        anchor_dt = _coerce_datetime_to_vn(msg_sent_at) or datetime.now(VN_TIMEZONE)
+        win_start = anchor_dt - timedelta(days=10)
+        win_end = anchor_dt + timedelta(days=2)
+        cur.execute(
+            """SELECT o.*,
+                      c.zalo_group_id AS customer_zalo_group_id
+               FROM orders o
+               LEFT JOIN customers c
+                      ON c.is_active = TRUE
+                     AND COALESCE(c.source, 'manual') <> 'zalo_oa'
+                     AND (LOWER(TRIM(COALESCE(c.code, ''))) = LOWER(TRIM(COALESCE(o.customer_code, '')))
+                          OR LOWER(TRIM(COALESCE(c.name, ''))) = LOWER(TRIM(COALESCE(o.customer_code, ''))))
+               WHERE o.status NOT IN ('completed', 'delivered', 'cancelled')
+                 AND COALESCE(TRIM(o.assigned_vehicle_plate), '') <> ''
+                 AND o.created_at BETWEEN %s AND %s
+               ORDER BY o.id DESC
+               LIMIT 100""",
+            (win_start, win_end),
+        )
+        open_rows = [dict(r) for r in cur.fetchall()]
+        # Gộp trùng id đơn nếu bảng customers có nhiều mã trùng tên
+        by_id = {}
+        for r in open_rows:
+            oid = r["id"]
+            if oid not in by_id:
+                by_id[oid] = r
+            elif (r.get("customer_zalo_group_id") or "").strip() == group_id:
+                by_id[oid] = r
+
+        plate_matches = [
+            r for r in by_id.values()
+            if _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate"))
+        ]
+
+        test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
+        if plate_matches and group_id and group_id != test_gid:
+            group_matches = [
+                r for r in plate_matches
+                if (r.get("customer_group_id") or "").strip() == group_id
+                or (r.get("customer_zalo_group_id") or "").strip() == group_id
+            ]
+            if group_matches:
+                plate_matches = group_matches
+
+        if len(plate_matches) == 1:
+            return {
+                "status": "matched",
+                "order": plate_matches[0],
+                "match_method": "plate_unique_open",
+                "reason": "",
+            }
+
+        if len(plate_matches) > 1:
+            slip_day = _parse_slip_date_ymd(extracted.get("slip_date"))
+            if slip_day is not None:
+                same_day = [
+                    r for r in plate_matches
+                    if (_coerce_datetime_to_vn(r.get("created_at")) or anchor_dt).date() == slip_day
+                ]
+                if len(same_day) == 1:
+                    return {
+                        "status": "matched",
+                        "order": same_day[0],
+                        "match_method": "plate_and_date",
+                        "reason": "",
+                    }
+            codes = ", ".join(str(r.get("order_code") or f"#{r['id']}") for r in plate_matches[:5])
+            return {
+                "status": "ambiguous",
+                "order": None,
+                "match_method": "plate_multiple_open",
+                "reason": (
+                    f"Tìm thấy {len(plate_matches)} đơn đang mở cùng biển số {ocr_plate or ocr_trailer} "
+                    f"({codes}), cần Điều phối xác nhận thủ công."
+                ),
+            }
+
+    return {
+        "status": "not_found",
+        "order": None,
+        "match_method": "none",
+        "reason": "Không tìm thấy đơn hàng đang mở khớp mã đơn hoặc biển số xe trên phiếu.",
+    }
+
+
+def _save_zalo_slip_image_to_uploads(
+    order_id: int,
+    doc_kind: str,
+    image_bytes: bytes,
+    content_type: str = "image/jpeg",
+) -> str:
+    base_upload = globals().get("UPLOAD_DIR", "uploads")
+    upload_dir = os.path.join(base_upload, "orders")
+    os.makedirs(upload_dir, exist_ok=True)
+    ext = ".png" if "png" in (content_type or "").lower() else ".jpg"
+    filename = f"order_{order_id}_zalo_{doc_kind}_{int(time.time())}{ext}"
+    filepath = os.path.join(upload_dir, filename)
+    with open(filepath, "wb") as f:
+        f.write(image_bytes)
+    return f"/uploads/orders/{filename}"
+
+
+def _persist_zalo_message_slip_check(
+    cur,
+    *,
+    message_id: int,
+    check_status: str,
+    order_id: Optional[int] = None,
+    order_code: Optional[str] = None,
+    summary: str = "",
+    detail_json: Optional[dict] = None,
+) -> None:
+    cur.execute(
+        """UPDATE zalo_oa_group_messages
+           SET slip_check_status = %s,
+               slip_check_order_id = %s,
+               slip_check_order_code = %s,
+               slip_check_summary = %s,
+               slip_check_json = %s::jsonb,
+               slip_checked_at = CURRENT_TIMESTAMP
+           WHERE id = %s""",
+        (
+            check_status[:32],
+            order_id,
+            (order_code or "").strip()[:64] or None,
+            (summary or "").strip()[:600] or None,
+            json.dumps(detail_json or {}, ensure_ascii=False, default=str),
+            message_id,
+        ),
+    )
+
+
+def _verify_and_complete_order_from_zalo_message(
+    message_id: int,
+    *,
+    force: bool = False,
+    actor: str = "Hệ thống Zalo OA",
+) -> dict:
+    """Đọc ảnh phiếu cân / phiếu giao trong 1 tin nhắn nhóm Zalo OA; nếu hợp lệ và khớp đơn -> chuyển Hoàn thành."""
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT m.*, g.name AS group_name
+               FROM zalo_oa_group_messages m
+               LEFT JOIN zalo_oa_chat_groups g ON g.group_id = m.group_id
+               WHERE m.id = %s
+               LIMIT 1""",
+            (message_id,),
+        )
+        msg_row = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
+
+    if not msg_row:
+        return {
+            "success": False,
+            "message_id": message_id,
+            "slip_check_status": "error",
+            "summary": "Không tìm thấy tin nhắn nhóm Zalo OA.",
+        }
+
+    msg_dict = dict(msg_row)
+    if (msg_dict.get("direction") or "").strip().lower() != "incoming":
+        return {
+            "success": True,
+            "skipped": True,
+            "message_id": message_id,
+            "slip_check_status": "skipped_outgoing",
+            "summary": "Bỏ qua tin nhắn do OA tự gửi ra.",
+        }
+
+    existing_status = (msg_dict.get("slip_check_status") or "").strip()
+    if not force and existing_status in ("completed_order", "already_completed", "invalid_slip", "unmatched"):
+        return {
+            "success": True,
+            "cached": True,
+            "message_id": message_id,
+            "slip_check_status": existing_status,
+            "order_id": msg_dict.get("slip_check_order_id"),
+            "order_code": msg_dict.get("slip_check_order_code"),
+            "summary": msg_dict.get("slip_check_summary") or "",
+        }
+
+    img_urls = _zalo_extract_image_urls(msg_dict.get("attachments"))
+    if not img_urls:
+        return {
+            "success": True,
+            "skipped": True,
+            "message_id": message_id,
+            "slip_check_status": "no_image",
+            "summary": "Tin nhắn không có tệp ảnh phiếu đính kèm.",
+        }
+
+    gid = (msg_dict.get("group_id") or "").strip()
+    gname = (msg_dict.get("group_name") or gid).strip()
+    sender_name = (msg_dict.get("sender_name") or msg_dict.get("sender_id") or "Tài xế").strip()
+    text_content = str(msg_dict.get("text_content") or "").strip()
+    msg_sent_at = _coerce_datetime_to_vn(msg_dict.get("sent_at") or msg_dict.get("received_at"))
+
+    img_url = img_urls[0]
+    try:
+        dl = requests.get(img_url, timeout=20)
+        if dl.status_code != 200 or not dl.content or len(dl.content) < 1024:
+            raise RuntimeError(f"Không tải được ảnh từ Zalo (HTTP {dl.status_code}, {len(dl.content or b'')} bytes).")
+        if len(dl.content) > 15 * 1024 * 1024:
+            raise RuntimeError("Ảnh phiếu vượt quá giới hạn 15 MB.")
+        image_bytes = dl.content
+        content_type = (dl.headers.get("Content-Type") or "image/jpeg").split(";", 1)[0].strip() or "image/jpeg"
+    except Exception as dl_err:
+        err_msg = f"Lỗi tải ảnh phiếu từ Zalo: {dl_err}"
+        c2 = get_db()
+        cur2 = c2.cursor()
+        try:
+            _persist_zalo_message_slip_check(
+                cur2,
+                message_id=message_id,
+                check_status="error",
+                summary=err_msg,
+                detail_json={"image_url": img_url, "error": str(dl_err)},
+            )
+            c2.commit()
+        finally:
+            cur2.close()
+            c2.close()
+        return {
+            "success": False,
+            "message_id": message_id,
+            "slip_check_status": "error",
+            "summary": err_msg,
+        }
+
+    ocr_res = run_order_slip_ocr(
+        get_db=get_db,
+        upload_dir=UPLOAD_DIR,
+        photo_url=img_url,
+        image_bytes=image_bytes,
+        image_mime_type=content_type,
+        image_filename=f"zalo_msg_{message_id}.jpg",
+        plate_number=f"ZALO_{gid[-6:]}" if gid else "ZALO",
+        step_label=f"Phiếu Zalo nhóm {gname}",
+        triggered_by=actor,
+    )
+    if not ocr_res.get("success"):
+        err_msg = ocr_res.get("message") or "Không gọi được AI đọc phiếu."
+        c2 = get_db()
+        cur2 = c2.cursor()
+        try:
+            _persist_zalo_message_slip_check(
+                cur2,
+                message_id=message_id,
+                check_status="error",
+                summary=err_msg,
+                detail_json={"image_url": img_url, "ocr_result": ocr_res},
+            )
+            c2.commit()
+        finally:
+            cur2.close()
+            c2.close()
+        return {
+            "success": False,
+            "message_id": message_id,
+            "slip_check_status": "error",
+            "summary": err_msg,
+        }
+
+    extracted = ocr_res.get("extracted") or {}
+    is_valid, doc_kind, invalid_reasons = _validate_zalo_slip_ocr(extracted)
+    if not is_valid:
+        summary_txt = " ".join(invalid_reasons).strip()
+        c2 = get_db()
+        cur2 = c2.cursor()
+        try:
+            _persist_zalo_message_slip_check(
+                cur2,
+                message_id=message_id,
+                check_status="invalid_slip",
+                summary=summary_txt,
+                detail_json={
+                    "image_url": img_url,
+                    "valid": False,
+                    "reasons": invalid_reasons,
+                    "extracted": extracted,
+                },
+            )
+            c2.commit()
+        finally:
+            cur2.close()
+            c2.close()
+        return {
+            "success": True,
+            "message_id": message_id,
+            "slip_check_status": "invalid_slip",
+            "order_id": None,
+            "order_code": None,
+            "summary": summary_txt,
+            "extracted": extracted,
+        }
+
+    # Phiếu hợp lệ -> đối chiếu tìm đúng đơn hàng và chuyển Hoàn thành
+    c2 = get_db()
+    cur2 = c2.cursor()
+    emitted_order_event = None
+    try:
+        match_res = _find_matching_order_for_zalo_slip(
+            cur2,
+            group_id=gid,
+            extracted=extracted,
+            text_content=text_content,
+            msg_sent_at=msg_sent_at,
+        )
+        m_status = match_res["status"]
+        matched_ord = match_res.get("order")
+
+        if m_status != "matched" or not matched_ord:
+            summary_txt = match_res.get("reason") or "Phiếu hợp lệ nhưng chưa đối chiếu được đơn hàng."
+            ord_id = matched_ord.get("id") if isinstance(matched_ord, dict) else None
+            ord_code = matched_ord.get("order_code") if isinstance(matched_ord, dict) else None
+            _persist_zalo_message_slip_check(
+                cur2,
+                message_id=message_id,
+                check_status="unmatched",
+                order_id=ord_id,
+                order_code=ord_code,
+                summary=summary_txt,
+                detail_json={
+                    "image_url": img_url,
+                    "doc_kind": doc_kind,
+                    "match_status": m_status,
+                    "match_method": match_res.get("match_method"),
+                    "reason": summary_txt,
+                    "extracted": extracted,
+                },
+            )
+            c2.commit()
+            return {
+                "success": True,
+                "message_id": message_id,
+                "slip_check_status": "unmatched",
+                "order_id": ord_id,
+                "order_code": ord_code,
+                "summary": summary_txt,
+                "extracted": extracted,
+            }
+
+        ord_id = int(matched_ord["id"])
+        ord_code = str(matched_ord.get("order_code") or f"#{ord_id}")
+        ord_plate = str(matched_ord.get("assigned_vehicle_plate") or "").strip()
+        ord_status_cur = str(matched_ord.get("status") or "").strip().lower()
+        doc_label_vi = extracted.get("document_type") or ("Phiếu cân" if doc_kind == "weigh_slip" else "Phiếu giao hàng")
+        net_tons = extracted.get("net_weight_tons")
+        weight_txt = f", KL {net_tons:g} tấn" if net_tons is not None and float(net_tons) > 0 else ""
+
+        if ord_status_cur == "cancelled":
+            summary_txt = f"Phiếu hợp lệ khớp đơn {ord_code} nhưng đơn hàng đã bị Hủy nên không chuyển Hoàn thành."
+            _persist_zalo_message_slip_check(
+                cur2,
+                message_id=message_id,
+                check_status="unmatched",
+                order_id=ord_id,
+                order_code=ord_code,
+                summary=summary_txt,
+                detail_json={
+                    "image_url": img_url,
+                    "doc_kind": doc_kind,
+                    "match_method": match_res.get("match_method"),
+                    "order_status": ord_status_cur,
+                    "extracted": extracted,
+                },
+            )
+            c2.commit()
+            return {
+                "success": True,
+                "message_id": message_id,
+                "slip_check_status": "unmatched",
+                "order_id": ord_id,
+                "order_code": ord_code,
+                "order_status": ord_status_cur,
+                "summary": summary_txt,
+                "extracted": extracted,
+            }
+
+        saved_photo_url = _save_zalo_slip_image_to_uploads(ord_id, doc_kind or "delivery_slip", image_bytes, content_type)
+        ocr_json_str = json.dumps(extracted, ensure_ascii=False)
+        ocr_summary_txt = str(ocr_res.get("summary") or "").strip()[:500] or None
+        ai_slip_code = str(extracted.get("slip_number") or extracted.get("delivery_order_no") or "").strip()[:100] or None
+        auto_note = (
+            f"Tự động xác thực từ {doc_label_vi} trên nhóm Zalo OA \"{gname}\" "
+            f"(người gửi: {sender_name}{weight_txt})"
+        )
+        slip_ts = msg_sent_at or datetime.now(VN_TIMEZONE)
+
+        if ord_status_cur in ("completed", "delivered"):
+            # Đơn đã Hoàn thành trước đó -> chỉ bổ sung ảnh/OCR nếu đang trống, giữ nguyên trạng thái
+            cur2.execute(
+                """UPDATE orders
+                   SET delivery_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_photo_url, '')), ''), %s),
+                       delivery_slip_time = COALESCE(delivery_slip_time, %s),
+                       delivery_slip_ocr_json = COALESCE(delivery_slip_ocr_json, %s::jsonb),
+                       delivery_slip_ocr_summary = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_ocr_summary, '')), ''), %s),
+                       weigh_slip_tonnage = COALESCE(NULLIF(weigh_slip_tonnage, 0), %s),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s""",
+                (saved_photo_url, slip_ts, ocr_json_str, ocr_summary_txt, net_tons, ord_id),
+            )
+            summary_txt = f"{doc_label_vi} hợp lệ khớp đơn {ord_code} (xe {ord_plate or '--'}{weight_txt}) — đơn đã ở trạng thái Hoàn thành."
+            _persist_zalo_message_slip_check(
+                cur2,
+                message_id=message_id,
+                check_status="already_completed",
+                order_id=ord_id,
+                order_code=ord_code,
+                summary=summary_txt,
+                detail_json={
+                    "image_url": img_url,
+                    "saved_photo_url": saved_photo_url,
+                    "doc_kind": doc_kind,
+                    "match_method": match_res.get("match_method"),
+                    "extracted": extracted,
+                },
+            )
+            c2.commit()
+            return {
+                "success": True,
+                "message_id": message_id,
+                "slip_check_status": "already_completed",
+                "order_id": ord_id,
+                "order_code": ord_code,
+                "order_status": ord_status_cur,
+                "summary": summary_txt,
+                "extracted": extracted,
+            }
+
+        # Chuyển trạng thái đơn hàng -> Hoàn thành ('completed') và gắn chứng từ + dữ liệu AI OCR
+        if doc_kind == "weigh_slip":
+            cur2.execute(
+                """UPDATE orders
+                   SET weigh_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(weigh_slip_photo_url, '')), ''), %s),
+                       weigh_slip_time = COALESCE(weigh_slip_time, %s),
+                       weigh_slip_code = COALESCE(NULLIF(TRIM(COALESCE(weigh_slip_code, '')), ''), %s),
+                       weigh_slip_tonnage = COALESCE(NULLIF(weigh_slip_tonnage, 0), %s),
+                       weigh_slip_ocr_json = %s::jsonb,
+                       weigh_slip_ocr_summary = %s,
+                       delivery_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_photo_url, '')), ''), %s),
+                       delivery_slip_time = COALESCE(delivery_slip_time, %s),
+                       delivery_slip_note = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_note, '')), ''), %s),
+                       delivery_slip_ocr_json = COALESCE(delivery_slip_ocr_json, %s::jsonb),
+                       delivery_slip_ocr_summary = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_ocr_summary, '')), ''), %s),
+                       status = 'completed',
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s""",
+                (
+                    saved_photo_url,
+                    slip_ts,
+                    ai_slip_code,
+                    net_tons,
+                    ocr_json_str,
+                    ocr_summary_txt,
+                    saved_photo_url,
+                    slip_ts,
+                    auto_note,
+                    ocr_json_str,
+                    ocr_summary_txt,
+                    ord_id,
+                ),
+            )
+        else:
+            cur2.execute(
+                """UPDATE orders
+                   SET delivery_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_photo_url, '')), ''), %s),
+                       delivery_slip_time = COALESCE(delivery_slip_time, %s),
+                       delivery_slip_note = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_note, '')), ''), %s),
+                       delivery_slip_ocr_json = %s::jsonb,
+                       delivery_slip_ocr_summary = %s,
+                       weigh_slip_code = COALESCE(NULLIF(TRIM(COALESCE(weigh_slip_code, '')), ''), %s),
+                       weigh_slip_tonnage = COALESCE(NULLIF(weigh_slip_tonnage, 0), %s),
+                       status = 'completed',
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s""",
+                (
+                    saved_photo_url,
+                    slip_ts,
+                    auto_note,
+                    ocr_json_str,
+                    ocr_summary_txt,
+                    ai_slip_code,
+                    net_tons,
+                    ord_id,
+                ),
+            )
+
+        summary_txt = (
+            f"Đã xác thực {doc_label_vi} hợp lệ (xe {ord_plate or extracted.get('plate_number') or '--'}{weight_txt}) "
+            f"-> Chuyển đơn {ord_code} sang Hoàn thành."
+        )
+        _persist_zalo_message_slip_check(
+            cur2,
+            message_id=message_id,
+            check_status="completed_order",
+            order_id=ord_id,
+            order_code=ord_code,
+            summary=summary_txt,
+            detail_json={
+                "image_url": img_url,
+                "saved_photo_url": saved_photo_url,
+                "doc_kind": doc_kind,
+                "match_method": match_res.get("match_method"),
+                "previous_status": ord_status_cur,
+                "new_status": "completed",
+                "extracted": extracted,
+            },
+        )
+        try:
+            log_driver_activity(
+                cur2,
+                user_id=None,
+                username="zalo_oa_auto",
+                full_name=actor,
+                role_code="system",
+                action="ORDER_ZALO_SLIP_AUTO_COMPLETE",
+                action_detail=f"{summary_txt} (Nhóm Zalo: {gname}, người gửi: {sender_name})",
+                plate=ord_plate or (extracted.get("plate_number") or ""),
+            )
+        except Exception:
+            pass
+        c2.commit()
+        emitted_order_event = {
+            "order_id": ord_id,
+            "order_code": ord_code,
+            "plate_number": ord_plate,
+            "status": "completed",
+            "source": "zalo_oa_group_slip",
+            "group_id": gid,
+            "message_id": message_id,
+        }
+    except Exception as exc:
+        try:
+            c2.rollback()
+        except Exception:
+            pass
+        err_msg = f"Lỗi cập nhật đơn hàng từ phiếu Zalo: {exc}"
+        return {
+            "success": False,
+            "message_id": message_id,
+            "slip_check_status": "error",
+            "summary": err_msg,
+        }
+    finally:
+        cur2.close()
+        c2.close()
+
+    if emitted_order_event is not None:
+        try:
+            _emit_event("order_updated", emitted_order_event)
+        except Exception:
+            pass
+        print(
+            f"[zalo_oa_slip] Tự động hoàn thành đơn #{emitted_order_event['order_id']} "
+            f"({emitted_order_event['order_code']}) từ tin nhắn #{message_id} nhóm {gid}"
+        )
+
+    return {
+        "success": True,
+        "message_id": message_id,
+        "slip_check_status": "completed_order",
+        "order_id": ord_id,
+        "order_code": ord_code,
+        "order_status": "completed",
+        "summary": summary_txt,
+        "extracted": extracted,
+    }
+
+
+def _dispatch_zalo_group_slip_verify_background(message_id: int) -> None:
+    """Chạy kiểm tra AI phiếu cân / phiếu giao của tin nhắn nhóm Zalo OA ở luồng nền, không chặn webhook."""
+    def _worker():
+        acquired = _ZALO_SLIP_VERIFY_SEM.acquire(timeout=180)
+        if not acquired:
+            print(f"[zalo_oa_slip] Hàng đợi AI quá bận, bỏ qua tự kiểm tra tin nhắn #{message_id}")
+            return
+        try:
+            _verify_and_complete_order_from_zalo_message(
+                message_id,
+                force=False,
+                actor="Zalo OA Webhook (Tự động)",
+            )
+        except Exception as e:
+            print(f"[zalo_oa_slip] Lỗi nền khi kiểm tra phiếu tin nhắn #{message_id}: {e}")
+        finally:
+            _ZALO_SLIP_VERIFY_SEM.release()
+
+    threading.Thread(
+        target=_worker,
+        name=f"zalo-slip-verify-{message_id}",
+        daemon=True,
+    ).start()
+
+
+class ZaloVerifySlipIn(BaseModel):
+    force: bool = True
+
+
+class ZaloVerifyGroupSlipsIn(BaseModel):
+    limit: int = Field(default=10, ge=1, le=30)
+    force: bool = False
+
+
+@app.post("/api/v1/zalo-oa/chat-groups/{group_id}/messages/{message_id}/verify-slip")
+def zalo_oa_verify_group_message_slip(
+    group_id: str,
+    message_id: int,
+    body: Optional[ZaloVerifySlipIn] = Body(default=None),
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Kiểm tra 1 ảnh phiếu cân / phiếu giao trên nhóm Zalo OA; nếu hợp lệ và khớp đơn thì chuyển Hoàn thành."""
+    gid = (group_id or "").strip()
+    if not gid:
+        raise HTTPException(status_code=400, detail="Thiếu mã nhóm Zalo OA")
+    req = body if isinstance(body, ZaloVerifySlipIn) else ZaloVerifySlipIn()
+    actor = current_user.get("full_name") or current_user.get("username") or "Điều phối"
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT id, group_id FROM zalo_oa_group_messages WHERE id = %s AND group_id = %s LIMIT 1",
+            (message_id, gid),
+        )
+        found = cur.fetchone()
+    finally:
+        cur.close()
+        conn.close()
+    if not found:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tin nhắn trong nhóm Zalo OA này")
+
+    return _verify_and_complete_order_from_zalo_message(
+        message_id,
+        force=req.force,
+        actor=actor,
+    )
+
+
+@app.post("/api/v1/zalo-oa/chat-groups/{group_id}/verify-slips")
+def zalo_oa_verify_group_slips(
+    group_id: str,
+    body: Optional[ZaloVerifyGroupSlipsIn] = Body(default=None),
+    current_user: dict = Depends(require_dispatch_staff),
+):
+    """Quét và kiểm tra các ảnh phiếu cân / phiếu giao gần đây trong 1 nhóm Zalo OA để tự động chốt Hoàn thành đơn."""
+    gid = (group_id or "").strip()
+    if not gid:
+        raise HTTPException(status_code=400, detail="Thiếu mã nhóm Zalo OA")
+    req = body if isinstance(body, ZaloVerifyGroupSlipsIn) else ZaloVerifyGroupSlipsIn()
+    actor = current_user.get("full_name") or current_user.get("username") or "Điều phối"
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        if req.force:
+            cur.execute(
+                """SELECT id
+                   FROM zalo_oa_group_messages
+                   WHERE group_id = %s
+                     AND direction = 'incoming'
+                     AND (msg_type IN ('image', 'photo') OR jsonb_array_length(COALESCE(attachments, '[]'::jsonb)) > 0)
+                   ORDER BY sent_at DESC, id DESC
+                   LIMIT %s""",
+                (gid, req.limit),
+            )
+        else:
+            cur.execute(
+                """SELECT id
+                   FROM zalo_oa_group_messages
+                   WHERE group_id = %s
+                     AND direction = 'incoming'
+                     AND (msg_type IN ('image', 'photo') OR jsonb_array_length(COALESCE(attachments, '[]'::jsonb)) > 0)
+                     AND COALESCE(TRIM(slip_check_status), '') IN ('', 'error')
+                   ORDER BY sent_at DESC, id DESC
+                   LIMIT %s""",
+                (gid, req.limit),
+            )
+        msg_ids = [int(r["id"]) for r in cur.fetchall()]
+    finally:
+        cur.close()
+        conn.close()
+
+    results = []
+    completed_orders = []
+    already_completed = 0
+    invalid_count = 0
+    unmatched_count = 0
+    error_count = 0
+
+    for mid in msg_ids:
+        res = _verify_and_complete_order_from_zalo_message(
+            mid,
+            force=True,
+            actor=actor,
+        )
+        st = res.get("slip_check_status")
+        if st in ("skipped_outgoing", "no_image"):
+            continue
+        results.append(res)
+        if st == "completed_order":
+            completed_orders.append({
+                "message_id": mid,
+                "order_id": res.get("order_id"),
+                "order_code": res.get("order_code"),
+                "summary": res.get("summary"),
+            })
+        elif st == "already_completed":
+            already_completed += 1
+        elif st == "invalid_slip":
+            invalid_count += 1
+        elif st == "unmatched":
+            unmatched_count += 1
+        elif st == "error":
+            error_count += 1
+
+    if completed_orders:
+        codes = ", ".join(str(x.get("order_code") or f"#{x.get('order_id')}") for x in completed_orders)
+        summary_msg = (
+            f"Đã kiểm tra {len(results)} ảnh phiếu: tự động chuyển {len(completed_orders)} đơn sang Hoàn thành ({codes})."
+        )
+    elif results:
+        summary_msg = (
+            f"Đã kiểm tra {len(results)} ảnh phiếu: {already_completed} đơn đã hoàn thành trước đó, "
+            f"{unmatched_count} chưa khớp đơn, {invalid_count} không phải phiếu hợp lệ."
+        )
+    else:
+        summary_msg = "Không có ảnh phiếu mới nào cần kiểm tra trong nhóm này."
+
+    return {
+        "success": True,
+        "group_id": gid,
+        "checked": len(results),
+        "completed_count": len(completed_orders),
+        "completed_orders": completed_orders,
+        "already_completed": already_completed,
+        "invalid_count": invalid_count,
+        "unmatched_count": unmatched_count,
+        "error_count": error_count,
+        "results": results,
+        "message": summary_msg,
+    }
 
 
 class ZaloGroupRenameIn(BaseModel):
@@ -4387,6 +6670,43 @@ def _format_odo_display(val: Optional[float]) -> str:
         return ""
 
 
+VN_TIMEZONE = timezone(timedelta(hours=7))
+
+
+def _get_local_timezone():
+    return datetime.now().astimezone().tzinfo or VN_TIMEZONE
+
+
+def _coerce_datetime_to_vn(
+    value,
+    *,
+    naive_tz=None,
+) -> Optional[datetime]:
+    """Chuẩn hóa datetime (hoặc chuỗi ISO) về múi giờ Việt Nam (UTC+7).
+
+    - Giá trị đã có tzinfo (TIMESTAMPTZ từ PostgreSQL hoặc ISO có offset): quy đổi thẳng về UTC+7.
+    - Giá trị naive (không có tzinfo, VD cột TIMESTAMP cũ hoặc datetime cục bộ):
+      gắn múi giờ cục bộ của máy chủ trước khi quy đổi về UTC+7 để tránh cộng dồn +7 giờ.
+    """
+    if value is None:
+        return None
+    dt = value
+    if isinstance(dt, str):
+        raw = dt.strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except Exception:
+            return None
+    if not isinstance(dt, datetime):
+        return None
+    if dt.tzinfo is None:
+        assumed_tz = naive_tz or _get_local_timezone()
+        return dt.replace(tzinfo=assumed_tz).astimezone(VN_TIMEZONE)
+    return dt.astimezone(VN_TIMEZONE)
+
+
 def _format_order_step_zalo_message(
     order_row: dict,
     ptype: str,
@@ -4405,12 +6725,7 @@ def _format_order_step_zalo_message(
         "title": ORDER_PHOTO_GEO_LABELS.get(ptype, ptype),
         "doc_label": "Ảnh chứng từ",
     }
-    tz_vn = timezone(timedelta(hours=7))
-    ts = event_time or datetime.now(tz_vn)
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc).astimezone(tz_vn)
-    else:
-        ts = ts.astimezone(tz_vn)
+    ts = _coerce_datetime_to_vn(event_time) or datetime.now(VN_TIMEZONE)
     time_str = ts.strftime("%H:%M %d/%m/%Y")
 
     order_code = (order_row.get("order_code") or f"#{order_row.get('id', '')}").strip()
@@ -4515,6 +6830,27 @@ def _zalo_send_group_photo_message(
     if err_code in (-216, -124, -14014):
         raise ZaloAuthRequired(data.get("message") or "Access token Zalo không hợp lệ")
     if err_code == 0:
+        try:
+            sent_msg_id = str((data.get("data") or {}).get("message_id") or "").strip() or None
+            atts = (
+                [{"type": "image", "url": clean_img, "thumbnail": clean_img}]
+                if "attachment" in msg_obj and clean_img
+                else []
+            )
+            _save_zalo_group_message(
+                group_id=group_id,
+                event_name="oa_send_group_image" if atts else "oa_send_group_text",
+                direction="outgoing",
+                zalo_msg_id=sent_msg_id,
+                sender_name="Zalo OA Sao Mai",
+                msg_type="image" if atts else "text",
+                text_content=clean_text,
+                attachments=atts,
+                sent_at=datetime.now(VN_TIMEZONE),
+                raw_payload={"api_response": data, "mode": "media" if atts else "text"},
+            )
+        except Exception:
+            pass
         return {"ok": True, "mode": "media" if "attachment" in msg_obj else "text", "data": data}
 
     # Nếu gửi media attachment lỗi (ví dụ URL nội bộ không public), thử fallback kèm đường dẫn ảnh
@@ -4528,6 +6864,22 @@ def _zalo_send_group_photo_message(
         )
         data_fb = res_fb.json()
         if data_fb.get("error", 0) == 0:
+            try:
+                sent_msg_id = str((data_fb.get("data") or {}).get("message_id") or "").strip() or None
+                _save_zalo_group_message(
+                    group_id=group_id,
+                    event_name="oa_send_group_text",
+                    direction="outgoing",
+                    zalo_msg_id=sent_msg_id,
+                    sender_name="Zalo OA Sao Mai",
+                    msg_type="text",
+                    text_content=fallback_text,
+                    attachments=[],
+                    sent_at=datetime.now(VN_TIMEZONE),
+                    raw_payload={"api_response": data_fb, "mode": "text_fallback"},
+                )
+            except Exception:
+                pass
             return {
                 "ok": True,
                 "mode": "text_fallback",
@@ -5066,6 +7418,23 @@ def zalo_oa_send_group_message(group_id: str, body: ZaloGroupMessageIn, current_
         raise HTTPException(status_code=502, detail=f"Không gọi được Zalo: {e}")
     if data.get("error") and data.get("error") != 0:
         raise HTTPException(status_code=502, detail=f"Zalo trả lỗi: {data.get('message')} (mã {data.get('error')})")
+    try:
+        sent_msg_id = str((data.get("data") or {}).get("message_id") or "").strip() or None
+        sender_label = (current_user.get("full_name") or current_user.get("username") or "Zalo OA Sao Mai").strip()
+        _save_zalo_group_message(
+            group_id=group_id,
+            event_name="oa_send_group_text",
+            direction="outgoing",
+            zalo_msg_id=sent_msg_id,
+            sender_name=f"Zalo OA ({sender_label})",
+            msg_type="text",
+            text_content=body.text,
+            attachments=[],
+            sent_at=datetime.now(VN_TIMEZONE),
+            raw_payload={"api_response": data, "sent_by": current_user.get("username")},
+        )
+    except Exception:
+        pass
     return {"success": True, "data": data}
 
 
@@ -9589,21 +11958,12 @@ _TRANSPORT_TYPE_VI_MAP = {
 def _fmt_excel_dt_vn(value) -> str:
     if value is None:
         return ""
-    dt = value
-    if isinstance(dt, str):
-        raw = dt.strip()
-        if not raw:
-            return ""
-        try:
-            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        except Exception:
-            return raw
-    if isinstance(dt, datetime):
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        dt_vn = dt.astimezone(timezone(timedelta(hours=7)))
+    if isinstance(value, str) and not value.strip():
+        return ""
+    dt_vn = _coerce_datetime_to_vn(value)
+    if dt_vn is not None:
         return dt_vn.strftime("%d/%m/%Y %H:%M")
-    return str(dt)
+    return value.strip() if isinstance(value, str) else str(value)
 
 
 def _match_customer_for_order(

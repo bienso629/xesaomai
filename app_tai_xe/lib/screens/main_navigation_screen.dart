@@ -807,7 +807,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 12),
                     child: Text(
-                      "Phiên bản hệ thống: v2.10.0",
+                      "Phiên bản hệ thống: v2.11.0",
                       style: TextStyle(fontSize: 11, color: Colors.white38),
                       textAlign: TextAlign.center,
                     ),

@@ -20753,6 +20753,85 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
     }
   }
 
+  bool _isRetakeRequested(Map<String, dynamic>? record) {
+    return (record?['flag_status'] ?? '').toString().trim().toLowerCase() ==
+        'rejected';
+  }
+
+  Widget _buildRejectedHiddenPhotosNotice(Map<String, dynamic> record) {
+    final reason = (record['flag_reason'] ?? '').toString().trim();
+    return Container(
+      key: const Key('supervisor_inspection_rejected_photos_hidden'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Colors.red.shade50,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: Colors.red.shade200),
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 500),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.hide_image_outlined,
+                size: 42,
+                color: Colors.red.shade700,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                "5 ảnh chụp chưa đạt yêu cầu",
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.red.shade800,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                "Lượt kiểm tra này đang ở trạng thái Yêu cầu chụp lại. Đang chờ tài xế chụp lại bộ 5 ảnh mới.",
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: Colors.grey.shade800,
+                  height: 1.4,
+                ),
+              ),
+              if (reason.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: Colors.red.shade200),
+                  ),
+                  child: Text(
+                    "Ghi chú yêu cầu chụp lại: $reason",
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Colors.red.shade900,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildPhotoThumbnail(String title, String? url, IconData icon) {
     final bool hasPhoto = url != null && url.isNotEmpty;
 
@@ -21058,46 +21137,51 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
           ),
         ),
         Expanded(
-          child: ListView.separated(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            itemCount: _sliderPhotoFields.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 8),
-            itemBuilder: (ctx, i) {
-              final title = _sliderPhotoFields[i][0];
-              final url = rec[_sliderPhotoFields[i][1]];
-              return Container(
-                height: isDesktop ? 230 : 190,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: Colors.grey.shade300),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Container(
-                      height: 26,
-                      color: Colors.grey.shade200,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        title,
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.black87,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+          child: _isRetakeRequested(rec)
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: _buildRejectedHiddenPhotosNotice(rec),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  itemCount: _sliderPhotoFields.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  itemBuilder: (ctx, i) {
+                    final title = _sliderPhotoFields[i][0];
+                    final url = rec[_sliderPhotoFields[i][1]];
+                    return Container(
+                      height: isDesktop ? 230 : 190,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.grey.shade300),
                       ),
-                    ),
-                    Expanded(child: _sliderImageOrPlaceholder(url)),
-                  ],
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Container(
+                            height: 26,
+                            color: Colors.grey.shade200,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              title,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.black87,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Expanded(child: _sliderImageOrPlaceholder(url)),
+                        ],
+                      ),
+                    );
+                  },
                 ),
-              );
-            },
-          ),
         ),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -21242,18 +21326,46 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                   Expanded(
                                     child: ClipRRect(
                                       borderRadius: BorderRadius.circular(4),
-                                      child: _sliderImageOrPlaceholder(
-                                        recA[f[1]],
-                                      ),
+                                      child: _isRetakeRequested(recA)
+                                          ? Container(
+                                              color: Colors.red.shade50,
+                                              alignment: Alignment.center,
+                                              child: Text(
+                                                "Ảnh đã ẩn (Yêu cầu chụp lại)",
+                                                textAlign: TextAlign.center,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: Colors.red.shade800,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            )
+                                          : _sliderImageOrPlaceholder(
+                                              recA[f[1]],
+                                            ),
                                     ),
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: ClipRRect(
                                       borderRadius: BorderRadius.circular(4),
-                                      child: _sliderImageOrPlaceholder(
-                                        recB[f[1]],
-                                      ),
+                                      child: _isRetakeRequested(recB)
+                                          ? Container(
+                                              color: Colors.red.shade50,
+                                              alignment: Alignment.center,
+                                              child: Text(
+                                                "Ảnh đã ẩn (Yêu cầu chụp lại)",
+                                                textAlign: TextAlign.center,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: Colors.red.shade800,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            )
+                                          : _sliderImageOrPlaceholder(
+                                              recB[f[1]],
+                                            ),
                                     ),
                                   ),
                                 ],
@@ -21799,44 +21911,51 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                     ),
                                     const SizedBox(height: 12),
 
-                                    // Lưới 5 ảnh hoặc trình chiếu Tiến Lùi theo thời gian
+                                    // Lưới 5 ảnh hoặc trình chiếu Tiến Lùi theo thời gian (ẩn 5 ảnh khi bị Yêu cầu chụp lại)
                                     Expanded(
                                       child: _showTimeSlider
                                           ? _buildTimeSliderViewer(isDesktop)
-                                          : GridView.count(
-                                              crossAxisCount: isDesktop ? 3 : 2,
-                                              crossAxisSpacing: 10,
-                                              mainAxisSpacing: 10,
-                                              childAspectRatio: 1.25,
-                                              children: [
-                                                _buildPhotoThumbnail(
-                                                  "1. Gầm trước xe",
-                                                  _selectedRecord!['img_front_underbody'],
-                                                  Icons.front_hand_outlined,
-                                                ),
-                                                _buildPhotoThumbnail(
-                                                  "2. Bầu vi sai & Gầm sau",
-                                                  _selectedRecord!['img_rear_underbody'],
-                                                  Icons
-                                                      .settings_suggest_outlined,
-                                                ),
-                                                _buildPhotoThumbnail(
-                                                  "3. Hông trái xe",
-                                                  _selectedRecord!['img_left_side'],
-                                                  Icons.compare_arrows_outlined,
-                                                ),
-                                                _buildPhotoThumbnail(
-                                                  "4. Hông phải xe",
-                                                  _selectedRecord!['img_right_side'],
-                                                  Icons.swap_horiz_outlined,
-                                                ),
-                                                _buildPhotoThumbnail(
-                                                  "5. Táp-lô & Đồng hồ ODO",
-                                                  _selectedRecord!['img_dashboard'],
-                                                  Icons.speed_outlined,
-                                                ),
-                                              ],
-                                            ),
+                                          : (_isRetakeRequested(_selectedRecord)
+                                              ? _buildRejectedHiddenPhotosNotice(
+                                                  _selectedRecord!,
+                                                )
+                                              : GridView.count(
+                                                  crossAxisCount:
+                                                      isDesktop ? 3 : 2,
+                                                  crossAxisSpacing: 10,
+                                                  mainAxisSpacing: 10,
+                                                  childAspectRatio: 1.25,
+                                                  children: [
+                                                    _buildPhotoThumbnail(
+                                                      "1. Gầm trước xe",
+                                                      _selectedRecord!['img_front_underbody'],
+                                                      Icons.front_hand_outlined,
+                                                    ),
+                                                    _buildPhotoThumbnail(
+                                                      "2. Bầu vi sai & Gầm sau",
+                                                      _selectedRecord!['img_rear_underbody'],
+                                                      Icons
+                                                          .settings_suggest_outlined,
+                                                    ),
+                                                    _buildPhotoThumbnail(
+                                                      "3. Hông trái xe",
+                                                      _selectedRecord!['img_left_side'],
+                                                      Icons
+                                                          .compare_arrows_outlined,
+                                                    ),
+                                                    _buildPhotoThumbnail(
+                                                      "4. Hông phải xe",
+                                                      _selectedRecord!['img_right_side'],
+                                                      Icons
+                                                          .swap_horiz_outlined,
+                                                    ),
+                                                    _buildPhotoThumbnail(
+                                                      "5. Táp-lô & Đồng hồ ODO",
+                                                      _selectedRecord!['img_dashboard'],
+                                                      Icons.speed_outlined,
+                                                    ),
+                                                  ],
+                                                )),
                                     ),
                                     const SizedBox(height: 12),
 

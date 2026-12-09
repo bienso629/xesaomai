@@ -1,7 +1,7 @@
 import json
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1037,6 +1037,58 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
             tonnage=35340.0,
         )
         self.assertIn("35.34 tấn (35.340 kg)", msg_kg)
+
+    def test_step4_zalo_event_time_does_not_double_shift_vn_timezone(self):
+        order = {
+            "id": 787,
+            "order_code": "1333",
+            "assigned_vehicle_plate": "50H-449.66",
+            "customer_code": "T_SMC (Phú Hữu)",
+        }
+        tz_vn = timezone(timedelta(hours=7))
+
+        # 1. TIMESTAMPTZ trả về từ PostgreSQL ở múi giờ Asia/Ho_Chi_Minh (+07:00)
+        ts_vn_aware = datetime(2026, 12, 4, 11, 18, 51, tzinfo=tz_vn)
+        msg_vn = backend_main._format_order_step_zalo_message(
+            order, "delivery_slip", "Tài xế A", event_time=ts_vn_aware
+        )
+        self.assertIn("- Thời gian ghi nhận: 11:18 04/12/2026", msg_vn)
+        self.assertNotIn("18:18 04/12/2026", msg_vn)
+
+        # 2. TIMESTAMPTZ trả về ở UTC (+00:00) -> quy đổi đúng sang +07:00
+        ts_utc_aware = datetime(2026, 12, 4, 4, 18, 51, tzinfo=timezone.utc)
+        msg_utc = backend_main._format_order_step_zalo_message(
+            order, "delivery_slip", "Tài xế A", event_time=ts_utc_aware
+        )
+        self.assertIn("- Thời gian ghi nhận: 11:18 04/12/2026", msg_utc)
+
+        # 3. Naive datetime từ cột TIMESTAMP cũ khi máy chủ chạy Asia/Ho_Chi_Minh (+07:00):
+        # tuyệt đối KHÔNG cộng thêm +7 giờ thành 18:18
+        ts_naive_vn = datetime(2026, 12, 4, 11, 18, 51)
+        with patch.object(backend_main, "_get_local_timezone", return_value=tz_vn):
+            msg_naive_vn = backend_main._format_order_step_zalo_message(
+                order, "delivery_slip", "Tài xế A", event_time=ts_naive_vn
+            )
+            excel_naive_vn = backend_main._fmt_excel_dt_vn(ts_naive_vn)
+        self.assertIn("- Thời gian ghi nhận: 11:18 04/12/2026", msg_naive_vn)
+        self.assertNotIn("18:18 04/12/2026", msg_naive_vn)
+        self.assertEqual(excel_naive_vn, "04/12/2026 11:18")
+
+        # 4. Naive datetime khi máy chủ chạy UTC -> quy đổi sang +07:00
+        ts_naive_utc = datetime(2026, 12, 4, 4, 18, 51)
+        with patch.object(backend_main, "_get_local_timezone", return_value=timezone.utc):
+            msg_naive_utc = backend_main._format_order_step_zalo_message(
+                order, "delivery_slip", "Tài xế A", event_time=ts_naive_utc
+            )
+            excel_naive_utc = backend_main._fmt_excel_dt_vn(ts_naive_utc)
+        self.assertIn("- Thời gian ghi nhận: 11:18 04/12/2026", msg_naive_utc)
+        self.assertEqual(excel_naive_utc, "04/12/2026 11:18")
+
+        # 5. Đảm bảo DDL startup có lệnh nâng cấp cột delivery_slip_time / weigh_slip_time sang TIMESTAMPTZ
+        ddl_joined = "\n".join(backend_main.ORDER_ATTACHMENT_DDL)
+        self.assertIn("TYPE TIMESTAMP WITH TIME ZONE", ddl_joined)
+        self.assertIn("'delivery_slip_time'", ddl_joined)
+        self.assertIn("'weigh_slip_time'", ddl_joined)
 
 
 if __name__ == "__main__":

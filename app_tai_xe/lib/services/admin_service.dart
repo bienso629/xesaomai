@@ -608,9 +608,75 @@ class AdminService {
   static Future<Map<String, dynamic>> fetchZaloOaGroups() =>
       _zaloCall('GET', 'groups');
 
-  /// Danh sách nhóm hội thoại mà OA đang tham gia (group_id học qua webhook)
+  /// Danh sách nhóm hội thoại mà OA đang tham gia (kèm thống kê tin nhắn nhóm)
   static Future<Map<String, dynamic>> fetchZaloOaChatGroups() =>
       _zaloCall('GET', 'chat-groups');
+
+  /// Lấy danh sách tin nhắn đã ghi nhận của một nhóm Zalo OA (theo dõi realtime qua webhook)
+  static Future<Map<String, dynamic>> fetchZaloOaGroupMessages(
+    String groupId, {
+    int limit = 50,
+    int? beforeId,
+    int? afterId,
+    String? search,
+  }) {
+    final qp = <String, String>{'limit': '$limit'};
+    if (beforeId != null) qp['before_id'] = '$beforeId';
+    if (afterId != null) qp['after_id'] = '$afterId';
+    if (search != null && search.trim().isNotEmpty) {
+      qp['search'] = search.trim();
+    }
+    final qs = Uri(queryParameters: qp).query;
+    return _zaloCall(
+      'GET',
+      'chat-groups/${Uri.encodeComponent(groupId)}/messages?$qs',
+    );
+  }
+
+  /// Đồng bộ lịch sử tin nhắn cũ của một nhóm Zalo OA từ API /v3.0/oa/group/conversation
+  static Future<Map<String, dynamic>> syncZaloOaGroupMessages(
+    String groupId, {
+    int maxMessages = 200,
+  }) => _zaloCall(
+    'POST',
+    'chat-groups/${Uri.encodeComponent(groupId)}/messages/sync',
+    body: {'max_messages': maxMessages},
+    timeoutSeconds: 60,
+  );
+
+  /// Đồng bộ lịch sử tin nhắn cũ từ Zalo OA cho toàn bộ nhóm đã lưu
+  static Future<Map<String, dynamic>> syncAllZaloOaGroupMessages({
+    int maxMessagesPerGroup = 100,
+  }) => _zaloCall(
+    'POST',
+    'chat-groups/messages/sync-all',
+    body: {'max_messages_per_group': maxMessagesPerGroup},
+    timeoutSeconds: 120,
+  );
+
+  /// Kiểm tra 1 ảnh phiếu cân / phiếu giao trên nhóm Zalo OA bằng AI; hợp lệ & khớp đơn -> Hoàn thành
+  static Future<Map<String, dynamic>> verifyZaloOaGroupMessageSlip(
+    String groupId,
+    int messageId, {
+    bool force = true,
+  }) => _zaloCall(
+    'POST',
+    'chat-groups/${Uri.encodeComponent(groupId)}/messages/$messageId/verify-slip',
+    body: {'force': force},
+    timeoutSeconds: 120,
+  );
+
+  /// Quét và kiểm tra các ảnh phiếu cân / phiếu giao gần đây trong 1 nhóm Zalo OA -> tự chốt Hoàn thành đơn
+  static Future<Map<String, dynamic>> verifyZaloOaGroupSlips(
+    String groupId, {
+    int limit = 10,
+    bool force = false,
+  }) => _zaloCall(
+    'POST',
+    'chat-groups/${Uri.encodeComponent(groupId)}/verify-slips',
+    body: {'limit': limit, 'force': force},
+    timeoutSeconds: 180,
+  );
 
   /// Kết nối Zalo OA và đồng bộ trực tiếp danh sách nhóm Zalo OA về phần mềm
   static Future<Map<String, dynamic>> refreshZaloOaChatGroups() =>

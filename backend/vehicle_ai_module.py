@@ -1523,7 +1523,10 @@ def run_order_slip_ocr(
     *,
     get_db: Optional[Callable],
     upload_dir: str,
-    photo_url: str,
+    photo_url: str = "",
+    image_bytes: Optional[bytes] = None,
+    image_mime_type: str = "image/jpeg",
+    image_filename: Optional[str] = None,
     plate_number: Optional[str] = None,
     order_code: Optional[str] = None,
     step_label: Optional[str] = None,
@@ -1536,14 +1539,23 @@ def run_order_slip_ocr(
     """
     plate = (plate_number or "").strip() or "UNKNOWN"
     step_txt = (step_label or "").strip() or "Phiếu cân / Giao hàng"
-    norm_photo_url = _normalize_upload_ref(photo_url)
+    norm_photo_url = _normalize_upload_ref(photo_url) if photo_url else ""
 
-    image_entry = _read_upload_image_b64(
-        photo_url,
-        upload_dir,
-        f"Ảnh {step_txt}",
-        os.path.basename((norm_photo_url or "weigh_slip.jpg").split("?", 1)[0]) or "weigh_slip.jpg",
-    )
+    if image_bytes:
+        fname = (image_filename or "").strip() or "zalo_slip.jpg"
+        image_entry = {
+            "label": f"Ảnh {step_txt}",
+            "filename": fname,
+            "mime_type": (image_mime_type or "image/jpeg").strip() or "image/jpeg",
+            "base64": base64.b64encode(image_bytes).decode("ascii"),
+        }
+    else:
+        image_entry = _read_upload_image_b64(
+            photo_url,
+            upload_dir,
+            f"Ảnh {step_txt}",
+            os.path.basename((norm_photo_url or "weigh_slip.jpg").split("?", 1)[0]) or "weigh_slip.jpg",
+        )
     if not image_entry:
         return {
             "success": False,

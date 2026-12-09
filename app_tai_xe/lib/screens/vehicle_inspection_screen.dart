@@ -9,7 +9,19 @@ import '../services/admin_service.dart';
 import '../widgets/assign_order_approve_dialog.dart';
 
 class VehicleInspectionReviewScreen extends StatefulWidget {
-  const VehicleInspectionReviewScreen({super.key});
+  final Future<List<dynamic>> Function({String? plateNumber, String? date})?
+      fetchInspectionsOverride;
+  final Future<Map<String, dynamic>> Function(
+    int inspectionId, {
+    required String flagStatus,
+    String? flagReason,
+  })? reviewInspectionOverride;
+
+  const VehicleInspectionReviewScreen({
+    super.key,
+    this.fetchInspectionsOverride,
+    this.reviewInspectionOverride,
+  });
 
   @override
   State<VehicleInspectionReviewScreen> createState() =>
@@ -71,7 +83,8 @@ class _VehicleInspectionReviewScreenState
         ? "${_filterDate!.year.toString().padLeft(4, '0')}-${_filterDate!.month.toString().padLeft(2, '0')}-${_filterDate!.day.toString().padLeft(2, '0')}"
         : null;
 
-    final data = await AdminService.fetchInspections(
+    final data = await (widget.fetchInspectionsOverride ??
+        AdminService.fetchInspections)(
       plateNumber: _filterPlate.isNotEmpty ? _filterPlate : null,
       date: dateStr,
     );
@@ -96,6 +109,13 @@ class _VehicleInspectionReviewScreenState
           final oldReason = (_selectedRecord?['flag_reason'] ?? '').toString();
           newSelected = matched;
           _selectedRecord = matched;
+          // Đồng bộ lại bản ghi trong _plateHistory để tránh hiển thị trạng thái cũ khi bấm slide
+          final histIdx = _plateHistory.indexWhere(
+            (e) => _focusIdOf(e) == prevSelectedId,
+          );
+          if (histIdx >= 0) {
+            _plateHistory[histIdx] = matched;
+          }
           // Chỉ đồng bộ lại text ghi chú nếu người dùng chưa sửa nội dung khác với bản ghi cũ
           if (_noteCtrl.text == oldReason) {
             _noteCtrl.text = (matched['flag_reason'] ?? '').toString();
@@ -191,7 +211,8 @@ class _VehicleInspectionReviewScreenState
   /// Tải toàn bộ lịch sử chụp 5 ảnh của một biển số (mọi ngày), sắp xếp theo ngày tăng dần.
   /// Cùng một ngày có nhiều lượt chụp thì lượt mới nhất (id lớn) đứng sau để slide tới được lượt mới.
   Future<void> _loadPlateHistory(String plate, {int? focusInspectionId}) async {
-    final data = await AdminService.fetchInspections(plateNumber: plate);
+    final data = await (widget.fetchInspectionsOverride ??
+        AdminService.fetchInspections)(plateNumber: plate);
     final list = [...data];
     list.sort((a, b) {
       final dateA = (a['check_date'] ?? '').toString();
@@ -380,7 +401,8 @@ class _VehicleInspectionReviewScreenState
     final int inspId = _selectedRecord!['id'];
     setState(() => _isSubmitting = true);
 
-    final res = await AdminService.reviewInspection(
+    final res = await (widget.reviewInspectionOverride ??
+        AdminService.reviewInspection)(
       inspId,
       flagStatus: status,
       flagReason: _noteCtrl.text.trim(),
@@ -415,6 +437,85 @@ class _VehicleInspectionReviewScreenState
         );
       }
     }
+  }
+
+  bool _isRetakeRequested(Map<String, dynamic>? record) {
+    return (record?['flag_status'] ?? '').toString().trim().toLowerCase() ==
+        'rejected';
+  }
+
+  Widget _buildRejectedHiddenPhotosNotice(Map<String, dynamic> record) {
+    final reason = (record['flag_reason'] ?? '').toString().trim();
+    return Container(
+      key: const Key('vehicle_inspection_rejected_photos_hidden'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(24),
+      decoration: BoxDecoration(
+        color: Colors.red.shade50,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: Colors.red.shade200),
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.hide_image_outlined,
+                size: 46,
+                color: Colors.red.shade700,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                "5 ảnh chụp chưa đạt yêu cầu",
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.red.shade800,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                "Lượt kiểm tra này đang ở trạng thái Yêu cầu chụp lại. Đang chờ tài xế chụp lại bộ 5 ảnh mới.",
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Colors.grey.shade800,
+                  height: 1.4,
+                ),
+              ),
+              if (reason.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: Colors.red.shade200),
+                  ),
+                  child: Text(
+                    "Ghi chú yêu cầu chụp lại: $reason",
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: Colors.red.shade900,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _buildPhotoThumbnail(String title, String? url, IconData icon) {
@@ -1376,41 +1477,45 @@ class _VehicleInspectionReviewScreenState
                                       _buildDayNavBar(),
                                       const SizedBox(height: 10),
 
-                                      // Lưới hiển thị 5 ảnh kiểm tra góc máy
+                                      // Lưới hiển thị 5 ảnh kiểm tra góc máy (ẩn toàn bộ 5 ảnh khi bị Yêu cầu chụp lại)
                                       Expanded(
-                                        child: GridView.count(
-                                          crossAxisCount: isDesktop ? 3 : 2,
-                                          crossAxisSpacing: 10,
-                                          mainAxisSpacing: 10,
-                                          childAspectRatio: 1.25,
-                                          children: [
-                                            _buildPhotoThumbnail(
-                                              "1. Gầm trước xe (Cản & Trục lái)",
-                                              _selectedRecord!['img_front_underbody'],
-                                              Icons.front_hand_outlined,
-                                            ),
-                                            _buildPhotoThumbnail(
-                                              "2. Bầu vi sai & Gầm sau xe",
-                                              _selectedRecord!['img_rear_underbody'],
-                                              Icons.settings_suggest_outlined,
-                                            ),
-                                            _buildPhotoThumbnail(
-                                              "3. Hông trái xe (Lốp & Bồn)",
-                                              _selectedRecord!['img_left_side'],
-                                              Icons.compare_arrows_outlined,
-                                            ),
-                                            _buildPhotoThumbnail(
-                                              "4. Hông phải xe (Bình dầu & Lốp)",
-                                              _selectedRecord!['img_right_side'],
-                                              Icons.swap_horiz_outlined,
-                                            ),
-                                            _buildPhotoThumbnail(
-                                              "5. Táp-lô & Đồng hồ ODO",
-                                              _selectedRecord!['img_dashboard'],
-                                              Icons.speed_outlined,
-                                            ),
-                                          ],
-                                        ),
+                                        child: _isRetakeRequested(_selectedRecord)
+                                            ? _buildRejectedHiddenPhotosNotice(
+                                                _selectedRecord!,
+                                              )
+                                            : GridView.count(
+                                                crossAxisCount: isDesktop ? 3 : 2,
+                                                crossAxisSpacing: 10,
+                                                mainAxisSpacing: 10,
+                                                childAspectRatio: 1.25,
+                                                children: [
+                                                  _buildPhotoThumbnail(
+                                                    "1. Gầm trước xe (Cản & Trục lái)",
+                                                    _selectedRecord!['img_front_underbody'],
+                                                    Icons.front_hand_outlined,
+                                                  ),
+                                                  _buildPhotoThumbnail(
+                                                    "2. Bầu vi sai & Gầm sau xe",
+                                                    _selectedRecord!['img_rear_underbody'],
+                                                    Icons.settings_suggest_outlined,
+                                                  ),
+                                                  _buildPhotoThumbnail(
+                                                    "3. Hông trái xe (Lốp & Bồn)",
+                                                    _selectedRecord!['img_left_side'],
+                                                    Icons.compare_arrows_outlined,
+                                                  ),
+                                                  _buildPhotoThumbnail(
+                                                    "4. Hông phải xe (Bình dầu & Lốp)",
+                                                    _selectedRecord!['img_right_side'],
+                                                    Icons.swap_horiz_outlined,
+                                                  ),
+                                                  _buildPhotoThumbnail(
+                                                    "5. Táp-lô & Đồng hồ ODO",
+                                                    _selectedRecord!['img_dashboard'],
+                                                    Icons.speed_outlined,
+                                                  ),
+                                                ],
+                                              ),
                                       ),
                                       const SizedBox(height: 12),
 
@@ -1525,7 +1630,13 @@ class _VehicleInspectionReviewScreenState
                                                             "Kiểm tra chất lượng xe",
                                                             style: TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
                                                           ),
-                                                          onPressed: _isAiChecking ? null : _runAiQualityCheck,
+                                                          onPressed:
+                                                              (_isAiChecking ||
+                                                                      _isRetakeRequested(
+                                                                        _selectedRecord,
+                                                                      ))
+                                                                  ? null
+                                                                  : _runAiQualityCheck,
                                                         ),
                                                       ),
 
@@ -1738,6 +1849,16 @@ class _VehicleInspectionReviewScreenState
     if (record == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("Chưa chọn lượt kiểm tra để phân tích")),
+      );
+      return;
+    }
+    if (_isRetakeRequested(record)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            "Lượt kiểm tra đang ở trạng thái Yêu cầu chụp lại, 5 ảnh đã được ẩn.",
+          ),
+        ),
       );
       return;
     }

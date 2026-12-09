@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../services/admin_service.dart';
 import '../services/app_state.dart';
+import '../widgets/zalo_oa_group_chat_dialog.dart';
 
 /// Màn hình Cấu hình Kết nối Zalo OA trong nhóm menu "Cấu hình".
 /// Chỉ Quản trị viên (admin), Quản lý (manager) và Điều phối viên (dispatcher)
@@ -16,6 +17,11 @@ class ZaloOaConfigScreen extends StatefulWidget {
       updateConfig;
   final Future<Map<String, dynamic>> Function()? refreshGroups;
   final Future<Map<String, dynamic>> Function()? requestAuthorizeUrl;
+  final ZaloChatGroupsFetcher? fetchChatGroups;
+  final ZaloGroupMessagesFetcher? fetchGroupMessages;
+  final ZaloGroupHistorySyncer? syncGroupMessages;
+  final ZaloAllGroupsHistorySyncer? syncAllGroupMessages;
+  final Duration? chatAutoPollInterval;
 
   const ZaloOaConfigScreen({
     super.key,
@@ -23,6 +29,11 @@ class ZaloOaConfigScreen extends StatefulWidget {
     this.updateConfig,
     this.refreshGroups,
     this.requestAuthorizeUrl,
+    this.fetchChatGroups,
+    this.fetchGroupMessages,
+    this.syncGroupMessages,
+    this.syncAllGroupMessages,
+    this.chatAutoPollInterval = const Duration(seconds: 5),
   });
 
   /// Kiểm tra quyền truy cập: chỉ Admin, Quản lý (manager) và Điều phối (dispatcher).
@@ -56,6 +67,7 @@ class _ZaloOaConfigScreenState extends State<ZaloOaConfigScreen> {
   String _enabledUpdatedBy = '';
   String _enabledUpdatedAt = '';
   int _groupCount = 0;
+  int _totalGroupMessages = 0;
   int _linkedCustomerCount = 0;
 
   Timer? _authTimer;
@@ -104,6 +116,8 @@ class _ZaloOaConfigScreenState extends State<ZaloOaConfigScreen> {
     _enabledUpdatedBy = (data['enabled_updated_by'] ?? '').toString().trim();
     _enabledUpdatedAt = (data['enabled_updated_at'] ?? '').toString().trim();
     _groupCount = (data['group_count'] as num?)?.toInt() ?? _groupCount;
+    _totalGroupMessages =
+        (data['total_group_messages'] as num?)?.toInt() ?? _totalGroupMessages;
     _linkedCustomerCount =
         (data['linked_customer_count'] as num?)?.toInt() ??
         _linkedCustomerCount;
@@ -341,6 +355,17 @@ class _ZaloOaConfigScreenState extends State<ZaloOaConfigScreen> {
       _progressText = '';
     });
     if (message.isNotEmpty) _toast(message, error: error);
+  }
+
+  void _openSavedGroupsChatDialog() {
+    ZaloOaGroupChatDialog.show(
+      context,
+      fetchChatGroups: widget.fetchChatGroups,
+      fetchGroupMessages: widget.fetchGroupMessages,
+      syncGroupMessages: widget.syncGroupMessages,
+      syncAllGroupMessages: widget.syncAllGroupMessages,
+      autoPollInterval: widget.chatAutoPollInterval,
+    );
   }
 
   void _toast(String msg, {bool error = false}) {
@@ -668,9 +693,15 @@ class _ZaloOaConfigScreenState extends State<ZaloOaConfigScreen> {
                           : Colors.amber.shade900,
                     ),
                     _infoTile(
+                      key: const ValueKey('zalo_oa_saved_groups_button'),
                       label: 'Nhóm Zalo OA đã lưu',
                       value: '$_groupCount nhóm',
                       valueColor: _zaloBlue,
+                      actionHint: _totalGroupMessages > 0
+                          ? 'Xem chat nhóm ($_totalGroupMessages tin)'
+                          : 'Bấm xem danh sách chat nhóm',
+                      trailingIcon: Icons.forum_outlined,
+                      onTap: _openSavedGroupsChatDialog,
                     ),
                     _infoTile(
                       label: 'Khách hàng đã gắn nhóm',
@@ -792,36 +823,82 @@ class _ZaloOaConfigScreenState extends State<ZaloOaConfigScreen> {
   }
 
   Widget _infoTile({
+    Key? key,
     required String label,
     required String value,
     required Color valueColor,
+    String? actionHint,
+    IconData? trailingIcon,
+    VoidCallback? onTap,
   }) {
-    return Container(
+    final bool clickable = onTap != null;
+    final tileContent = Container(
       constraints: const BoxConstraints(minWidth: 180),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: Colors.grey.shade50,
+        color: clickable
+            ? _zaloBlue.withValues(alpha: 0.05)
+            : Colors.grey.shade50,
         borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: Colors.grey.shade200),
+        border: Border.all(
+          color: clickable
+              ? _zaloBlue.withValues(alpha: 0.45)
+              : Colors.grey.shade200,
+        ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            label,
-            style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                value,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: valueColor,
+                ),
+              ),
+              if (actionHint != null && actionHint.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  actionHint,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w500,
+                    color: _zaloBlue.withValues(alpha: 0.85),
+                  ),
+                ),
+              ],
+            ],
           ),
-          const SizedBox(height: 3),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: valueColor,
-            ),
-          ),
+          if (trailingIcon != null) ...[
+            const SizedBox(width: 10),
+            Icon(trailingIcon, size: 18, color: _zaloBlue),
+          ],
         ],
+      ),
+    );
+
+    if (!clickable) {
+      return KeyedSubtree(key: key, child: tileContent);
+    }
+
+    return Material(
+      key: key,
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(4),
+        mouseCursor: SystemMouseCursors.click,
+        onTap: onTap,
+        child: tileContent,
       ),
     );
   }
