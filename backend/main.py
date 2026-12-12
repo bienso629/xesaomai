@@ -1023,6 +1023,7 @@ VEHICLE_GPS_DDL = [
     "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS gps_provider VARCHAR(30)",
     "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS gps_vehicle_id VARCHAR(50)",
     "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS gps_driver_name VARCHAR(150)",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS vehicle_status_updated TIMESTAMP WITH TIME ZONE",
     # TRUE = xe đang có trên Vietmap hoặc Bình Anh; FALSE = đã ẩn (giữ lại vì có lịch sử)
     "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS in_fleet BOOLEAN DEFAULT TRUE",
     # Mỗi phương tiện đi kèm đúng 1 tài khoản Tài xế: một tài xế không được gắn với 2 xe
@@ -1313,10 +1314,193 @@ manager = ConnectionManager()
 
 main_loop = None
 
+REST_SCHEDULER_INTERVAL_SECONDS = 300
+_rest_scheduler_thread_started = False
+
+
+def _ensure_rest_scheduler_started():
+    """Khởi động (một lần duy nhất) luồng nền tự bật/tắt Báo nghỉ theo ngày hiệu lực."""
+    global _rest_scheduler_thread_started
+    if _rest_scheduler_thread_started:
+        return
+    _rest_scheduler_thread_started = True
+    threading.Thread(
+        target=_rest_request_scheduler_loop,
+        name="rest-request-scheduler",
+        daemon=True,
+    ).start()
+
+
+def _rest_request_scheduler_tick(conn=None) -> dict:
+    """Chạy 1 nhịp đồng bộ trạng thái Báo nghỉ theo ngày (giờ Việt Nam):
+    - Yêu cầu đã duyệt mà ĐẾN ngày bắt đầu nghỉ (rest_start_date <= hôm nay < return_work_date)
+      và xe đang 'ready' -> chuyển xe sang 'inactive' (Báo nghỉ).
+    - Yêu cầu đã duyệt mà HẾT nghỉ (return_work_date <= hôm nay), xe đang 'inactive'
+      và trạng thái do hệ thống đặt (vehicle_status_updated không rỗng) -> trả xe về 'ready'
+      và đóng yêu cầu thành 'completed'.
+    Xe bị Điều phối/Quản lý đặt 'inactive' thủ công (không qua luồng Báo nghỉ) không bị tự động mở.
+    """
+    own_conn = conn is None
+    if own_conn:
+        conn = get_db()
+    cur = conn.cursor()
+    today = datetime.now(timezone(timedelta(hours=7))).date()
+    activated: list = []
+    completed: list = []
+    try:
+        cur.execute(
+            """SELECT DISTINCT ON (r.plate_number)
+                       r.plate_number, r.rest_start_date, r.return_work_date,
+                       r.driver_id, v.status AS vehicle_status
+                FROM rest_requests r
+                LEFT JOIN vehicles v ON v.plate_number = r.plate_number
+                WHERE r.status = 'approved'
+                  AND r.rest_start_date <= %s
+                  AND r.return_work_date > %s
+                ORDER BY r.plate_number,
+                         COALESCE(r.reviewed_at, r.updated_at, r.created_at) DESC NULLS LAST,
+                         r.id DESC""",
+            (today, today),
+        )
+        for row in cur.fetchall() or []:
+            plate = (row.get("plate_number") or "").strip()
+            if not plate:
+                continue
+            if (row.get("vehicle_status") or VEHICLE_STATUS_READY) != VEHICLE_STATUS_READY:
+                continue
+            start_d = row.get("rest_start_date")
+            start_vn = (
+                start_d.strftime("%d/%m/%Y")
+                if isinstance(start_d, date)
+                else str(start_d or "")
+            )
+            cur.execute(
+                """UPDATE vehicles
+                   SET status = %s,
+                       vehicle_status_updated = CURRENT_TIMESTAMP,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE plate_number = %s AND status = %s""",
+                (VEHICLE_STATUS_INACTIVE, plate, VEHICLE_STATUS_READY),
+            )
+            activated.append(plate)
+            log_driver_activity(
+                cur,
+                user_id=row.get("driver_id"),
+                username=None,
+                full_name=None,
+                role_code="driver",
+                action="BAT_DAU_BAO_NGHI",
+                action_detail=(
+                    f"Hệ thống tự động chuyển xe {plate} sang Báo nghỉ "
+                    f"(đúng ngày bắt đầu nghỉ {start_vn})"
+                ),
+                plate=plate,
+            )
+            _emit_event(
+                "vehicle_status_updated",
+                {
+                    "plate_number": plate,
+                    "status": VEHICLE_STATUS_INACTIVE,
+                    "old_status": VEHICLE_STATUS_READY,
+                },
+            )
+        cur.execute(
+            """SELECT DISTINCT ON (r.plate_number)
+                       r.plate_number, r.return_work_date, r.driver_id,
+                       v.status AS vehicle_status, v.vehicle_status_updated
+                FROM rest_requests r
+                LEFT JOIN vehicles v ON v.plate_number = r.plate_number
+                WHERE r.status = 'approved'
+                  AND r.return_work_date <= %s
+                ORDER BY r.plate_number,
+                         COALESCE(r.reviewed_at, r.updated_at, r.created_at) DESC NULLS LAST,
+                         r.id DESC""",
+            (today,),
+        )
+        for row in cur.fetchall() or []:
+            plate = (row.get("plate_number") or "").strip()
+            if not plate:
+                continue
+            return_d = row.get("return_work_date")
+            return_vn = (
+                return_d.strftime("%d/%m/%Y")
+                if isinstance(return_d, date)
+                else str(return_d or "")
+            )
+            # Đóng mọi yêu cầu approved đã hết hạn nghỉ của xe
+            cur.execute(
+                """UPDATE rest_requests
+                   SET status = 'completed', updated_at = CURRENT_TIMESTAMP
+                   WHERE plate_number = %s AND status = 'approved'""",
+                (plate,),
+            )
+            # Chỉ TỰ kích hoạt lại xe khi trạng thái inactive là do hệ thống Báo nghỉ đặt
+            veh_status = row.get("vehicle_status")
+            sys_set = row.get("vehicle_status_updated") is not None
+            if veh_status == VEHICLE_STATUS_INACTIVE and sys_set:
+                cur.execute(
+                    """UPDATE vehicles
+                       SET status = %s,
+                           vehicle_status_updated = NULL,
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE plate_number = %s AND status = %s""",
+                    (VEHICLE_STATUS_READY, plate, VEHICLE_STATUS_INACTIVE),
+                )
+                _emit_event(
+                    "vehicle_status_updated",
+                    {
+                        "plate_number": plate,
+                        "status": VEHICLE_STATUS_READY,
+                        "old_status": VEHICLE_STATUS_INACTIVE,
+                    },
+                )
+            completed.append(plate)
+            log_driver_activity(
+                cur,
+                user_id=row.get("driver_id"),
+                username=None,
+                full_name=None,
+                role_code="driver",
+                action="KET_THUC_BAO_NGHI",
+                action_detail=(
+                    f"Hệ thống tự động kích hoạt lại xe {plate} hoạt động bình thường "
+                    f"(đến ngày làm việc lại {return_vn})"
+                    if veh_status == VEHICLE_STATUS_INACTIVE and sys_set
+                    else f"Hệ thống tự động đóng yêu cầu Báo nghỉ đã hết hạn của xe {plate} "
+                    f"(ngày làm việc lại {return_vn})"
+                ),
+                plate=plate,
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        if own_conn:
+            conn.close()
+    return {"activated": activated, "completed": completed}
+
+
+def _rest_request_scheduler_loop():
+    while True:
+        try:
+            _rest_request_scheduler_tick()
+        except Exception:
+            pass
+        time.sleep(REST_SCHEDULER_INTERVAL_SECONDS)
+
 @app.on_event("startup")
 async def startup_event():
     global main_loop
     main_loop = asyncio.get_running_loop()
+    _ensure_rest_scheduler_started()
 
 def _emit_event(event, data, target_user_id=None):
     payload = {"event": event, "data": data, "sent_at": datetime.now(timezone.utc).isoformat()}
@@ -8475,10 +8659,24 @@ def review_rest_request(
             _emit_event("rest_request_reviewed", result, target_user_id=rr_driver_id)
             return result
 
-        # Đồng ý duyệt Báo nghỉ -> chính thức chuyển trạng thái phương tiện sang 'inactive' (Báo nghỉ)
+        # Đồng ý duyệt Báo nghỉ: chỉ phê duyệt yêu cầu, trạng thái xe (Báo nghỉ 'inactive')
+        # sẽ TỰ ĐỘNG có hiệu lực đúng ngày bắt đầu nghỉ (rest_start_date) do bộ định thời
+        # _rest_request_scheduler_loop chuyển đổi; trước ngày đó xe vẫn giữ trạng thái hiện tại.
         cur.execute("SELECT status FROM vehicles WHERE plate_number = %s", (plate,))
         veh_row = cur.fetchone()
         old_veh_status = veh_row.get("status") if veh_row else None
+        rest_start = rr.get("rest_start_date")
+        try:
+            rest_start_d = (
+                rest_start
+                if isinstance(rest_start, date)
+                else date.fromisoformat(str(rest_start or "")[:10])
+            )
+        except Exception:
+            rest_start_d = None
+        today_vn = datetime.now(timezone(timedelta(hours=7))).date()
+        # Nếu duyệt trễ (ngày nghỉ đã bắt đầu từ hôm nay hoặc trước đó): chuyểninactive ngay
+        activate_now = rest_start_d is not None and rest_start_d <= today_vn
 
         cur.execute(
             """UPDATE rest_requests
@@ -8491,15 +8689,22 @@ def review_rest_request(
                WHERE id = %s""",
             (approver_id, approver_name, review_note, request_id),
         )
-        cur.execute(
-            """UPDATE vehicles
-               SET status = %s, updated_at = CURRENT_TIMESTAMP
-               WHERE plate_number = %s""",
-            (VEHICLE_STATUS_INACTIVE, plate),
-        )
+        if activate_now:
+            # Ngày nghỉ đã đến (duyệt trong ngày nghỉ hoặc duyệt trễ): bật Báo nghỉ ngay như cũ
+            cur.execute(
+                """UPDATE vehicles
+                   SET status = %s, vehicle_status_updated = CURRENT_TIMESTAMP
+                   WHERE plate_number = %s AND status = %s""",
+                (VEHICLE_STATUS_INACTIVE, plate, VEHICLE_STATUS_READY),
+            )
         app_detail = (
             f"{approver_name} đã duyệt Báo nghỉ xe {plate}: "
             f"nghỉ từ {start_vn}, ngày làm việc lại {return_vn}"
+            + (
+                ""
+                if activate_now
+                else f" (xe sẽ tự chuyển Báo nghỉ từ {start_vn})"
+            )
         )
         if review_note:
             app_detail += f" | Ghi chú: {review_note}"
@@ -8518,14 +8723,15 @@ def review_rest_request(
         rows = _fetch_rest_requests(cur, request_id=request_id, limit=1)
         result = rows[0] if rows else {"id": request_id, "status": "approved"}
         _emit_event("rest_request_reviewed", result, target_user_id=rr_driver_id)
-        _emit_event(
-            "vehicle_status_updated",
-            {
-                "plate_number": plate,
-                "status": VEHICLE_STATUS_INACTIVE,
-                "old_status": old_veh_status,
-            },
-        )
+        if activate_now:
+            _emit_event(
+                "vehicle_status_updated",
+                {
+                    "plate_number": plate,
+                    "status": VEHICLE_STATUS_INACTIVE,
+                    "old_status": old_veh_status,
+                },
+            )
         return result
     except HTTPException:
         conn.rollback()
@@ -8556,11 +8762,32 @@ def cancel_rest_request(
         rr = cur.fetchone()
         if not rr:
             raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu Báo nghỉ")
-        if str(rr.get("status") or "").lower() != "pending":
+        rr_status = str(rr.get("status") or "").lower()
+        if rr_status in ("completed", "cancelled", "rejected"):
             raise HTTPException(
                 status_code=400,
-                detail="Chỉ có thể hủy yêu cầu Báo nghỉ đang chờ duyệt",
+                detail="Yêu cầu Báo nghỉ này đã được xử lý xong, không thể hủy",
             )
+        cancel_action = "HUY_DE_XUAT_BAO_NGHI"
+        if rr_status == "approved":
+            # Đã duyệt nhưng CHƯA đến ngày bắt đầu nghỉ thì vẫn cho phép hủy
+            # (xe chưa từng bị chuyển Báo nghỉ nên không cần đổi trạng thái xe)
+            _rs = rr.get("rest_start_date")
+            try:
+                _rs_d = (
+                    _rs
+                    if isinstance(_rs, date)
+                    else date.fromisoformat(str(_rs or "")[:10])
+                )
+            except Exception:
+                _rs_d = None
+            _today = datetime.now(timezone(timedelta(hours=7))).date()
+            if _rs_d is None or _rs_d <= _today:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Yêu cầu Báo nghỉ đã duyệt và đang hiệu lực, không thể hủy. Vui lòng bấm trở lại hoạt động trên app hoặc liên hệ Điều phối.",
+                )
+            cancel_action = "HUY_BAO_NGHI_DA_DUYET"
         if not is_staff and rr.get("driver_id") != current_user.get("id"):
             raise HTTPException(
                 status_code=403,
@@ -8581,7 +8808,7 @@ def cancel_rest_request(
             username=rr.get("driver_username"),
             full_name=rr.get("driver_name"),
             role_code="driver",
-            action="HUY_DE_XUAT_BAO_NGHI",
+            action=cancel_action,
             action_detail=(
                 f"{actor_name} đã hủy yêu cầu Báo nghỉ xe {rr['plate_number']} "
                 f"({_format_vn_date(rr.get('rest_start_date'))} -> {_format_vn_date(rr.get('return_work_date'))})"

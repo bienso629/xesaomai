@@ -1225,7 +1225,7 @@ class _SlideNotificationPanelContentState
               action == 'approve' ? Colors.green.shade700 : Colors.blueGrey.shade700,
           content: Text(
             action == 'approve'
-                ? 'Đã duyệt Báo nghỉ cho xe $plate. Trạng thái xe đã chuyển sang Báo nghỉ.'
+                ? 'Đã duyệt Báo nghỉ cho xe $plate. Xe sẽ tự chuyển sang Báo nghỉ đúng ngày bắt đầu nghỉ.'
                 : 'Đã từ chối yêu cầu Báo nghỉ của xe $plate.',
           ),
         ),

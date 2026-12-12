@@ -8583,6 +8583,16 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       if (ok != true || !mounted) return;
     }
 
+    final DateTime? reviewStartD = DateTime.tryParse(
+      (req['rest_start_date'] ?? '').toString(),
+    );
+    final DateTime reviewNow = DateTime.now();
+    final bool reviewNotStarted = reviewStartD != null &&
+        DateTime(
+          reviewStartD.year,
+          reviewStartD.month,
+          reviewStartD.day,
+        ).isAfter(DateTime(reviewNow.year, reviewNow.month, reviewNow.day));
     final res = await AdminService.reviewRestRequest(
       reqId,
       action: approve ? 'approve' : 'reject',
@@ -8596,7 +8606,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               approve ? Colors.green.shade700 : Colors.blueGrey.shade700,
           content: Text(
             approve
-                ? 'Đã duyệt Báo nghỉ cho xe $plate ($startVn → $returnVn).'
+                ? (reviewNotStarted
+                    ? 'Đã duyệt Báo nghỉ cho xe $plate ($startVn → $returnVn). Xe sẽ TỰ chuyển Báo nghỉ từ $startVn.'
+                    : 'Đã duyệt Báo nghỉ cho xe $plate ($startVn → $returnVn).')
                 : 'Đã từ chối yêu cầu Báo nghỉ của xe $plate.',
           ),
         ),
@@ -8977,6 +8989,20 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                         (req['return_work_date_vn'] ?? '').toString().isNotEmpty
                             ? req['return_work_date_vn'].toString()
                             : _formatRestDateVn(req['return_work_date']);
+                    final DateTime? bannerStartD = DateTime.tryParse(
+                      (req['rest_start_date'] ?? '').toString(),
+                    );
+                    final DateTime bannerNow = DateTime.now();
+                    final bool bannerNotStarted = bannerStartD != null &&
+                        DateTime(
+                          bannerStartD.year,
+                          bannerStartD.month,
+                          bannerStartD.day,
+                        ).isAfter(DateTime(
+                          bannerNow.year,
+                          bannerNow.month,
+                          bannerNow.day,
+                        ));
                     return Container(
                       margin: const EdgeInsets.only(bottom: 6),
                       padding: const EdgeInsets.symmetric(
@@ -8998,7 +9024,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              "Xe $plate ($driver) đang Báo nghỉ: $startVn → làm việc lại $returnVn",
+                              bannerNotStarted
+                                  ? "Xe $plate ($driver) đã duyệt Báo nghỉ (sắp nghỉ từ $startVn): làm việc lại $returnVn"
+                                  : "Xe $plate ($driver) đang Báo nghỉ: $startVn → làm việc lại $returnVn",
                               style: TextStyle(
                                 fontSize: 12.5,
                                 color: Colors.teal.shade900,

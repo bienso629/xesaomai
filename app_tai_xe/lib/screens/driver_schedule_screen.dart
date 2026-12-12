@@ -888,6 +888,16 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
         .toLowerCase();
     final bool restPending =
         !_isResting && restStatus == 'pending' && _activeRestRequest != null;
+    final DateTime? approvedRestStartD = _activeRestRequest != null
+        ? _parseIsoDateOnly(_activeRestRequest!['rest_start_date'])
+        : null;
+    final DateTime nowDate = DateTime.now();
+    final DateTime todayDate =
+        DateTime(nowDate.year, nowDate.month, nowDate.day);
+    final bool restApprovedNotStarted = !_isResting &&
+        restStatus == 'approved' &&
+        approvedRestStartD != null &&
+        approvedRestStartD.isAfter(todayDate);
     final String latestRestStatus = (_latestRestRequest?['status'] ?? '')
         .toString()
         .toLowerCase();
@@ -911,6 +921,9 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
     } else if (restPending) {
       restSubtitle =
           'Chờ duyệt: nghỉ $activeRestStartVn → làm lại $activeRestReturnVn • Bấm để xem/sửa';
+    } else if (restApprovedNotStarted) {
+      restSubtitle =
+          'Đã duyệt nghỉ $activeRestStartVn → làm lại $activeRestReturnVn • Xe vẫn chạy bình thường đến $activeRestStartVn • Bấm để hủy';
     } else if (restRecentlyRejected) {
       restSubtitle = rejectedNote.isNotEmpty
           ? 'Yêu cầu trước bị từ chối ($rejectedNote) • Bấm để gửi lại'
@@ -1018,7 +1031,9 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               ? Icons.play_circle_outline
               : (restPending
                   ? Icons.hourglass_top_rounded
-                  : Icons.nightlight_outlined),
+                  : (restApprovedNotStarted
+                      ? Icons.event_available_outlined
+                      : Icons.nightlight_outlined)),
           iconColor: _isResting
               ? Colors.green.shade800
               : (restPending
@@ -1058,7 +1073,9 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               ? 'Đã duyệt nghỉ'
               : (restPending
                   ? 'Chờ duyệt'
-                  : (restRecentlyRejected ? 'Từ chối' : null)),
+                  : (restApprovedNotStarted
+                      ? 'Đã duyệt'
+                      : (restRecentlyRejected ? 'Từ chối' : null))),
           statusBadgeBgColor: _isResting
               ? Colors.white
               : (restPending ? Colors.blue.shade50 : Colors.red.shade50),
@@ -1071,10 +1088,84 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
           trailingColor: _isResting
               ? Colors.green.shade700
               : (restPending ? Colors.blue.shade700 : Colors.grey.shade500),
-          onTap: _isSendingRest ? null : _toggleVehicleRest,
+          onTap: _isSendingRest
+              ? null
+              : (restApprovedNotStarted
+                  ? _cancelApprovedRestRequest
+                  : _toggleVehicleRest),
         ),
       ],
     );
+  }
+
+  /// Hủy yêu cầu Báo nghỉ ĐÃ DUYỆT nhưng chưa đến ngày bắt đầu nghỉ
+  /// (xe chưa từng bị chuyển sang Báo nghỉ nên chỉ hủy yêu cầu, giữ nguyên trạng thái xe).
+  Future<void> _cancelApprovedRestRequest() async {
+    final String plate = context.read<AppState>().selectedPlate.trim();
+    final int? reqId = _activeRestRequest != null
+        ? int.tryParse((_activeRestRequest!['id'] ?? '').toString())
+        : null;
+    if (plate.isEmpty || reqId == null || reqId <= 0) return;
+    final String startVn =
+        _formatIsoDateStringVn(_activeRestRequest!['rest_start_date']);
+    final String returnVn =
+        _formatIsoDateStringVn(_activeRestRequest!['return_work_date']);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: const Text(
+          'Hủy Báo nghỉ đã duyệt',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+        ),
+        content: Text(
+          'Xe $plate đã được duyệt nghỉ $startVn → làm lại $returnVn (chưa đến ngày nghỉ). Hủy yêu cầu này?',
+          style: const TextStyle(fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Giữ lại'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Hủy Báo nghỉ'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _isSendingRest = true);
+    final res = await AdminService.cancelRestRequest(reqId);
+    if (!mounted) return;
+    setState(() => _isSendingRest = false);
+    if (res['success'] == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Đã hủy yêu cầu Báo nghỉ của xe $plate. Xe vẫn hoạt động bình thường.',
+          ),
+          backgroundColor: Colors.green.shade600,
+        ),
+      );
+      await _loadDriverData(silent: true);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            (res['message'] ?? 'Không thể hủy yêu cầu Báo nghỉ').toString(),
+          ),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    }
   }
 
   Widget _buildDriverActionListItem({
