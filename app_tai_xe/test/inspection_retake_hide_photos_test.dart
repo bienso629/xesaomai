@@ -248,4 +248,145 @@ void main() {
       expect(find.text('5. Táp-lô & Đồng hồ ODO'), findsOneWidget);
     },
   );
+
+
+  testWidgets(
+    'VehicleInspectionReviewScreen bấm Duyệt Nhận Chuyến duyệt trực tiếp, không mở dialog gắn đơn hàng',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final records = [
+        _sampleInspection(
+          id: 601,
+          plate: '50H-777.77',
+          flagStatus: 'pending',
+        ),
+      ];
+      int reviewCalls = 0;
+      String? reviewedStatus;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VehicleInspectionReviewScreen(
+              fetchInspectionsOverride: ({plateNumber, date}) async {
+                return records.map((r) => Map<String, dynamic>.from(r)).toList();
+              },
+              reviewInspectionOverride: (
+                inspectionId, {
+                required flagStatus,
+                flagReason,
+              }) async {
+                reviewCalls += 1;
+                reviewedStatus = flagStatus;
+                for (final r in records) {
+                  if (r['id'] == inspectionId) {
+                    r['flag_status'] = flagStatus;
+                    r['flag_reason'] = flagReason ?? '';
+                  }
+                }
+                return {'success': true};
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Bấm nút Duyệt Nhận Chuyến
+      await tester.tap(find.text('Duyệt Nhận Chuyến'));
+      await tester.pumpAndSettle();
+
+      // Duyệt trực tiếp thành công: đúng 1 lần gọi API với trạng thái approved
+      expect(reviewCalls, 1);
+      expect(reviewedStatus, 'approved');
+
+      // Không mở dialog gắn đơn hàng (không còn các nút/dialog cũ)
+      expect(find.text('Chỉ Duyệt (Chưa gắn đơn)'), findsNothing);
+      expect(find.text('Duyệt & Gắn Đơn Hàng'), findsNothing);
+      expect(
+        find.text('Duyệt Nhận Chuyến & Gắn Đơn Hàng Cho Tài Xế'),
+        findsNothing,
+      );
+      expect(find.text('Chọn đơn hàng vận tải cần gắn cho tài xế:'), findsNothing);
+
+      // SnackBar xác nhận duyệt thành công
+      expect(find.text('Đã duyệt nhận chuyến! Xe được phép nhận đơn hàng.'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'VehicleInspectionReviewScreen bấm Bỏ Theo Dõi khi xe đang "Theo dõi": gửi unmonitored, về trạng thái bình thường',
+    (tester) async {
+      tester.view.physicalSize = const Size(1400, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final records = [
+        _sampleInspection(
+          id: 701,
+          plate: '50H-888.88',
+          flagStatus: 'monitored',
+          flagReason: 'Lệch km hành trình cần theo dõi thêm',
+        ),
+      ];
+      int reviewCalls = 0;
+      String? reviewedStatus;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VehicleInspectionReviewScreen(
+              fetchInspectionsOverride: ({plateNumber, date}) async {
+                return records.map((r) => Map<String, dynamic>.from(r)).toList();
+              },
+              reviewInspectionOverride: (
+                inspectionId, {
+                required flagStatus,
+                flagReason,
+              }) async {
+                reviewCalls += 1;
+                reviewedStatus = flagStatus;
+                for (final r in records) {
+                  if (r['id'] == inspectionId) {
+                    r['flag_status'] = flagStatus;
+                    r['flag_reason'] = flagReason ?? '';
+                  }
+                }
+                return {'success': true};
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Xe đang "Theo dõi": nút hiển thị "Bỏ Theo Dõi" thay vì "Theo Dõi"
+      expect(find.text('Bỏ Theo Dõi'), findsOneWidget);
+      expect(find.text('Đang theo dõi'), findsOneWidget);
+
+      // Bấm Bỏ Theo Dõi: đúng 1 lần gọi API với trạng thái unmonitored
+      await tester.tap(find.text('Bỏ Theo Dõi'));
+      await tester.pumpAndSettle();
+
+      expect(reviewCalls, 1);
+      expect(reviewedStatus, 'unmonitored');
+
+      // SnackBar xác nhận bỏ theo dõi thành công
+      expect(
+        find.text(
+          'Đã bỏ theo dõi. Lượt kiểm tra trở về trạng thái bình thường.',
+        ),
+        findsOneWidget,
+      );
+
+      // Sau khi tải lại danh sách, lượt về trạng thái bình thường: nút quay lại "Theo Dõi"
+      expect(find.text('Bỏ Theo Dõi'), findsNothing);
+      expect(find.text('Theo Dõi'), findsOneWidget);
+    },
+  );
 }

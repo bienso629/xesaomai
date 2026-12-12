@@ -425,7 +425,7 @@ class InspectionSubmit(BaseModel):
     photo_gps: Optional[List[dict]] = None
 
 class InspectionReview(BaseModel):
-    flag_status: str # 'approved', 'rejected', 'monitored'
+    flag_status: str # 'approved', 'rejected', 'monitored', 'unmonitored' (bo theo doi -> tra ve 'none')
     flag_reason: Optional[str] = None
 
 class ShiftCheckin(BaseModel):
@@ -12978,12 +12978,16 @@ def get_inspections(date: Optional[str] = None, plate_number: Optional[str] = No
 def review_inspection(inspection_id: int, review: InspectionReview, current_user: dict = Depends(get_current_user)):
     conn = get_db()
     cur = conn.cursor()
+    # 'unmonitored' = Dieu phoi bam "Bo Theo Doi": tra luet chup ve trang thai binh thuong ('none')
+    review_status = (review.flag_status or "").strip().lower()
+    if review_status == "unmonitored":
+        review_status = "none"
     try:
         cur.execute(
             """UPDATE kiem_tra_dau_ngay
                SET flag_status = %s, flag_reason = %s, flag_resolved_by = %s, flag_resolved_at = CURRENT_TIMESTAMP
                WHERE id = %s RETURNING *""",
-            (review.flag_status, review.flag_reason, current_user["id"], inspection_id)
+            (review_status, review.flag_reason, current_user["id"], inspection_id)
         )
         updated = cur.fetchone()
         if not updated:
@@ -12995,7 +12999,7 @@ def review_inspection(inspection_id: int, review: InspectionReview, current_user
         # tu dong kich hoat lai xe (status 'ready') de tai xe nhan duoc chuyen/don hang,
         # va ghi vao lich su hoat dong cua Tai xe.
         reactivated = False
-        if (review.flag_status or "").strip().lower() == "approved":
+        if review_status == "approved":
             plate = (updated.get("plate_number") or "").strip()
             if plate:
                 cur.execute("SELECT status FROM vehicles WHERE plate_number = %s", (plate,))

@@ -6,7 +6,6 @@ import '../widgets/center_loading_overlay.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/admin_service.dart';
-import '../widgets/assign_order_approve_dialog.dart';
 
 class VehicleInspectionReviewScreen extends StatefulWidget {
   final Future<List<dynamic>> Function({String? plateNumber, String? date})?
@@ -41,7 +40,6 @@ class _VehicleInspectionReviewScreenState
   final TextEditingController _noteCtrl = TextEditingController();
   bool _isSubmitting = false;
   bool _isAiChecking = false; // Dang goi Proxy AI kiem tra chat luong xe
-  bool _isReviewDialogOpen = false; // Dang mo hop thoai duyet / gan don
   Timer? _autoRefreshTimer;
   // Lịch sử các lượt chụp 5 ảnh của biển số đang xem (phục vụ slide xem ngày trước / ngày sau)
   List<dynamic> _plateHistory = [];
@@ -57,11 +55,7 @@ class _VehicleInspectionReviewScreenState
   void _startAutoRefreshTimer() {
     _autoRefreshTimer?.cancel();
     _autoRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (mounted &&
-          !_isLoading &&
-          !_isSubmitting &&
-          !_isAiChecking &&
-          !_isReviewDialogOpen) {
+      if (mounted && !_isLoading && !_isSubmitting && !_isAiChecking) {
         _loadInspections(silent: true);
       }
     });
@@ -372,29 +366,35 @@ class _VehicleInspectionReviewScreenState
   Future<void> _updateReviewStatus(String status) async {
     if (_selectedRecord == null) return;
     if (status == 'approved') {
-      _isReviewDialogOpen = true;
-      try {
-        final result = await AssignOrderOnApproveDialog.show(
-          context,
-          inspectionRecord: Map<String, dynamic>.from(_selectedRecord!),
-          reviewNote: _noteCtrl.text.trim(),
-        );
-        if (result != null && result['approved'] == true && mounted) {
-          final orderCode = result['order_code'];
+      // Duyệt nhận chuyến trực tiếp: bấm nút là duyệt xong, không mở dialog gắn đơn hàng.
+      final int inspId = _selectedRecord!['id'];
+      setState(() => _isSubmitting = true);
+      final res = await (widget.reviewInspectionOverride ??
+          AdminService.reviewInspection)(
+        inspId,
+        flagStatus: 'approved',
+        flagReason: _noteCtrl.text.trim(),
+      );
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+        if (res['success'] == true) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               backgroundColor: Colors.green.shade700,
-              content: Text(
-                (orderCode != null && orderCode.toString().isNotEmpty)
-                    ? "Đã duyệt nhận chuyến và gắn đơn hàng $orderCode cho tài xế!"
-                    : "Đã phê duyệt kiểm tra xe! Xe được phép nhận chuyến.",
+              content: const Text(
+                "Đã duyệt nhận chuyến! Xe được phép nhận đơn hàng.",
               ),
             ),
           );
           _loadInspections();
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: Colors.red,
+              content: Text(res['message'] ?? 'Lỗi cập nhật'),
+            ),
+          );
         }
-      } finally {
-        _isReviewDialogOpen = false;
       }
       return;
     }
@@ -423,7 +423,9 @@ class _VehicleInspectionReviewScreenState
                   ? "Đã phê duyệt kiểm tra xe! Xe được phép nhận chuyến."
                   : (status == 'rejected'
                         ? "Đã từ chối / Yêu cầu tài xế chụp kiểm tra lại."
-                        : "Đã chuyển sang trạng thái theo dõi kỹ thuật."),
+                        : (status == 'unmonitored'
+                              ? "Đã bỏ theo dõi. Lượt kiểm tra trở về trạng thái bình thường."
+                              : "Đã chuyển sang trạng thái theo dõi kỹ thuật.")),
             ),
           ),
         );
@@ -442,6 +444,12 @@ class _VehicleInspectionReviewScreenState
   bool _isRetakeRequested(Map<String, dynamic>? record) {
     return (record?['flag_status'] ?? '').toString().trim().toLowerCase() ==
         'rejected';
+  }
+
+  /// Lượt kiểm tra đang ở trạng thái "Theo dõi" (monitored)
+  bool _isMonitored(Map<String, dynamic>? record) {
+    return (record?['flag_status'] ?? '').toString().trim().toLowerCase() ==
+        'monitored';
   }
 
   Widget _buildRejectedHiddenPhotosNotice(Map<String, dynamic> record) {
@@ -1737,13 +1745,22 @@ class _VehicleInspectionReviewScreenState
                                                                   ),
                                                             ),
                                                           ),
-                                                          icon: const Icon(
-                                                            Icons
-                                                                .visibility_outlined,
+                                                          icon: Icon(
+                                                            _isMonitored(
+                                                                  _selectedRecord,
+                                                                )
+                                                                ? Icons
+                                                                      .visibility_off_outlined
+                                                                : Icons
+                                                                      .visibility_outlined,
                                                             size: 16,
                                                           ),
-                                                          label: const Text(
-                                                            "Theo Dõi",
+                                                          label: Text(
+                                                            _isMonitored(
+                                                                  _selectedRecord,
+                                                                )
+                                                                ? "Bỏ Theo Dõi"
+                                                                : "Theo Dõi",
                                                             style: TextStyle(
                                                               fontWeight:
                                                                   FontWeight
@@ -1753,7 +1770,11 @@ class _VehicleInspectionReviewScreenState
                                                           ),
                                                           onPressed: () =>
                                                               _updateReviewStatus(
-                                                                'monitored',
+                                                                _isMonitored(
+                                                                      _selectedRecord,
+                                                                    )
+                                                                    ? 'unmonitored'
+                                                                    : 'monitored',
                                                               ),
                                                         ),
                                                       ),

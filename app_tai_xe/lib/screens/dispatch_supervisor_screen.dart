@@ -20,7 +20,6 @@ import '../widgets/map_point_picker_dialog.dart';
 import '../services/quanlyxe_service.dart';
 import '../models/quanlyxe_model.dart';
 import '../widgets/inline_autocomplete_field.dart';
-import '../widgets/assign_order_approve_dialog.dart';
 import '../widgets/driver_activity_history_dialog.dart';
 import '../widgets/order_attachments_section.dart';
 import '../widgets/blinking_fuel_history_button.dart';
@@ -20600,7 +20599,6 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
   String _filterPlate = '';
   final TextEditingController _noteCtrl = TextEditingController();
   bool _isSubmitting = false;
-  bool _isReviewDialogOpen = false;
   Timer? _autoRefreshTimer;
   bool _showTimeSlider = false;
   int _sliderTimeIndex = 0;
@@ -20616,7 +20614,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
   void _startAutoRefreshTimer() {
     _autoRefreshTimer?.cancel();
     _autoRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (mounted && !_isLoading && !_isSubmitting && !_isReviewDialogOpen) {
+      if (mounted && !_isLoading && !_isSubmitting) {
         _loadInspections(silent: true);
       }
     });
@@ -20679,36 +20677,42 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
   Future<void> _updateReviewStatus(String status) async {
     if (_selectedRecord == null) return;
     if (status == 'approved') {
-      _isReviewDialogOpen = true;
-      try {
-        final result = await AssignOrderOnApproveDialog.show(
-          context,
-          inspectionRecord: Map<String, dynamic>.from(_selectedRecord!),
-          reviewNote: _noteCtrl.text.trim(),
-        );
-        if (result != null && result['approved'] == true && mounted) {
-          final orderCode = result['order_code'];
+      // Duyệt nhận chuyến trực tiếp: bấm nút là duyệt xong, không mở dialog gắn đơn hàng.
+      final int inspId = _selectedRecord!['id'];
+      setState(() => _isSubmitting = true);
+      final res = await AdminService.reviewInspection(
+        inspId,
+        flagStatus: 'approved',
+        flagReason: _noteCtrl.text.trim(),
+      );
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+        if (res['success'] == true) {
           // Xe đang "Tạm ngừng hoạt động" (Báo nghỉ): khi Điều phối Duyệt Nhận Chuyến,
           // server tự động kích hoạt lại xe để tài xế nhận được chuyến/đơn hàng.
-          final String vehicleStatus = (_selectedRecord!['vehicle_status'] ?? '').toString().trim().toLowerCase();
+          final String vehicleStatus =
+              (_selectedRecord!['vehicle_status'] ?? '').toString().trim().toLowerCase();
           final bool wasResting = vehicleStatus == 'inactive';
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               backgroundColor: Colors.green.shade700,
               content: Text(
                 wasResting
-                    ? "Đã duyệt nhận chuyến${(orderCode != null && orderCode.toString().isNotEmpty) ? " và gắn đơn hàng $orderCode" : ""}! Xe đang Báo nghỉ đã được TỰ ĐỘNG KÍCH HOẠT LẠI - tài xế nhận được chuyến/đơn hàng bình thường."
-                    : ((orderCode != null && orderCode.toString().isNotEmpty)
-                        ? "Đã duyệt nhận chuyến và gắn đơn hàng $orderCode cho tài xế!"
-                        : "Đã phê duyệt kiểm tra xe! Xe được phép nhận chuyến."),
+                    ? "Đã duyệt nhận chuyến! Xe đang Báo nghỉ đã được TỰ ĐỘNG KÍCH HOẠT LẠI - tài xế nhận được chuyến/đơn hàng bình thường."
+                    : "Đã duyệt nhận chuyến! Xe được phép nhận đơn hàng.",
               ),
             ),
           );
           widget.onStatusUpdated();
           _loadInspections();
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: Colors.red,
+              content: Text(res['message'] ?? 'Lỗi cập nhật'),
+            ),
+          );
         }
-      } finally {
-        _isReviewDialogOpen = false;
       }
       return;
     }
@@ -20736,7 +20740,9 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                   ? "Đã phê duyệt kiểm tra xe! Xe được phép nhận chuyến."
                   : (status == 'rejected'
                         ? "Đã khóa chuyến / Yêu cầu tài xế chụp kiểm tra lại."
-                        : "Đã chuyển trạng thái theo dõi kỹ thuật."),
+                        : (status == 'unmonitored'
+                              ? "Đã bỏ theo dõi. Lượt kiểm tra trở về trạng thái bình thường."
+                              : "Đã chuyển trạng thái theo dõi kỹ thuật.")),
             ),
           ),
         );
@@ -20751,6 +20757,12 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
         );
       }
     }
+  }
+
+  /// Lượt kiểm tra đang ở trạng thái "Theo dõi" (monitored)
+  bool _isMonitored(Map<String, dynamic>? record) {
+    return (record?['flag_status'] ?? '').toString().trim().toLowerCase() ==
+        'monitored';
   }
 
   bool _isRetakeRequested(Map<String, dynamic>? record) {
@@ -22054,14 +22066,26 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                                           ),
                                                     ),
                                                   ),
-                                                  icon: const Icon(
-                                                    Icons.visibility_outlined,
+                                                  icon: Icon(
+                                                    _isMonitored(_selectedRecord)
+                                                        ? Icons
+                                                              .visibility_off_outlined
+                                                        : Icons
+                                                              .visibility_outlined,
                                                     size: 16,
                                                   ),
-                                                  label: const Text("Theo Dõi"),
+                                                  label: Text(
+                                                    _isMonitored(_selectedRecord)
+                                                        ? "Bỏ Theo Dõi"
+                                                        : "Theo Dõi",
+                                                  ),
                                                   onPressed: () =>
                                                       _updateReviewStatus(
-                                                        'monitored',
+                                                        _isMonitored(
+                                                              _selectedRecord,
+                                                            )
+                                                            ? 'unmonitored'
+                                                            : 'monitored',
                                                       ),
                                                 ),
                                                 const SizedBox(width: 8),
