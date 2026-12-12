@@ -20,12 +20,21 @@ jobs:
       - name: Setup NuGet
         uses: NuGet/setup-nuget@v2
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-          flutter-version: '3.44.2'
-          cache: false
+      - name: Setup Flutter (tai truc tiep SDK, bypass action loi tren Windows runner)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkVersion = '3.44.2'
+          $zipPath = "$env:RUNNER_TEMP\flutter_windows_$sdkVersion-stable.zip"
+          $flutterDir = "$env:RUNNER_TEMP\flutter"
+          if (Test-Path $flutterDir) { Remove-Item -Recurse -Force $flutterDir }
+          Write-Host "Downloading Flutter SDK $sdkVersion (Windows stable)..."
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$sdkVersion-stable.zip" -OutFile $zipPath
+          Write-Host "Extracting Flutter SDK..."
+          Expand-Archive -Path $zipPath -DestinationPath $env:RUNNER_TEMP -Force
+          Add-Content $env:GITHUB_PATH "$flutterDir\bin"
+          & "$flutterDir\bin\flutter.bat" --version
 
       - name: Install dependencies
         working-directory: ./app_tai_xe
