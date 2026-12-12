@@ -152,7 +152,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   // Tìm kiếm, Lọc và Phân trang đội xe & phương tiện
   String _vehicleSearchQuery = '';
   String _selectedOwnershipFilter = 'ALL';
-  String _selectedVehicleStatusFilter = 'ready';
+  String _selectedVehicleStatusFilter = 'ALL';
   final TextEditingController _vehicleSearchCtrl = TextEditingController();
   int _vehicleCurrentPage = 1;
   int _vehiclePageSize = 20;
@@ -2793,7 +2793,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
             }
           }
 
-          // 2. Kiểm tra trạng thái phương tiện (Status Filter - mặc định: 'ready')
+          // 2. Kiểm tra trạng thái phương tiện (Status Filter - mặc định: 'ALL')
           if (_selectedVehicleStatusFilter != 'ALL') {
             if (_vehicleStatusValue(v) != _selectedVehicleStatusFilter) {
               return false;
@@ -2974,7 +2974,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  // Bộ lọc theo Trạng thái phương tiện (mặc định: Sẵn sàng hoạt động)
+                  // Bộ lọc theo Trạng thái phương tiện (mặc định: Tất cả trạng thái)
                   Expanded(
                     flex: 2,
                     child: SizedBox(
