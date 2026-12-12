@@ -373,7 +373,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                   photoUrl: uploadedTaploUrl,
                   filename:
                       'taplo_${DateTime.now().millisecondsSinceEpoch}.jpg',
-                  contextLabel: 'kiểm tra xe 5 ảnh đầu ngày',
+                  contextLabel: 'kiểm tra xe 5 ảnh đầu tuần (Thứ Bảy)',
                 );
                 if (!dialogCtx.mounted) return;
                 if (res['success'] == true) {
@@ -731,9 +731,18 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
                             final List<String> serverUrls =
                                 await Future.wait(uploadFutures);
 
-                            final String todayStr = DateTime.now()
-                                .toIso8601String()
-                                .substring(0, 10);
+                            // Chu kỳ Thứ Bảy hàng tuần: ghi nhận lượt chụp về đúng
+                            // ngày mở phiên Thứ Bảy của tuần hiện tại
+                            final DateTime nowForCycle = DateTime.now();
+                            final int daysSinceSaturday =
+                                (nowForCycle.weekday - DateTime.saturday) % 7;
+                            final DateTime cycleSaturday = DateTime(
+                              nowForCycle.year,
+                              nowForCycle.month,
+                              nowForCycle.day - daysSinceSaturday,
+                            );
+                            final String todayStr =
+                                "${cycleSaturday.year.toString().padLeft(4, '0')}-${cycleSaturday.month.toString().padLeft(2, '0')}-${cycleSaturday.day.toString().padLeft(2, '0')}";
                             final String img1 =
                                 serverUrls.isNotEmpty ? serverUrls[0] : '';
                             final String img2 =

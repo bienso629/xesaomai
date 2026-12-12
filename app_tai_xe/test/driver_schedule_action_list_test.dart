@@ -8,7 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   testWidgets(
-    '3 mục Báo hỏng, Báo nghỉ, Đổ dầu là list items 1 cột full width nằm dưới block Kiểm tra xe đầu ngày',
+    '3 mục Báo hỏng, Báo nghỉ, Đổ dầu là list items 1 cột full width nằm dưới block Kiểm tra xe tuần',
     (WidgetTester tester) async {
       SharedPreferences.setMockInitialValues({});
       tester.view.physicalSize = const Size(412, 915);
@@ -37,8 +37,8 @@ void main() {
       final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
       expect(scaffold.bottomNavigationBar, isNull);
 
-      // Block Kiểm tra xe đầu ngày hiển thị phía trên
-      final inspectionTitle = find.text('Kiểm Tra Xe Đầu Ngày (5 Ảnh Bắt Buộc)');
+      // Block Kiểm tra xe tuần hiển thị phía trên
+      final inspectionTitle = find.text('Kiểm Tra Xe Tuần (5 Ảnh Thứ Bảy)');
       expect(inspectionTitle, findsOneWidget);
       final inspectionCard = find.ancestor(
         of: inspectionTitle,
@@ -59,7 +59,7 @@ void main() {
       expect(find.text('Báo nghỉ'), findsOneWidget);
       expect(find.text('Đổ dầu'), findsOneWidget);
 
-      // Kiểm tra bố cục 1 cột full width nằm dưới block Kiểm tra xe đầu ngày: Đổ dầu trên Báo hỏng và Báo nghỉ
+      // Kiểm tra bố cục 1 cột full width nằm dưới block Kiểm tra xe tuần: Đổ dầu trên Báo hỏng và Báo nghỉ
       final inspectionRect = tester.getRect(inspectionCard);
       final fuelRect = tester.getRect(fuelItem);
       final breakdownRect = tester.getRect(breakdownItem);
@@ -69,7 +69,7 @@ void main() {
       expect(breakdownRect.top, greaterThanOrEqualTo(fuelRect.bottom));
       expect(restRect.top, greaterThanOrEqualTo(breakdownRect.bottom));
 
-      // Cùng mép trái và cùng bề rộng full width với block Kiểm tra xe đầu ngày
+      // Cùng mép trái và cùng bề rộng full width với block Kiểm tra xe tuần
       expect(breakdownRect.left, closeTo(inspectionRect.left, 0.5));
       expect(restRect.left, closeTo(inspectionRect.left, 0.5));
       expect(fuelRect.left, closeTo(inspectionRect.left, 0.5));

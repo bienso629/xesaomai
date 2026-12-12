@@ -245,11 +245,11 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // 1. Mục Kiểm tra xe đầu ngày (5 ảnh): chỉ hiển thị khi Điều phối CHƯA duyệt xe
+                  // 1. Mục Kiểm tra xe tuần (5 ảnh Thứ Bảy): chỉ hiển thị khi Điều phối CHƯA duyệt xe
                   if (!isApproved) ...[
                     _buildDailyInspectionStatusCard(context, state),
                     const SizedBox(height: 8),
-                    // Danh sách 3 chức năng (Báo hỏng / Chạy lại, Báo nghỉ, Đổ dầu) 1 cột full width ngay dưới block Kiểm tra xe đầu ngày
+                    // Danh sách 3 chức năng (Báo hỏng / Chạy lại, Báo nghỉ, Đổ dầu) 1 cột full width ngay dưới block Kiểm tra xe tuần
                     _buildDriverActionList(context, state),
                     const SizedBox(height: 12),
                   ] else if (hasBreakdownLock) ...[
@@ -291,7 +291,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                     const SizedBox(height: 12),
                   ],
 
-                  // 3. Khi Điều phối đã duyệt 5 ảnh đầu ngày mới hiển thị Lịch Trình Chuyến và danh sách chức năng bên dưới
+                  // 3. Khi Điều phối đã duyệt 5 ảnh tuần mới hiển thị Lịch Trình Chuyến và danh sách chức năng bên dưới
                   if (isApproved) ...[
                     _buildActiveScheduleMilestonesCard(context, state, isLocked),
                     const SizedBox(height: 8),
@@ -1214,7 +1214,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                       const SizedBox(width: 8),
                       const Expanded(
                         child: Text(
-                          "Kiểm Tra Xe Đầu Ngày (5 Ảnh Bắt Buộc)",
+                          "Kiểm Tra Xe Tuần (5 Ảnh Thứ Bảy)",
                           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -1238,7 +1238,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                   child: Text(
                     approved
                         ? "Đủ điều kiện chạy"
-                        : (completed ? "Chờ Điều phối duyệt" : "Chưa chụp 5 ảnh"),
+                        : (completed ? "Chờ Điều phối duyệt" : "Chưa chụp 5 ảnh tuần"),
                     style: TextStyle(
                       color: approved
                           ? Colors.green.shade800
@@ -1253,10 +1253,10 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
             const SizedBox(height: 8),
             Text(
               approved
-                  ? "• Đã hoàn tất 5 ảnh (gầm trước, gầm sau, hông trái, hông phải, táp lô)\n• Số ODO xác nhận: ${state.todayInspection?.confirmedKm.toStringAsFixed(0)} km\n• Điều phối đã Duyệt Nhận Chuyến: xe ĐỦ ĐIỀU KIỆN CHẠY"
+                  ? "• Đã hoàn tất 5 ảnh tuần này (chụp Thứ Bảy: gầm trước, gầm sau, hông trái, hông phải, táp lô)\n• Số ODO xác nhận: ${state.todayInspection?.confirmedKm.toStringAsFixed(0)} km\n• Điều phối đã Duyệt Nhận Chuyến: xe ĐỦ ĐIỀU KIỆN CHẠY đến hết Thứ Sáu tuần này"
                   : (completed
-                      ? "• Đã gửi đủ 5 ảnh lên hệ thống, đang chờ Điều phối viên kiểm tra\n• Xe CHƯA đủ điều kiện chạy cho đến khi Điều phối bấm \"Duyệt Nhận Chuyến\""
-                      : "Theo quy định: Tài xế chụp đủ 5 ảnh gửi lên Điều phối kiểm tra. Chỉ khi Điều phối bấm \"Duyệt Nhận Chuyến\" xe mới đủ điều kiện chạy."),
+                      ? "• Đã gửi đủ 5 ảnh Thứ Bảy lên hệ thống, đang chờ Điều phối viên kiểm tra\n• Xe CHƯA đủ điều kiện chạy cho đến khi Điều phối bấm \"Duyệt Nhận Chuyến\""
+                      : "Theo quy định tuần: 8 giờ Thứ Bảy hằng tuần, tài xế chụp đủ 5 ảnh gửi lên Điều phối kiểm tra. Chỉ khi Điều phối bấm \"Duyệt Nhận Chuyến\" xe mới đủ điều kiện chạy cả tuần (đến hết Thứ Sáu)."),
               style: TextStyle(fontSize: 12.5, color: completed ? Colors.black87 : Colors.grey.shade700, height: 1.4),
             ),
             if (hasBreakdownLock) ...[
@@ -1298,7 +1298,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen> {
                 ),
                 icon: const Icon(Icons.camera_alt, size: 18),
                 label: Text(
-                  completed ? "Chụp Lại 5 Ảnh" : "Chụp 5 ảnh ngay",
+                  completed ? "Chụp Lại 5 Ảnh Tuần" : "Chụp 5 ảnh tuần này",
                   style: const TextStyle(
                     fontWeight: FontWeight.bold,
                     fontSize: 13.5,

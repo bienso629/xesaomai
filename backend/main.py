@@ -11779,6 +11779,19 @@ def get_reports_summary(current_user: dict = Depends(get_current_user)):
         "avg_pump_time_minutes": 78
     }
 
+def _inspection_week_cycle(today: Optional[date] = None):
+    """Chu kỳ kiểm tra 5 ảnh đầu ngày theo tuần: lượt chụp Thứ Bảy hàng tuần
+    có hiệu lực chạy xe từ Thứ Bảy đến hết Thứ Sáu tuần kế tiếp.
+
+    Trả về (ngày bắt đầu chu kỳ - Thứ Bảy, ngày kết thúc chu kỳ - Thứ Sáu kế tiếp).
+    """
+    d = today or datetime.now(_get_local_timezone()).date()
+    days_since_saturday = (d.weekday() - 5) % 7  # Thứ 7 = weekday 5
+    cycle_start = date.fromordinal(d.toordinal() - days_since_saturday)
+    cycle_end = date.fromordinal(cycle_start.toordinal() + 6)
+    return cycle_start, cycle_end
+
+
 def _normalize_plate_str(plate: Optional[str]) -> str:
     if not plate:
         return ""
@@ -12716,22 +12729,34 @@ def check_inspection_status(plate_number: str, current_user: dict = Depends(get_
                 )
             ),
         }
+    # Chu kỳ Thứ Bảy hàng tuần: lượt chụp mới nhất trong tuần hiện hành (Thứ Bảy -> Thứ Sáu)
+    cycle_start, cycle_end = _inspection_week_cycle()
     cur.execute(
-        "SELECT * FROM kiem_tra_dau_ngay WHERE plate_number = %s AND check_date = CURRENT_DATE ORDER BY id DESC LIMIT 1",
-        (plate_number,)
+        """SELECT * FROM kiem_tra_dau_ngay
+           WHERE plate_number = %s AND check_date BETWEEN %s AND %s
+           ORDER BY check_date DESC, id DESC LIMIT 1""",
+        (plate_number, cycle_start, cycle_end),
     )
     inspection = cur.fetchone()
     cur.close()
     conn.close()
     if not inspection:
-        return {"plate_number": plate_number, "is_inspected": False, "can_take_trip": False, "reason": "Chua chup 5 anh dau ngay"}
-    
+        return {
+            "plate_number": plate_number,
+            "is_inspected": False,
+            "can_take_trip": False,
+            "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
+            "reason": "Chua chup 5 anh dau chu ky (Thu Bay hang tuan)",
+        }
+
     can_take = (inspection["flag_status"] in ["none", "ignored", "monitored"])
     return {
         "plate_number": plate_number,
         "is_inspected": True,
         "can_take_trip": can_take,
         "flag_status": inspection["flag_status"],
+        "inspection_date": inspection["check_date"].isoformat() if inspection.get("check_date") else None,
+        "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
         "reason": "Chuyen bi giu cho den khi Dieu phoi/Ky thuat phe duyet" if not can_take else "San sang nhan chuyen"
     }
 
@@ -12799,6 +12824,10 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
         for idx, g in enumerate(insp.photo_gps, start=1):
             _validate_gps(g.get("lat"), g.get("lng"), f"Ảnh kiểm tra xe số {idx}")
         photo_gps = json.dumps(insp.photo_gps)
+    # Chu kỳ Thứ Bảy hàng tuần: mọi lượt chụp (kể cả CN hoặc chụp bù trong tuần)
+    # được ghi nhận về đúng ngày mở phiên Thứ Bảy của chu kỳ hiện tại
+    cycle_start, _cycle_end = _inspection_week_cycle()
+    insp.check_date = cycle_start.isoformat()
     dashboard_url = _clean(insp.img_dashboard)
     if not dashboard_url:
         raise HTTPException(
@@ -12927,8 +12956,14 @@ def get_inspections(date: Optional[str] = None, plate_number: Optional[str] = No
     """
     params = []
     if date:
-        query += " AND k.check_date = %s"
-        params.append(date)
+        # Hỗ trợ 2 dạng: 'weekly' => toàn bộ chu kỳ Thứ Bảy hiện tại; hoặc ngày cụ thể YYYY-MM-DD
+        if date.strip().lower() == "weekly":
+            cycle_start, cycle_end = _inspection_week_cycle()
+            query += " AND k.check_date BETWEEN %s AND %s"
+            params.extend([cycle_start, cycle_end])
+        else:
+            query += " AND k.check_date = %s"
+            params.append(date)
     if plate_number:
         query += " AND k.plate_number ILIKE %s"
         params.append(f"%{plate_number}%")

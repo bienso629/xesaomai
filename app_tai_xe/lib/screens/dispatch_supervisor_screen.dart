@@ -18671,7 +18671,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       case 'fuel':
         return 'Cây dầu & Đối soát';
       case 'inspection':
-        return 'Kiểm tra xe đầu ngày';
+        return 'Kiểm tra xe tuần (Thứ Bảy)';
       case 'maintenance':
         return 'Báo hỏng & Sửa chữa';
       case 'report':

@@ -2386,7 +2386,7 @@ class AdminService {
     String normPlate(dynamic v) => (v ?? '').toString().trim().toUpperCase();
 
     const sourceLabels = <String, String>{
-      'inspection': 'Kiểm tra xe đầu ngày (5 ảnh)',
+      'inspection': 'Kiểm tra xe tuần (5 ảnh Thứ Bảy)',
       'order_pump_slip_before': 'Giao hàng - B1. Vào nhà máy',
       'order_arrival_photo': 'Giao hàng - B3. Đến công trình',
       'fuel_before': 'Đổ dầu - Trước khi đổ',
@@ -2439,7 +2439,7 @@ class AdminService {
             .toString()
             .trim(),
         'recorded_at': raw['completed_at'] ?? raw['created_at'] ?? raw['check_date'],
-        'note': 'Kiểm tra xe đầu ngày (${raw['check_date'] ?? ''})',
+        'note': 'Kiểm tra xe tuần (${raw['check_date'] ?? ''})',
         'anomaly_flag': raw['flag_deviation_km'] == true,
         'anomaly_note': (raw['flag_reason'] ?? '').toString().trim().isEmpty
             ? null
@@ -2854,7 +2854,7 @@ class AdminService {
       'plates': plates,
       'source_types': const [
         {'code': 'ALL', 'label': 'Tất cả nghiệp vụ'},
-        {'code': 'inspection', 'label': 'Kiểm tra xe đầu ngày (5 ảnh)'},
+        {'code': 'inspection', 'label': 'Kiểm tra xe tuần (5 ảnh Thứ Bảy)'},
         {'code': 'order_pump_slip_before', 'label': 'Giao hàng - B1. Vào nhà máy'},
         {'code': 'order_arrival_photo', 'label': 'Giao hàng - B3. Đến công trình'},
         {'code': 'fuel_before', 'label': 'Đổ dầu - Trước khi đổ'},

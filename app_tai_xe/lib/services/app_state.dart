@@ -148,7 +148,7 @@ class AppState extends ChangeNotifier {
   bool isLoadingGps = false;
   bool isLoadingFleetGps = false;
 
-  // Trạng thái kiểm tra đầu ngày
+  // Trạng thái kiểm tra xe tuần (chu kỳ Thứ Bảy hàng tuần)
   DailyInspectionRecord? todayInspection;
   bool isInspectionCompleted = false;
 
@@ -334,7 +334,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Cập nhật kết quả kiểm tra 5 ảnh
+  // Cập nhật kết quả kiểm tra 5 ảnh tuần (Thứ Bảy)
   void completeDailyInspection({
     required List<PhotoMetadata> photos,
     required double ocrKm,
@@ -360,14 +360,25 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Đồng bộ trạng thái duyệt của Điều phối từ server về cho lần kiểm tra hôm nay.
+  /// Ngày mở phiên Thứ Bảy của chu kỳ kiểm tra tuần hiện tại (chu kỳ T7 -> T6 kế tiếp).
+  static DateTime inspectionCycleSaturday([DateTime? now]) {
+    final DateTime ref = now ?? DateTime.now();
+    final int daysSinceSaturday = (ref.weekday - DateTime.saturday) % 7;
+    return DateTime(ref.year, ref.month, ref.day - daysSinceSaturday);
+  }
+
+  /// Đồng bộ trạng thái duyệt của Điều phối từ server về cho chu kỳ tuần hiện tại.
+  /// Lượt chụp 5 ảnh Thứ Bảy hàng tuần được duyệt sẽ có hiệu lực chạy xe cả tuần
+  /// (từ Thứ Bảy đến hết Thứ Sáu kế tiếp), thay vì duyệt lại mỗi ngày.
   /// Xe chỉ đủ điều kiện chạy khi server trả flag_status == 'approved'
   /// (tức Điều phối viên đã bấm "Duyệt Nhận Chuyến").
   Future<void> refreshInspectionApprovalStatus() async {
     try {
-      final String todayStr = DateTime.now().toIso8601String().substring(0, 10);
+      final DateTime cycleSaturday = inspectionCycleSaturday();
+      final String cycleStr =
+          "${cycleSaturday.year.toString().padLeft(4, '0')}-${cycleSaturday.month.toString().padLeft(2, '0')}-${cycleSaturday.day.toString().padLeft(2, '0')}";
       final data = await AdminService.fetchInspections(
-        date: todayStr,
+        date: cycleStr,
         plateNumber: selectedPlate,
       );
       bool approved = false;

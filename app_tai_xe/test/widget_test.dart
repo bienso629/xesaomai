@@ -35,7 +35,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Màn hình của tài xế hiển thị các nội dung cốt lõi
-    expect(find.textContaining('Kiểm tra xe đầu ngày'), findsOneWidget);
+    expect(find.textContaining('Kiểm tra xe tuần'), findsOneWidget);
     expect(find.textContaining('Lịch Chuyến & Mốc Giờ'), findsOneWidget);
 
     // Nhấn chuyển sang tab Quản lý

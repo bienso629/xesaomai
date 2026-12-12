@@ -111,7 +111,7 @@ Map<String, dynamic> _sampleOdoPayload({bool onlyAnomaly = false}) {
       'plates': ['50H-449.66'],
       'source_types': [
         {'code': 'ALL', 'label': 'Tất cả nghiệp vụ'},
-        {'code': 'inspection', 'label': 'Kiểm tra xe đầu ngày (5 ảnh)'},
+        {'code': 'inspection', 'label': 'Kiểm tra xe tuần (5 ảnh Thứ Bảy)'},
         {'code': 'order_pump_slip_before', 'label': 'Giao hàng - B1. Vào nhà máy'},
         {'code': 'fuel_after', 'label': 'Đổ dầu - Sau khi đổ'},
       ],
