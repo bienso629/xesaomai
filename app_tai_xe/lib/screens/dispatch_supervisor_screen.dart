@@ -24,6 +24,7 @@ import '../widgets/driver_activity_history_dialog.dart';
 import '../widgets/order_attachments_section.dart';
 import '../widgets/blinking_fuel_history_button.dart';
 import '../widgets/virtualized_load_more_table.dart';
+import '../widgets/zalo_oa_order_requests_dialog.dart';
 import '../models/reminder_model.dart';
 import '../models/breakdown_model.dart';
 import '../config/api_config.dart';
@@ -88,6 +89,7 @@ class DispatchSupervisorScreen extends StatefulWidget {
 class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   bool _isLoading = false;
   bool _ordersLoadFailed = false;
+  int _zaloPendingOrderRequestsCount = 0;
   Map<String, dynamic> _summary = {};
   List<dynamic> _orders = [];
   List<dynamic> _vehicles = [];
@@ -495,12 +497,20 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       AdminService.fetchFuelRequests(limit: 80),
       AdminService.fetchBreakdowns(limit: 80),
       AdminService.fetchRestRequests(limit: 80),
+      AdminService.fetchZaloOaOrderRequestsSummary(),
     ]);
 
     if (mounted) {
       final nextOrders = results[1] as List<dynamic>?;
       final nextVehicles = results[2] as List<dynamic>;
+      final zaloReqSummaryRes = results[14] as Map<String, dynamic>;
+      int nextZaloPending = _zaloPendingOrderRequestsCount;
+      if (zaloReqSummaryRes['ok'] == true && zaloReqSummaryRes['data'] is Map) {
+        final d = zaloReqSummaryRes['data'] as Map;
+        nextZaloPending = (d['pending_count'] as num?)?.toInt() ?? 0;
+      }
       setState(() {
+        _zaloPendingOrderRequestsCount = nextZaloPending;
         _summary = results[0] as Map<String, dynamic>;
         if (nextOrders != null) {
           _orders = nextOrders;
@@ -2068,6 +2078,103 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                               ),
                             ),
                           if (canManageOrders)
+                            Tooltip(
+                              message:
+                                  "Xem yêu cầu đặt chuyến (số lượng xe, số tấn) của khách hàng gửi trong các nhóm Zalo OA",
+                              child: SizedBox(
+                                height: kControlHeight,
+                                child: OutlinedButton.icon(
+                                  key: const ValueKey(
+                                    'orders_zalo_requests_button',
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    backgroundColor:
+                                        _zaloPendingOrderRequestsCount > 0
+                                            ? const Color(0xFFEAF3FF)
+                                            : Colors.white,
+                                    foregroundColor: const Color(0xFF0068FF),
+                                    side: BorderSide(
+                                      color: const Color(0xFF0068FF).withValues(
+                                        alpha:
+                                            _zaloPendingOrderRequestsCount > 0
+                                                ? 0.75
+                                                : 0.45,
+                                      ),
+                                    ),
+                                    minimumSize: const Size(0, kControlHeight),
+                                    fixedSize: const Size.fromHeight(
+                                      kControlHeight,
+                                    ),
+                                    visualDensity: VisualDensity.standard,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ),
+                                  icon: const Icon(
+                                    Icons.mark_unread_chat_alt_outlined,
+                                    size: 16,
+                                  ),
+                                  label: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Text(
+                                        "Yêu cầu Zalo OA",
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: 12.5,
+                                        ),
+                                      ),
+                                      if (_zaloPendingOrderRequestsCount >
+                                          0) ...[
+                                        const SizedBox(width: 6),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 1,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Colors.red.shade700,
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                          child: Text(
+                                            '$_zaloPendingOrderRequestsCount',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.bold,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  onPressed: () =>
+                                      ZaloOaOrderRequestsDialog.show(
+                                        context,
+                                        onCreateOrderFromRequest: (prefill) =>
+                                            _showCreateOrderDialog(prefill),
+                                        onPendingCountChanged: (cnt) {
+                                          if (mounted &&
+                                              cnt !=
+                                                  _zaloPendingOrderRequestsCount) {
+                                            setState(
+                                              () =>
+                                                  _zaloPendingOrderRequestsCount =
+                                                      cnt,
+                                            );
+                                          }
+                                        },
+                                      ),
+                                ),
+                              ),
+                            ),
+                          if (canManageOrders)
                             SizedBox(
                               height: kControlHeight,
                               child: ElevatedButton.icon(
@@ -2099,7 +2206,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                     fontSize: 12.5,
                                   ),
                                 ),
-                                onPressed: _showCreateOrderDialog,
+                                onPressed: () => _showCreateOrderDialog(),
                               ),
                             ),
                         ],
@@ -16164,7 +16271,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   }
 
   // DIALOG: TẠO ĐƠN HÀNG MỚI
-  Future<void> _showCreateOrderDialog() async {
+  Future<Map<String, dynamic>?> _showCreateOrderDialog([
+    Map<String, dynamic>? initialPrefill,
+  ]) async {
     // Tải đồng thời khách hàng, địa điểm, GPS hợp nhất và kết quả kiểm tra xe mới nhất
     final (
       customers,
@@ -16177,7 +16286,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       QuanLyXeService.fetchFleetGpsStatusFromServer(),
       AdminService.fetchInspections(),
     ).wait;
-    if (!mounted) return;
+    if (!mounted) return null;
 
     if (freshInspections.isNotEmpty) {
       _inspections = freshInspections;
@@ -16277,6 +16386,144 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       return rawId is int ? rawId : int.tryParse(rawId.toString());
     }
 
+    final int? zaloReqId =
+        (initialPrefill?['zalo_order_request_id'] as num?)?.toInt();
+    final String initGroupId =
+        (initialPrefill?['group_id'] ?? '').toString().trim();
+    final String initGroupName =
+        (initialPrefill?['group_name'] ?? '').toString().trim();
+    final String initZaloText =
+        (initialPrefill?['clean_text'] ?? '').toString().trim();
+    final String initSender =
+        (initialPrefill?['sender_name'] ?? '').toString().trim();
+    final String initSentAt =
+        (initialPrefill?['message_sent_at_vn'] ?? '').toString().trim();
+
+    if (initialPrefill != null) {
+      final initCustCode =
+          (initialPrefill['customer_code'] ?? '').toString().trim();
+      final initProdDetail =
+          (initialPrefill['product_detail'] ?? '').toString().trim();
+      final double? initTons =
+          (initialPrefill['cargo_weight_tons'] as num?)?.toDouble();
+      final int? initProdId =
+          (initialPrefill['product_id'] as num?)?.toInt();
+      final String initTransType =
+          (initialPrefill['transport_type'] ?? '').toString().trim();
+      final String initPlate =
+          (initialPrefill['vehicle_plate'] ?? '').toString().trim();
+
+      if (initTons != null && initTons > 0) {
+        cargoWeightCtrl.text = (initTons - initTons.roundToDouble()).abs() < 0.01
+            ? '${initTons.round()}.0'
+            : initTons.toStringAsFixed(2);
+      }
+      if (initTransType == 'CUSTOMER_SELF' ||
+          initTransType == 'RENTAL' ||
+          initTransType == 'INTERNAL') {
+        transportType = initTransType;
+      }
+      if (initPlate.isNotEmpty) {
+        vehicleCtrl.text = initPlate;
+      }
+      if (initProdId != null &&
+          _products.any((p) => (p['id'] as num?)?.toInt() == initProdId)) {
+        selectedProductId = initProdId;
+      } else if (initProdDetail.isNotEmpty) {
+        final low = initProdDetail.toLowerCase();
+        for (final p in _products) {
+          final pname = (p['name'] ?? '').toString().toLowerCase();
+          if ((low.contains('tro') && pname.contains('tro')) ||
+              (low.contains('bao') && pname.contains('bao')) ||
+              ((low.contains('xi măng') || low.contains('pcb')) &&
+                  pname.contains('xi măng') &&
+                  !pname.contains('bao'))) {
+            selectedProductId = (p['id'] as num?)?.toInt();
+            break;
+          }
+        }
+      }
+      if (initProdDetail.isNotEmpty) {
+        productDetailCtrl.text = initProdDetail;
+        lastAutoFilledProductDetail = initProdDetail;
+      }
+
+      if (initCustCode.isNotEmpty) {
+        customerCodeCtrl.text = initCustCode;
+        final matchedCust = findCustomerByCode(initCustCode);
+        final matchedCustId = findCustomerIdByCode(initCustCode);
+        selectedCustomerId = matchedCustId;
+        lastSuggestedCustomerCode = initCustCode;
+        if (matchedCustId != null) {
+          final (pList, dList) = await _loadLocationsForCustomer(initCustCode);
+          if (!mounted) return null;
+          custPickupCatalog = pList;
+          custDeliveryCatalog = dList;
+          final linkedPickups = pList
+              .where((loc) => _isLocationLinkedToCustomer(loc, matchedCustId))
+              .toList();
+          final linkedDeliveries = dList
+              .where((loc) => _isLocationLinkedToCustomer(loc, matchedCustId))
+              .toList();
+          if (linkedPickups.isNotEmpty) {
+            final fillP = _locationFillText(linkedPickups.first);
+            pickupAddrCtrl.text = fillP;
+            lastAutoFilledPickup = fillP;
+            final double? lat = double.tryParse(
+              (linkedPickups.first['latitude'] ?? '').toString(),
+            );
+            final double? lng = double.tryParse(
+              (linkedPickups.first['longitude'] ?? '').toString(),
+            );
+            if (lat != null && lng != null) {
+              prioritizedCandidateVehicles = _prioritizeVehiclesForPickup(
+                vehicles: activeVehicles,
+                orders: _orders,
+                inspections: _inspections,
+                fleetGps: fleetGps,
+                pickupLat: lat,
+                pickupLng: lng,
+              );
+              if (vehicleCtrl.text.trim().isEmpty &&
+                  transportType == 'INTERNAL' &&
+                  prioritizedCandidateVehicles.isNotEmpty) {
+                vehicleCtrl.text =
+                    prioritizedCandidateVehicles[0]['plate']?.toString() ?? '';
+              }
+            }
+          } else {
+            final fbP =
+                (matchedCust?['pickup_location_name'] ?? '').toString().trim();
+            if (fbP.isNotEmpty) {
+              pickupAddrCtrl.text = fbP;
+              lastAutoFilledPickup = fbP;
+            }
+          }
+          if (linkedDeliveries.isNotEmpty) {
+            final fillD = _locationFillText(linkedDeliveries.first);
+            deliveryAddrCtrl.text = fillD;
+            lastAutoFilledDelivery = fillD;
+          } else {
+            final fbD = (matchedCust?['delivery_location_name'] ?? '')
+                .toString()
+                .trim();
+            if (fbD.isNotEmpty) {
+              deliveryAddrCtrl.text = fbD;
+              lastAutoFilledDelivery = fbD;
+            }
+          }
+          final custProd =
+              (matchedCust?['product_code'] ?? '').toString().trim();
+          if (custProd.isNotEmpty && productDetailCtrl.text.trim().isEmpty) {
+            productDetailCtrl.text = custProd;
+            lastAutoFilledProductDetail = custProd;
+          }
+        }
+      }
+    }
+
+    final resultCompleter = Completer<Map<String, dynamic>?>();
+
     showDialog(
       barrierDismissible: false,
       // Chan dong dialog khi bam ra ngoai: dialog chi dong qua nut
@@ -16313,6 +16560,45 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (initialPrefill != null && initZaloText.isNotEmpty) ...[
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      margin: const EdgeInsets.only(bottom: 14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFEAF3FF),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: const Color(0xFF0068FF).withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            "Yêu cầu từ nhóm Zalo: ${initGroupName.isNotEmpty ? initGroupName : initGroupId}"
+                            "${initSender.isNotEmpty ? ' · $initSender' : ''}"
+                            "${initSentAt.isNotEmpty ? ' ($initSentAt)' : ''}",
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF0047B3),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            initZaloText,
+                            maxLines: 4,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.black87,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   // Mã đơn hàng: Quản lý / Điều phối tự nhập khi tạo đơn
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -16900,6 +17186,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 dialogClosed = true;
                 FocusManager.instance.primaryFocus?.unfocus();
                 Navigator.of(dialogCtx).pop();
+                if (!resultCompleter.isCompleted) {
+                  resultCompleter.complete(null);
+                }
               },
               child: const Text("Hủy"),
             ),
@@ -17001,10 +17290,20 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   "delivery_radius_m": deliveryPt.radius,
                   "assigned_vehicle_plate": vehiclePlate,
                   "cargo_weight_tons": weight,
+                  if (initGroupId.isNotEmpty) "customer_group_id": initGroupId,
+                  if (zaloReqId != null) "zalo_order_request_id": zaloReqId,
                 };
 
                 final res = await AdminService.createOrder(payload);
                 await _loadAllManagementData();
+
+                if (!resultCompleter.isCompleted) {
+                  resultCompleter.complete(
+                    (res['success'] == true && res['data'] is Map)
+                        ? Map<String, dynamic>.from(res['data'] as Map)
+                        : null,
+                  );
+                }
 
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -17028,6 +17327,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     ).then((_) {
       _custPointsDebounce?.cancel();
     });
+    return resultCompleter.future;
   }
 
   // DIALOG: CHỈNH SỬA ĐƠN HÀNG

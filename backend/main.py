@@ -47,6 +47,17 @@ from odo_history_module import (
 from gas_station_qr_import_module import (
     register_gas_station_qr_import_routes,
 )
+from data_export_api_module import (
+    ensure_data_export_tables,
+    register_data_export_routes,
+)
+from zalo_order_requests_module import (
+    attach_order_requests_to_messages,
+    ensure_zalo_order_requests_tables,
+    ingest_zalo_message_for_order_request,
+    record_created_order_for_zalo_request,
+    register_zalo_order_requests_routes,
+)
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "super-secret-taxi-logistics-key-2026")
 ALGORITHM = "HS256"
@@ -384,6 +395,7 @@ class OrderCreate(BaseModel):
     # Không còn chọn tay: tài xế lấy theo tài xế phụ trách của xe (vehicles.default_driver_id)
     assigned_driver_id: Optional[int] = None
     cargo_weight_tons: float
+    zalo_order_request_id: Optional[int] = None
 
 class OrderUpdate(BaseModel):
     order_code: Optional[str] = None
@@ -1273,6 +1285,8 @@ def _startup_ensure_customers():
     ensure_rest_requests_table()
     ensure_vehicle_ai_tables(get_db)
     ensure_odo_history_tables(get_db)
+    ensure_data_export_tables(get_db)
+    ensure_zalo_order_requests_tables(get_db)
 
 # ----------------- REALTIME WEBSOCKET & DEVICE TOKEN (PUSH NOTIFICATION) -----------------
 
@@ -4427,7 +4441,7 @@ def _save_zalo_group_message(
             )
         row = cur.fetchone()
         conn.commit()
-        return int(row["id"]) if row and row.get("id") is not None else None
+        saved_id = int(row["id"]) if row and row.get("id") is not None else None
     except Exception as e:
         try:
             conn.rollback()
@@ -4438,6 +4452,17 @@ def _save_zalo_group_message(
     finally:
         cur.close()
         conn.close()
+
+    if (
+        saved_id
+        and (direction or "incoming").strip().lower() == "incoming"
+        and (text_content or "").strip()
+    ):
+        try:
+            ingest_zalo_message_for_order_request(get_db, saved_id)
+        except Exception as e:
+            print(f"[zalo_oa_monitor] Bóc tách yêu cầu đặt hàng bỏ qua (#{saved_id}): {e}")
+    return saved_id
 
 
 def _serialize_zalo_group_message_row(row: dict) -> dict:
@@ -4846,6 +4871,7 @@ def zalo_oa_chat_group_messages(
             raw_rows.reverse()
 
         messages = [_serialize_zalo_group_message_row(r) for r in raw_rows]
+        attach_order_requests_to_messages(cur, messages)
         test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
         group_info = {
             "group_id": gid,
@@ -11976,6 +12002,20 @@ register_gas_station_qr_import_routes(
     upload_dir=UPLOAD_DIR,
 )
 
+register_data_export_routes(
+    app,
+    get_db=get_db,
+    get_current_user=get_current_user,
+    require_admin_or_manager=require_admin_or_manager,
+    public_host_getter=lambda: os.getenv("PUBLIC_API_BASE_URL", "https://saomai-api.type.vn"),
+)
+
+register_zalo_order_requests_routes(
+    app,
+    get_db=get_db,
+    require_dispatch_staff=require_dispatch_staff,
+)
+
 @app.get("/api/v1/reports/summary")
 def get_reports_summary(current_user: dict = Depends(get_current_user)):
     sync_fleet_vehicles()
@@ -12144,8 +12184,18 @@ def create_order(o: OrderCreate, current_user: dict = Depends(get_current_user))
              o.pickup_radius_m, o.delivery_radius_m,
              o.assigned_vehicle_plate, o.assigned_driver_id, o.cargo_weight_tons)
         )
-        conn.commit()
         created = cur.fetchone()
+        if o.zalo_order_request_id:
+            try:
+                record_created_order_for_zalo_request(
+                    cur,
+                    int(o.zalo_order_request_id),
+                    dict(created),
+                    current_user,
+                )
+            except Exception as e:
+                print(f"[zalo_order_requests] Không gắn được đơn #{created.get('id')} vào yêu cầu #{o.zalo_order_request_id}: {e}")
+        conn.commit()
         cur.close()
         conn.close()
         return _attach_photo_geo_check(created)

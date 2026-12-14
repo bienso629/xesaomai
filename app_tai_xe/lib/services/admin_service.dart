@@ -687,6 +687,60 @@ class AdminService {
           String groupId, String name) =>
       _zaloCall('POST', 'chat-groups/$groupId/rename', body: {'name': name});
 
+  /// Thống kê nhanh số yêu cầu đặt chuyến từ nhóm Zalo OA đang chờ Điều phối xử lý
+  static Future<Map<String, dynamic>> fetchZaloOaOrderRequestsSummary() =>
+      _zaloCall('GET', 'order-requests/summary');
+
+  /// Lấy danh sách yêu cầu đặt chuyến (số xe, số tấn) tự động bóc tách từ tin nhắn nhóm Zalo OA
+  static Future<Map<String, dynamic>> fetchZaloOaOrderRequests({
+    String status = 'pending',
+    String? groupId,
+    String? dateFrom,
+    String? dateTo,
+    String? search,
+    int limit = 10,
+    int offset = 0,
+  }) {
+    final qp = <String, String>{
+      'status': status,
+      'limit': '$limit',
+      'offset': '$offset',
+    };
+    if (groupId != null && groupId.trim().isNotEmpty) {
+      qp['group_id'] = groupId.trim();
+    }
+    if (dateFrom != null && dateFrom.trim().isNotEmpty) {
+      qp['date_from'] = dateFrom.trim();
+    }
+    if (dateTo != null && dateTo.trim().isNotEmpty) {
+      qp['date_to'] = dateTo.trim();
+    }
+    if (search != null && search.trim().isNotEmpty) {
+      qp['search'] = search.trim();
+    }
+    final qs = Uri(queryParameters: qp).query;
+    return _zaloCall('GET', 'order-requests?$qs');
+  }
+
+  /// Quét tin nhắn nhóm Zalo OA để bóc tách các yêu cầu đặt chuyến mới
+  static Future<Map<String, dynamic>> scanZaloOaOrderRequests({
+    int days = 30,
+    bool reparseExisting = false,
+  }) =>
+      _zaloCall(
+        'POST',
+        'order-requests/scan',
+        body: {'days': days, 'reparse_existing': reparseExisting},
+        timeoutSeconds: 45,
+      );
+
+  /// Cập nhật trạng thái xử lý hoặc thông số của một yêu cầu đặt chuyến Zalo OA
+  static Future<Map<String, dynamic>> updateZaloOaOrderRequest(
+    int requestId,
+    Map<String, dynamic> body,
+  ) =>
+      _zaloCall('PATCH', 'order-requests/$requestId', body: body);
+
   /// Gọi API dịch vụ GPS Bình Anh qua backend (backend giữ tài khoản Bình Anh).
   /// path: 'tracking' | 'route' | 'activity' | 'status'
   static Future<Map<String, dynamic>> binhAnhCall(

@@ -2209,6 +2209,10 @@ class _ZaloOaGroupChatDialogState extends State<ZaloOaGroupChatDialog> {
                   height: 1.4,
                 ),
               ),
+              if (!isOutgoing && msg['order_request'] is Map)
+                _buildDetectedOrderRequestStrip(
+                  Map<String, dynamic>.from(msg['order_request'] as Map),
+                ),
             ],
             if (attachments.isNotEmpty) ...[
               const SizedBox(height: 8),
@@ -2233,6 +2237,95 @@ class _ZaloOaGroupChatDialogState extends State<ZaloOaGroupChatDialog> {
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildDetectedOrderRequestStrip(Map<String, dynamic> req) {
+    final int? vehCnt = (req['vehicle_count'] as num?)?.toInt();
+    final double? perTons = (req['tonnage_per_vehicle'] as num?)?.toDouble();
+    final double? totTons = (req['total_tonnage'] as num?)?.toDouble();
+    final String prod = (req['product_hint'] ?? '').toString().trim();
+    final String plate = (req['vehicle_plate_hint'] ?? '').toString().trim();
+    final String status = (req['status'] ?? 'pending').toString().trim();
+
+    String fmtNum(double v) =>
+        (v - v.roundToDouble()).abs() < 0.01 ? '${v.round()}' : v.toStringAsFixed(2);
+
+    final parts = <String>[];
+    if (vehCnt != null && vehCnt > 0) parts.add('$vehCnt xe');
+    if (perTons != null && perTons > 0) parts.add('${fmtNum(perTons)} tấn/xe');
+    if (totTons != null &&
+        totTons > 0 &&
+        (vehCnt == null || vehCnt > 1 || perTons == null)) {
+      parts.add('Tổng ${fmtNum(totTons)} tấn');
+    }
+    if (prod.isNotEmpty) parts.add(prod);
+    if (plate.isNotEmpty) parts.add('Xe: $plate');
+    if (parts.isEmpty) return const SizedBox.shrink();
+
+    final bool isOrdered = status == 'ordered';
+    final bool isIgnored = status == 'ignored';
+    final Color bg = isOrdered
+        ? Colors.green.shade50
+        : (isIgnored ? Colors.grey.shade100 : Colors.blue.shade50);
+    final Color border = isOrdered
+        ? Colors.green.shade300
+        : (isIgnored ? Colors.grey.shade300 : Colors.blue.shade300);
+    final Color fg = isOrdered
+        ? Colors.green.shade900
+        : (isIgnored ? Colors.grey.shade700 : Colors.blue.shade900);
+    final String statusLabel = isOrdered
+        ? 'Đã lên đơn'
+        : (isIgnored ? 'Đã bỏ qua' : 'Chờ lên đơn');
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: border),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.local_shipping_outlined, size: 14, color: fg),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  'Yêu cầu đặt chuyến: ${parts.join(' · ')}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
+                    color: fg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: border),
+            ),
+            child: Text(
+              statusLabel,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: fg,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
