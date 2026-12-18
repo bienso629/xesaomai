@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/admin_service.dart';
 import '../services/app_state.dart';
+import '../theme/driver_mobile_theme.dart';
 import '../widgets/center_loading_overlay.dart';
 import '../widgets/order_attachments_section.dart';
 
@@ -46,17 +47,50 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
           roles.contains('manager') ||
           roles.contains('dispatcher');
 
-      final results = await Future.wait([
-        AdminService.fetchVehicles(),
-        AdminService.fetchOrders(),
+      if (state.pendingDeliverySyncCount > 0) {
+        await state.syncOfflineDeliveryQueue();
+      }
+      final results = await Future.wait<List<dynamic>?>([
+        AdminService.fetchVehiclesOrNull(),
+        AdminService.fetchOrdersOrNull(),
       ]);
 
       final vehiclesRaw = results[0];
       final ordersRaw = results[1];
 
+      // Khi mất kết nối mạng, giữ nguyên danh sách hiện tại hoặc nạp đơn hàng đang cache offline
+      if (ordersRaw == null) {
+        if (!mounted) return;
+        final cached = state.activeOrder;
+        setState(() {
+          if (_orders.isEmpty && cached != null) {
+            _orders = [state.applyOfflineOverlayToOrder(cached)];
+            final plate =
+                (cached['assigned_vehicle_plate'] ??
+                        cached['vehicle_plate'] ??
+                        state.selectedPlate)
+                    .toString()
+                    .trim();
+            if (plate.isNotEmpty && _myVehicles.isEmpty) {
+              _myVehicles = [
+                {'plate_number': plate},
+              ];
+            }
+          } else {
+            _orders = _orders
+                .map((o) => state.applyOfflineOverlayToOrder(o))
+                .toList();
+          }
+          _isLoading = false;
+        });
+        return;
+      }
+
+      final safeVehiclesRaw = vehiclesRaw ?? const [];
+
       final myVehicles = <Map<String, dynamic>>[];
       final myPlates = <String>{};
-      for (final raw in vehiclesRaw) {
+      for (final raw in safeVehiclesRaw) {
         final v = Map<String, dynamic>.from(raw as Map);
         final driverId = v['default_driver_id'] ?? v['driver_id'];
         final plate = (v['plate_number'] ?? v['license_plate'] ?? '')
@@ -82,7 +116,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
       for (final raw in ordersRaw) {
         final o = Map<String, dynamic>.from(raw as Map);
         if (isGasOrMechanicOrManager) {
-          myOrders.add(o);
+          myOrders.add(state.applyOfflineOverlayToOrder(o));
           continue;
         }
         final oPlate =
@@ -96,7 +130,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
             oDriverId != null &&
             oDriverId.toString() == currentUserId.toString();
         if (matchPlate || matchDriver) {
-          myOrders.add(o);
+          myOrders.add(state.applyOfflineOverlayToOrder(o));
           if (oPlate.isNotEmpty && !myPlates.contains(oPlate)) {
             myPlates.add(oPlate);
             myVehicles.add({'plate_number': oPlate});
@@ -261,8 +295,33 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final scoped = _plateScopedOrders;
-    final list = _filteredOrders;
+    final appState = context.watch<AppState>();
+    final roles = appState.userRoles.map((r) => r.toLowerCase()).toList();
+    final bool isManagerOrSupport =
+        appState.currentUsername == 'admin' ||
+        roles.contains('admin') ||
+        roles.contains('manager') ||
+        roles.contains('dispatcher') ||
+        roles.contains('gas_station') ||
+        roles.contains('mechanic');
+    final bool isDriverLocked =
+        !isManagerOrSupport &&
+        (!appState.isApprovedByDispatcher ||
+            appState.isVehicleLockedByBreakdown());
+
+    final rawScoped = _plateScopedOrders;
+    final scoped = isDriverLocked
+        ? rawScoped.where((o) {
+            final st = (o['status'] ?? 'waiting').toString().toLowerCase();
+            return _isCompletedStatus(st) || st == 'cancelled';
+          }).toList()
+        : rawScoped;
+    final list = isDriverLocked
+        ? _filteredOrders.where((o) {
+            final st = (o['status'] ?? 'waiting').toString().toLowerCase();
+            return _isCompletedStatus(st) || st == 'cancelled';
+          }).toList()
+        : _filteredOrders;
 
     final int totalCount = scoped.length;
     final int activeCount = scoped
@@ -295,58 +354,103 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
       if (p.isNotEmpty && !plates.contains(p)) plates.add(p);
     }
 
-    return Container(
-      color: Colors.grey.shade50,
-      child: Column(
-        children: [
-          _buildTopFilterBar(
-            plates: plates,
-            totalCount: totalCount,
-            activeCount: activeCount,
-            completedCount: completedCount,
-            cancelledCount: cancelledCount,
-            completedTons: completedTons,
-            visibleCount: list.length,
-          ),
-          Expanded(
-            child: CenterLoadingOverlay(
-              isLoading: _isLoading,
-              message: 'Đang tải danh sách đơn hàng...',
-              child: _isLoading
-                  ? const SizedBox.expand()
-                  : RefreshIndicator(
-                      onRefresh: _loadData,
-                      child: list.isEmpty
-                          ? ListView(
-                              physics: const AlwaysScrollableScrollPhysics(),
-                              children: [
-                                SizedBox(
-                                  height:
-                                      MediaQuery.of(context).size.height * 0.55,
-                                  child: _buildEmptyState(),
-                                ),
-                              ],
-                            )
-                          : ListView.separated(
-                              physics: const AlwaysScrollableScrollPhysics(),
-                              padding: const EdgeInsets.fromLTRB(
-                                12,
-                                10,
-                                12,
-                                18,
-                              ),
-                              itemCount: list.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(height: 10),
-                              itemBuilder: (ctx, i) => _buildOrderCard(
-                                list[i],
-                                showPlateBadge: plates.length > 1,
-                              ),
-                            ),
-                    ),
+    return Theme(
+      data: DriverMobileTheme.apply(Theme.of(context)),
+      child: Material(
+        color: DriverColors.bg,
+        child: Column(
+          children: [
+            _buildTopFilterBar(
+              plates: plates,
+              totalCount: totalCount,
+              activeCount: activeCount,
+              completedCount: completedCount,
+              cancelledCount: cancelledCount,
+              completedTons: completedTons,
+              visibleCount: list.length,
             ),
-          ),
-        ],
+            if (isDriverLocked)
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.fromLTRB(14, 12, 14, 0),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: DriverColors.dangerBg,
+                  borderRadius: BorderRadius.circular(DriverRadius.inner),
+                  border: Border.all(
+                    color: DriverColors.dangerBorder,
+                    width: 1.2,
+                  ),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.lock_outline_rounded,
+                      color: DriverColors.danger,
+                      size: 19,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        appState.isVehicleLockedByBreakdown()
+                            ? 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} đang báo hỏng. Chỉ hiển thị lịch sử đơn cũ.'
+                            : (appState.isInspectionCompleted
+                                  ? 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} đang chờ Điều phối duyệt 8 ảnh tuần này. Chỉ hiển thị lịch sử đơn cũ.'
+                                  : 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} chưa hoàn tất rà soát 8 ảnh tuần này. Chỉ hiển thị lịch sử đơn cũ.'),
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: DriverColors.danger,
+                          height: 1.38,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: CenterLoadingOverlay(
+                isLoading: _isLoading,
+                message: 'Đang tải danh sách đơn hàng...',
+                child: _isLoading
+                    ? const SizedBox.expand()
+                    : RefreshIndicator(
+                        color: DriverColors.navy,
+                        onRefresh: _loadData,
+                        child: list.isEmpty
+                            ? ListView(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                children: [
+                                  SizedBox(
+                                    height:
+                                        MediaQuery.of(context).size.height *
+                                            0.55,
+                                    child: _buildEmptyState(),
+                                  ),
+                                ],
+                              )
+                            : ListView.separated(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                padding: const EdgeInsets.fromLTRB(
+                                  14,
+                                  12,
+                                  14,
+                                  24,
+                                ),
+                                itemCount: list.length,
+                                separatorBuilder: (_, _) =>
+                                    const SizedBox(height: 12),
+                                itemBuilder: (ctx, i) => _buildOrderCard(
+                                  list[i],
+                                  showPlateBadge: plates.length > 1,
+                                ),
+                              ),
+                      ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -364,13 +468,13 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
     final bool hasCancelled = cancelledCount > 0;
 
     return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
+      decoration: const BoxDecoration(
+        color: DriverColors.card,
         border: Border(
-          bottom: BorderSide(color: Colors.grey.shade300, width: 1),
+          bottom: BorderSide(color: DriverColors.border, width: 1),
         ),
       ),
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -382,7 +486,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                   key: 'all',
                   label: 'Tất cả',
                   count: totalCount,
-                  activeColor: Colors.blue.shade800,
+                  activeColor: DriverColors.navy,
                 ),
               ),
               const SizedBox(width: 6),
@@ -391,7 +495,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                   key: 'active',
                   label: 'Đang chạy',
                   count: activeCount,
-                  activeColor: Colors.orange.shade800,
+                  activeColor: DriverColors.warning,
                 ),
               ),
               const SizedBox(width: 6),
@@ -400,7 +504,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                   key: 'completed',
                   label: 'Hoàn thành',
                   count: completedCount,
-                  activeColor: Colors.green.shade700,
+                  activeColor: DriverColors.success,
                 ),
               ),
               if (hasCancelled) ...[
@@ -410,34 +514,34 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                     key: 'cancelled',
                     label: 'Đã hủy',
                     count: cancelledCount,
-                    activeColor: Colors.red.shade700,
+                    activeColor: DriverColors.danger,
                   ),
                 ),
               ],
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
 
           // 2. Thanh tìm kiếm (chỉ hiện chọn xe khi quản lý từ 2 xe trở lên)
           Row(
             children: [
               if (hasMultiplePlates) ...[
                 Container(
-                  height: 36,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  constraints: const BoxConstraints(minHeight: 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
                   decoration: BoxDecoration(
-                    color: Colors.grey.shade50,
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: Colors.grey.shade300),
+                    color: DriverColors.bg,
+                    borderRadius: BorderRadius.circular(DriverRadius.input),
+                    border: Border.all(color: DriverColors.border),
                   ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<String>(
                       value: _selectedPlate,
                       isDense: true,
                       style: const TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: Color(0xFF0F172A),
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: DriverColors.textPrimary,
                       ),
                       items: [
                         const DropdownMenuItem(
@@ -460,52 +564,49 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                 const SizedBox(width: 8),
               ],
               Expanded(
-                child: SizedBox(
-                  height: 36,
-                  child: TextField(
-                    controller: _searchController,
-                    onChanged: (_) => setState(() {}),
-                    style: const TextStyle(fontSize: 13),
-                    decoration: InputDecoration(
-                      hintText: 'Tìm mã đơn, hàng hóa, điểm giao...',
-                      hintStyle: TextStyle(
-                        fontSize: 12.5,
-                        color: Colors.grey.shade500,
-                      ),
-                      prefixIcon: Icon(
-                        Icons.search,
-                        size: 18,
-                        color: Colors.grey.shade600,
-                      ),
-                      prefixIconConstraints: const BoxConstraints(
-                        minWidth: 34,
-                        minHeight: 36,
-                        maxHeight: 36,
-                      ),
-                      suffixIcon: _searchController.text.isNotEmpty
-                          ? IconButton(
-                              onPressed: () {
-                                _searchController.clear();
-                                setState(() {});
-                              },
-                              icon: const Icon(Icons.close, size: 16),
-                              padding: EdgeInsets.zero,
-                            )
-                          : null,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 0,
-                      ),
-                      filled: true,
-                      fillColor: Colors.grey.shade50,
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(4),
-                        borderSide: BorderSide(color: Colors.grey.shade300),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(4),
-                        borderSide: BorderSide(color: Colors.blue.shade800),
+                child: TextField(
+                  controller: _searchController,
+                  onChanged: (_) => setState(() {}),
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    color: DriverColors.textPrimary,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: 'Tìm mã đơn, hàng hóa, điểm giao...',
+                    hintStyle: const TextStyle(
+                      fontSize: 13.5,
+                      color: DriverColors.textMuted,
+                    ),
+                    prefixIcon: const Icon(
+                      Icons.search_rounded,
+                      size: 20,
+                      color: DriverColors.textMuted,
+                    ),
+                    suffixIcon: _searchController.text.isNotEmpty
+                        ? IconButton(
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() {});
+                            },
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                          )
+                        : null,
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 11,
+                    ),
+                    filled: true,
+                    fillColor: DriverColors.bg,
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(DriverRadius.input),
+                      borderSide: const BorderSide(color: DriverColors.border),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(DriverRadius.input),
+                      borderSide: const BorderSide(
+                        color: DriverColors.navy,
+                        width: 1.6,
                       ),
                     ),
                   ),
@@ -514,23 +615,27 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
             ],
           ),
           if (totalCount > 0) ...[
-            const SizedBox(height: 6),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              alignment: WrapAlignment.spaceBetween,
               children: [
                 Text(
                   'Hiển thị $visibleCount đơn hàng',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: Colors.grey.shade600,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: DriverColors.textMuted,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
                 Text(
                   'Sản lượng đã giao: ${completedTons.toStringAsFixed(1)} tấn',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.blueGrey.shade700,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: DriverColors.navy,
+                    fontFeatures: DriverTypography.tabular,
                   ),
                 ),
               ],
@@ -548,21 +653,22 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
     required Color activeColor,
   }) {
     final bool selected = _statusFilter == key;
-    return SizedBox(
-      height: 36,
+    return Material(
+      color: selected ? activeColor : DriverColors.bg,
+      borderRadius: BorderRadius.circular(DriverRadius.inner),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () => setState(() => _statusFilter = key),
-        borderRadius: BorderRadius.circular(4),
         mouseCursor: SystemMouseCursors.click,
         child: Container(
+          constraints: const BoxConstraints(minHeight: 42),
           alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
           decoration: BoxDecoration(
-            color: selected ? activeColor : Colors.white,
-            borderRadius: BorderRadius.circular(4),
+            borderRadius: BorderRadius.circular(DriverRadius.inner),
             border: Border.all(
-              color: selected ? activeColor : Colors.grey.shade300,
-              width: 1,
+              color: selected ? activeColor : DriverColors.border,
+              width: selected ? 1.5 : 1,
             ),
           ),
           child: FittedBox(
@@ -570,9 +676,10 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
             child: Text(
               '$label ($count)',
               style: TextStyle(
-                fontSize: 12,
-                fontWeight: selected ? FontWeight.bold : FontWeight.w600,
-                color: selected ? Colors.white : Colors.blueGrey.shade800,
+                fontSize: 13,
+                fontWeight: selected ? FontWeight.w800 : FontWeight.w700,
+                color: selected ? Colors.white : DriverColors.textPrimary,
+                fontFeatures: DriverTypography.tabular,
               ),
             ),
           ),
@@ -686,35 +793,27 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
         (order['breakdown_photo_url'] ?? '').toString().trim().isNotEmpty;
 
     return Material(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(4),
+      color: DriverColors.card,
+      borderRadius: BorderRadius.circular(DriverRadius.card),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () => _showOrderDetailSheet(order),
-        borderRadius: BorderRadius.circular(4),
+        borderRadius: BorderRadius.circular(DriverRadius.card),
         mouseCursor: SystemMouseCursors.click,
         child: Container(
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: Colors.grey.shade300),
+            borderRadius: BorderRadius.circular(DriverRadius.card),
+            border: Border.all(color: DriverColors.border, width: 1.2),
           ),
           child: IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 // Vạch màu trạng thái bên trái
-                Container(
-                  width: 4,
-                  decoration: BoxDecoration(
-                    color: statusColor,
-                    borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(3),
-                      bottomLeft: Radius.circular(3),
-                    ),
-                  ),
-                ),
+                Container(width: 5, color: statusColor),
                 Expanded(
                   child: Padding(
-                    padding: const EdgeInsets.all(12),
+                    padding: const EdgeInsets.all(14),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -731,19 +830,21 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.bold,
-                                      color: Color(0xFF0F172A),
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w800,
+                                      color: DriverColors.navy,
+                                      fontFeatures: DriverTypography.tabular,
                                     ),
                                   ),
-                                  const SizedBox(height: 2),
+                                  const SizedBox(height: 3),
                                   Text(
                                     showPlateBadge && plate.isNotEmpty
                                         ? '$timeStr • $plate'
                                         : timeStr,
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: Colors.grey.shade600,
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      color: DriverColors.textMuted,
+                                      fontWeight: FontWeight.w500,
                                     ),
                                   ),
                                 ],
@@ -752,12 +853,14 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                             const SizedBox(width: 8),
                             Container(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 3,
+                                horizontal: 10,
+                                vertical: 4,
                               ),
                               decoration: BoxDecoration(
-                                color: statusColor.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(4),
+                                color: statusColor.withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(
+                                  DriverRadius.chip,
+                                ),
                                 border: Border.all(
                                   color: statusColor.withValues(alpha: 0.35),
                                 ),
@@ -765,26 +868,26 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                               child: Text(
                                 statusText,
                                 style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
                                   color: statusColor,
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 12),
 
                         // 2. Lộ trình 2 dòng tách biệt (Nhận -> Giao)
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Padding(
-                              padding: const EdgeInsets.only(top: 3),
+                            const Padding(
+                              padding: EdgeInsets.only(top: 3),
                               child: Icon(
-                                Icons.trip_origin,
-                                size: 13,
-                                color: Colors.blue.shade700,
+                                Icons.trip_origin_rounded,
+                                size: 15,
+                                color: DriverColors.navy,
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -793,24 +896,25 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                                 pickup,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: Colors.grey.shade700,
+                                style: const TextStyle(
+                                  fontSize: 13.5,
+                                  color: DriverColors.textSecondary,
+                                  fontWeight: FontWeight.w500,
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 5),
+                        const SizedBox(height: 6),
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Padding(
-                              padding: const EdgeInsets.only(top: 2),
+                            const Padding(
+                              padding: EdgeInsets.only(top: 2),
                               child: Icon(
-                                Icons.location_on,
-                                size: 14,
-                                color: Colors.red.shade600,
+                                Icons.location_on_rounded,
+                                size: 16,
+                                color: DriverColors.danger,
                               ),
                             ),
                             const SizedBox(width: 7),
@@ -820,9 +924,10 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  color: Color(0xFF0F172A),
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                  color: DriverColors.textPrimary,
+                                  height: 1.3,
                                 ),
                               ),
                             ),
@@ -831,25 +936,25 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                         if (customer.isNotEmpty) ...[
                           const SizedBox(height: 4),
                           Padding(
-                            padding: const EdgeInsets.only(left: 21),
+                            padding: const EdgeInsets.only(left: 23),
                             child: Text(
                               'KH: $customer',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: Colors.grey.shade600,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: DriverColors.textMuted,
                               ),
                             ),
                           ),
                         ],
-                        const SizedBox(height: 10),
-                        Divider(
+                        const SizedBox(height: 12),
+                        const Divider(
                           height: 1,
                           thickness: 1,
-                          color: Colors.grey.shade200,
+                          color: DriverColors.borderSoft,
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 10),
 
                         // 3. Chân thẻ: Hàng hóa + Tiến độ ảnh chứng từ + Xem chi tiết
                         Row(
@@ -860,9 +965,10 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: Color(0xFF1E293B),
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w800,
+                                  color: DriverColors.textPrimary,
+                                  fontFeatures: DriverTypography.tabular,
                                 ),
                               ),
                             ),
@@ -1141,7 +1247,23 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                           order: order,
                           onOrderUpdated: (updated) {
                             Navigator.pop(ctx);
-                            _loadData();
+                            if (updated['_offlineQueued'] == true) {
+                              final updatedId = updated['id'];
+                              if (mounted && updatedId != null) {
+                                setState(() {
+                                  _orders = _orders.map((o) {
+                                    if (o['id'] == updatedId) {
+                                      return context
+                                          .read<AppState>()
+                                          .applyOfflineOverlayToOrder(o);
+                                    }
+                                    return o;
+                                  }).toList();
+                                });
+                              }
+                            } else {
+                              _loadData();
+                            }
                           },
                         ),
                       ],
@@ -1149,37 +1271,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                   ),
                 ),
 
-                // Nút Đóng lớn ở đáy
-                Container(
-                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    border: Border(
-                      top: BorderSide(color: Colors.grey.shade200),
-                    ),
-                  ),
-                  child: SizedBox(
-                    width: double.infinity,
-                    height: 38,
-                    child: OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.blueGrey.shade800,
-                        side: BorderSide(color: Colors.grey.shade300),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                      ),
-                      onPressed: () => Navigator.pop(ctx),
-                      child: const Text(
-                        'Đóng',
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
+
               ],
             ),
           ),

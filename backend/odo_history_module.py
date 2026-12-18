@@ -25,7 +25,7 @@ DEFAULT_TIRE_CHANGE_CYCLE_KM = 60000.0
 DEFAULT_NORM_PLATE_KEY = "__DEFAULT__"
 
 ODO_SOURCE_LABELS: Dict[str, str] = {
-    "inspection": "Kiểm tra xe đầu ngày (5 ảnh)",
+    "inspection": "Kiểm tra xe tuần (8 ảnh Thứ Bảy)",
     "order_pump_slip_before": "Giao hàng - B1. Vào nhà máy",
     "order_arrival_photo": "Giao hàng - B3. Đến công trình",
     "fuel_before": "Đổ dầu - Trước khi đổ",
@@ -674,7 +674,7 @@ def _fetch_unified_odo_raw_records(cur) -> Tuple[List[Dict[str, Any]], List[Dict
     except Exception as e:
         print(f"[odo_history] Lỗi đọc vehicle_odo_history: {e}")
 
-    # 2. Kiểm tra xe đầu ngày (5 ảnh) — backfill bản ghi lịch sử chưa có trong vehicle_odo_history
+    # 2. Kiểm tra xe tuần (8 ảnh Thứ Bảy) — backfill bản ghi lịch sử chưa có trong vehicle_odo_history
     try:
         cur.execute(
             """
@@ -712,7 +712,7 @@ def _fetch_unified_odo_raw_records(cur) -> Tuple[List[Dict[str, Any]], List[Dict
                     "extra_photo_url": None,
                     "recorded_by": d.get("driver_name"),
                     "driver_name": d.get("driver_name"),
-                    "note": "Kiểm tra xe đầu ngày (5 ảnh)",
+                    "note": "Kiểm tra xe tuần (8 ảnh Thứ Bảy)",
                     "anomaly_flag": bool(d.get("flag_deviation_km")),
                     "anomaly_note": d.get("flag_reason"),
                     "recorded_at": d.get("recorded_at"),
@@ -1228,7 +1228,7 @@ def persist_odo_reocr_result(
                 "photo_url": d.get("img_dashboard"),
                 "recorded_at": d.get("recorded_at"),
                 "recorded_by": d.get("recorded_by"),
-                "note": "Kiểm tra xe đầu ngày (5 ảnh)",
+                "note": "Kiểm tra xe tuần (8 ảnh Thứ Bảy)",
             }
     elif st in ("fuel_before", "fuel_after") and sid is not None:
         cur.execute(

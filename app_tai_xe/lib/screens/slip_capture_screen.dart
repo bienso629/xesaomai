@@ -3,13 +3,17 @@ import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import '../widgets/center_loading_overlay.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import '../services/app_state.dart';
+import '../theme/driver_mobile_theme.dart';
+import '../widgets/driver_mobile_components.dart';
 import '../services/admin_service.dart';
 import '../services/gps_service.dart';
+import '../services/offline_delivery_queue_service.dart';
 
 /// Màn hình chụp ảnh chứng từ & sự cố gắn vào Đơn hàng vận tải theo quy trình 4 bước:
 /// - 'pump_slip_before' : B1. Vào nhà máy — chụp Đồng hồ taplo (kèm GPS & ODO)
@@ -120,22 +124,57 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
       _normalizedType == 'pump_slip_before' ||
       _normalizedType == 'arrival_photo';
 
+  String get _stepEyebrow {
+    switch (_normalizedType) {
+      case 'pump_slip_before':
+        return 'Bước 1/4 • Camera trong app';
+      case 'weigh_slip':
+        return 'Bước 2/4 • Camera trong app';
+      case 'arrival_photo':
+        return 'Bước 3/4 • Camera trong app';
+      case 'delivery_slip':
+        return 'Bước 4/4 • Camera trong app';
+      default:
+        final parts = <String>[
+          'Camera trong app',
+          if ((widget.orderCode ?? '').trim().isNotEmpty)
+            'Đơn ${widget.orderCode!.trim()}',
+        ];
+        return parts.join(' • ');
+    }
+  }
+
   String get _screenTitle {
     switch (_normalizedType) {
       case 'pump_slip_before':
-        return "B1. Vào nhà máy — Chụp Taplo";
+        return "Chụp Taplo vào nhà máy";
       case 'weigh_slip':
-        return "B2. Ra nhà máy — Chụp Phiếu cân";
+        return "Chụp phiếu cân";
       case 'arrival_photo':
-        return "B3. Đến công trình — Chụp Taplo";
+        return "Chụp Taplo đến khách";
       case 'delivery_slip':
-        return "B4. Giao hàng xong — Biên bản giao";
+        return "Chụp biên bản giao";
       case 'breakdown':
         return "Chụp Ảnh & Báo Hỏng Xe";
       case 'repair':
-        return "Chụp Ảnh Báo Cáo Sửa Chữa Xe";
+        return "Chụp Ảnh Sửa Chữa Xe";
       default:
         return "Chụp Ảnh Chứng Từ";
+    }
+  }
+
+  String get _shortFramePrompt {
+    switch (_normalizedType) {
+      case 'pump_slip_before':
+        return "Đặt rõ đồng hồ Taplo vào khung cam";
+      case 'weigh_slip':
+        return "Đặt cả tờ phiếu vào khung cam";
+      case 'arrival_photo':
+        return "Đặt rõ đồng hồ Taplo vào khung cam";
+      case 'delivery_slip':
+        return "Đặt cả biên bản giao vào khung cam";
+      default:
+        return _guideText;
     }
   }
 
@@ -246,6 +285,14 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
       }
     } on GpsException catch (e) {
       if (mounted) setState(() => _gpsError = e);
+    } on MissingPluginException {
+      if (mounted) {
+        setState(() {
+          _gpsError = const GpsException(
+            'Thiết bị thử nghiệm chưa hỗ trợ GPS trực tiếp.',
+          );
+        });
+      }
     } finally {
       if (mounted) setState(() => _isLocating = false);
     }
@@ -299,7 +346,13 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
 
   Future<void> _requestPermissionAndInitCamera() async {
     if (mounted) setState(() => _permissionState = 'checking');
-    final status = await Permission.camera.request();
+    final PermissionStatus status;
+    try {
+      status = await Permission.camera.request();
+    } on MissingPluginException {
+      if (mounted) setState(() => _permissionState = 'noCamera');
+      return;
+    }
     if (!mounted) return;
     if (status.isPermanentlyDenied || status.isRestricted) {
       setState(() => _permissionState = 'permanentlyDenied');
@@ -334,6 +387,8 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
         _isCameraReady = true;
         _permissionState = 'granted';
       });
+    } on MissingPluginException {
+      if (mounted) setState(() => _permissionState = 'noCamera');
     } on CameraException {
       if (mounted) setState(() => _permissionState = 'error');
     }
@@ -398,9 +453,15 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     try {
       try {
         await controller.setFlashMode(
-          _flashOn ? FlashMode.always : FlashMode.off,
+          _flashOn ? FlashMode.torch : FlashMode.off,
         );
-      } catch (_) {}
+      } catch (_) {
+        try {
+          await controller.setFlashMode(
+            _flashOn ? FlashMode.always : FlashMode.off,
+          );
+        } catch (_) {}
+      }
       final file = await controller.takePicture();
       if (!mounted) return;
       setState(() {
@@ -428,6 +489,34 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
   Future<void> _confirmSubmit() async {
     final path = _capturedPath;
     if (path == null || _isSubmitting) return;
+
+    if (_isTaploStep) {
+      final odoVal = _parseManualOdoKm();
+      if (odoVal == null || odoVal <= 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.orange.shade800,
+            content: const Text('Vui lòng nhập số Taplo trước khi gửi!'),
+          ),
+        );
+        return;
+      }
+    }
+
+    if (_normalizedType == 'weigh_slip') {
+      final tonnageVal = double.tryParse(
+        _tonnageController.text.trim().replaceAll(',', '.'),
+      );
+      if (tonnageVal == null || tonnageVal <= 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.orange.shade800,
+            content: const Text('Vui lòng nhập khối lượng cân (Tấn) trước khi gửi!'),
+          ),
+        );
+        return;
+      }
+    }
 
     if (_normalizedType == 'breakdown' &&
         _noteController.text.trim().isEmpty) {
@@ -462,7 +551,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
         SnackBar(
           backgroundColor: Colors.red.shade700,
           content: const Text(
-            "Không xác định được đơn hàng cần gửi ảnh. Vui lòng quay lại làm mới lịch trình rồi thử lại.",
+            "Không tìm thấy đơn hàng. Vui lòng làm mới lịch trình.",
           ),
         ),
       );
@@ -472,43 +561,77 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     if (_isWithinRadius == false) {
       final proceed = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-          title: const Row(
-            children: [
-              Icon(Icons.warning_amber_rounded, color: Colors.orange, size: 24),
-              SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  "Thông báo vị trí chụp",
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+        builder: (ctx) => Theme(
+          data: DriverMobileTheme.apply(Theme.of(ctx)),
+          child: AlertDialog(
+            backgroundColor: DriverColors.card,
+            surfaceTintColor: DriverColors.card,
+            insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 24),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(DriverRadius.card)),
+            title: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: DriverColors.warningBg,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  alignment: Alignment.center,
+                  child: const Icon(Icons.warning_amber_rounded, color: DriverColors.warning, size: 22),
                 ),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    "Thông báo vị trí chụp",
+                    style: TextStyle(fontSize: 17.5, fontWeight: FontWeight.w800, color: DriverColors.navy),
+                  ),
+                ),
+              ],
+            ),
+            content: Text(
+              "Vị trí GPS hiện tại đang vượt quá bán kính cho phép của đơn hàng:\n\n" +
+                  (_radiusSummary ?? "") +
+                  "\n\nHệ thống vẫn lưu ảnh để bạn tiếp tục các bước tiếp theo (kèm thông báo cảnh báo vị trí cho Điều phối).",
+              style: const TextStyle(fontSize: 14.5, color: DriverColors.textSecondary, height: 1.4),
+            ),
+            actionsPadding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            actions: [
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: DriverColors.navy,
+                        side: const BorderSide(color: DriverColors.border, width: 1.5),
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(DriverRadius.button)),
+                      ),
+                      onPressed: () => Navigator.of(ctx).pop(false),
+                      child: const Text("Kiểm tra lại", style: TextStyle(fontWeight: FontWeight.w700)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 2,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: DriverColors.orange,
+                        foregroundColor: DriverColors.textPrimary,
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(DriverRadius.button)),
+                      ),
+                      onPressed: () => Navigator.of(ctx).pop(true),
+                      child: const Text("Tiếp tục gửi", style: TextStyle(fontWeight: FontWeight.w800)),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-          content: Text(
-            "Vị trí GPS hiện tại đang vượt quá bán kính cho phép của đơn hàng:\n\n"
-            "${_radiusSummary ?? ''}\n\n"
-            "Hệ thống vẫn lưu ảnh để bạn tiếp tục các bước tiếp theo (kèm thông báo cảnh báo vị trí cho Điều phối).",
-            style: const TextStyle(fontSize: 13),
-          ),
-          actions: [
-            OutlinedButton(
-              style: OutlinedButton.styleFrom(
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-              ),
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text("Kiểm tra lại"),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.orange.shade800,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-              ),
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text("Tiếp tục gửi", style: TextStyle(color: Colors.white)),
-            ),
-          ],
         ),
       );
       if (proceed != true) return;
@@ -516,17 +639,68 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
 
     setState(() => _isSubmitting = true);
     final now = DateTime.now();
+    final bool isDeliveryStep = OfflineDeliveryQueueService.isDeliveryStep(
+      _normalizedType,
+    );
 
     Map<String, dynamic>? updatedOrder;
+    bool savedOfflineQueued = false;
     try {
-      final bytes = await File(path).readAsBytes();
-      final b64 = "data:image/jpeg;base64,${base64Encode(bytes)}";
       final tonnageVal = double.tryParse(
         _tonnageController.text.trim().replaceAll(',', '.'),
       );
       final odoVal = _isTaploStep ? _parseManualOdoKm() : null;
 
-      {
+      if (isDeliveryStep) {
+        final submitRes = await state.submitDeliveryStepPhoto(
+          orderId: targetOrderId,
+          orderCode:
+              (widget.orderCode ?? state.currentTrip?.orderCode ?? '').trim(),
+          vehiclePlate:
+              (widget.vehiclePlate ?? state.selectedPlate).trim(),
+          photoType: _normalizedType,
+          sourcePhotoPath: path,
+          orderData: _resolvedOrder ?? widget.orderData ?? state.activeOrder,
+          note: _noteController.text.trim(),
+          tonnage: tonnageVal,
+          slipCode: _codeController.text.trim(),
+          odoKm: odoVal,
+          location: _locationController.text.trim(),
+          gpsLat: gps.lat,
+          gpsLng: gps.lng,
+          gpsAccuracy: gps.accuracy,
+          gpsCapturedAt: gps.capturedAt.toIso8601String(),
+        );
+        if (submitRes.permanentError != null) {
+          if (mounted) {
+            setState(() => _isSubmitting = false);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                backgroundColor: Colors.red.shade700,
+                content: Text(submitRes.permanentError!),
+              ),
+            );
+          }
+          return;
+        }
+        if (submitRes.queuedOffline) {
+          savedOfflineQueued = true;
+          final baseOrder =
+              state.activeOrder ??
+              _resolvedOrder ??
+              widget.orderData ??
+              <String, dynamic>{'id': targetOrderId};
+          updatedOrder = {
+            ...state.applyOfflineOverlayToOrder(baseOrder),
+            '_offlineQueued': true,
+            'local_path': submitRes.queuedItem?.localPhotoPath ?? path,
+          };
+        } else {
+          updatedOrder = submitRes.serverOrder;
+        }
+      } else {
+        final bytes = await File(path).readAsBytes();
+        final b64 = "data:image/jpeg;base64,${base64Encode(bytes)}";
         final res = await AdminService.submitOrderAttachment(
           orderId: targetOrderId,
           photoType: _normalizedType,
@@ -547,7 +721,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
             setState(() => _isSubmitting = false);
             final errorMsg = res != null && res.containsKey('_error')
                 ? res['_error'].toString()
-                : "Không thể tải ảnh phiếu lên máy chủ! Vui lòng kiểm tra kết nối mạng và thử lại.";
+                : "Không thể tải ảnh lên máy chủ. Vui lòng thử lại.";
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 backgroundColor: Colors.red.shade700,
@@ -560,43 +734,45 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
         updatedOrder = res;
       }
 
-      final String photoUrlKey = _normalizedType == 'arrival_photo'
-          ? 'arrival_photo_url'
-          : '${_normalizedType}_photo_url';
-      final remoteUrl = updatedOrder[photoUrlKey]?.toString() ?? path;
+      if (!savedOfflineQueued && updatedOrder != null) {
+        final String photoUrlKey = _normalizedType == 'arrival_photo'
+            ? 'arrival_photo_url'
+            : '${_normalizedType}_photo_url';
+        final remoteUrl = updatedOrder[photoUrlKey]?.toString() ?? path;
 
-      if (_normalizedType == 'weigh_slip') {
-        final serverTon = updatedOrder['weigh_slip_tonnage'];
-        final double? resolvedTonnage = tonnageVal ??
-            (serverTon is num
-                ? serverTon.toDouble()
-                : double.tryParse('${serverTon ?? ''}'));
-        state.recordWeighSlip(
-          photoUrl: remoteUrl,
-          tonnage: resolvedTonnage,
-          weighTime: now,
-        );
-      } else if (_normalizedType == 'delivery_slip') {
-        state.recordDeliverySlip(photoUrl: remoteUrl);
-      } else if (_normalizedType == 'arrival_photo') {
-        final serverOdo = updatedOrder['arrival_photo_odo_km'];
-        final double? resolvedOdo = odoVal ??
-            (serverOdo is num
-                ? serverOdo.toDouble()
-                : double.tryParse('${serverOdo ?? ''}'));
-        state.recordArrivalPhoto(photoUrl: remoteUrl, odoKm: resolvedOdo);
-      } else if (_normalizedType == 'pump_slip_before') {
-        final serverOdo = updatedOrder['pump_slip_before_odo_km'];
-        final double? resolvedOdo = odoVal ??
-            (serverOdo is num
-                ? serverOdo.toDouble()
-                : double.tryParse('${serverOdo ?? ''}'));
-        state.recordPumpBeforePhoto(photoUrl: remoteUrl, odoKm: resolvedOdo);
-      } else if (_normalizedType == 'breakdown') {
-        if (state.currentTrip != null) {
-          state.currentTrip!.hasBreakdown = true;
-          state.currentTrip!.breakdownReason = _noteController.text.trim();
-          state.currentTrip!.breakdownPhotoUrl = remoteUrl;
+        if (_normalizedType == 'weigh_slip') {
+          final serverTon = updatedOrder['weigh_slip_tonnage'];
+          final double? resolvedTonnage = tonnageVal ??
+              (serverTon is num
+                  ? serverTon.toDouble()
+                  : double.tryParse('${serverTon ?? ''}'));
+          state.recordWeighSlip(
+            photoUrl: remoteUrl,
+            tonnage: resolvedTonnage,
+            weighTime: now,
+          );
+        } else if (_normalizedType == 'delivery_slip') {
+          state.recordDeliverySlip(photoUrl: remoteUrl);
+        } else if (_normalizedType == 'arrival_photo') {
+          final serverOdo = updatedOrder['arrival_photo_odo_km'];
+          final double? resolvedOdo = odoVal ??
+              (serverOdo is num
+                  ? serverOdo.toDouble()
+                  : double.tryParse('${serverOdo ?? ''}'));
+          state.recordArrivalPhoto(photoUrl: remoteUrl, odoKm: resolvedOdo);
+        } else if (_normalizedType == 'pump_slip_before') {
+          final serverOdo = updatedOrder['pump_slip_before_odo_km'];
+          final double? resolvedOdo = odoVal ??
+              (serverOdo is num
+                  ? serverOdo.toDouble()
+                  : double.tryParse('${serverOdo ?? ''}'));
+          state.recordPumpBeforePhoto(photoUrl: remoteUrl, odoKm: resolvedOdo);
+        } else if (_normalizedType == 'breakdown') {
+          if (state.currentTrip != null) {
+            state.currentTrip!.hasBreakdown = true;
+            state.currentTrip!.breakdownReason = _noteController.text.trim();
+            state.currentTrip!.breakdownPhotoUrl = remoteUrl;
+          }
         }
       }
     } catch (_) {
@@ -606,6 +782,23 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
 
     if (!mounted) return;
     Navigator.of(context).pop(updatedOrder ?? {'local_path': path});
+
+    if (savedOfflineQueued) {
+      final stepName = OfflineDeliveryQueueService.stepLabel(_normalizedType);
+      final radiusNote = _isWithinRadius == false
+          ? " Lưu ý: ${_radiusSummary ?? 'vị trí chụp vượt quá bán kính cho phép'}."
+          : "";
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: DriverColors.warning,
+          duration: const Duration(seconds: 5),
+          content: Text(
+            "Đã lưu ảnh $stepName ngoại tuyến. Sẽ tự gửi khi có mạng.$radiusNote",
+          ),
+        ),
+      );
+      return;
+    }
 
     String successMsg;
     switch (_normalizedType) {
@@ -655,37 +848,30 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        elevation: 0,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    return Theme(
+      data: DriverMobileTheme.apply(Theme.of(context)),
+      child: Scaffold(
+        backgroundColor: DriverColors.cameraBg,
+        body: Column(
           children: [
-            Text(
-              _screenTitle,
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            DriverSubScreenHeader(
+              eyebrow: _stepEyebrow,
+              title: _screenTitle,
+              onBack: () => Navigator.of(context).pop(),
             ),
-            if ((widget.orderCode ?? '').isNotEmpty ||
-                (widget.vehiclePlate ?? '').isNotEmpty)
-              Text(
-                [
-                  if ((widget.orderCode ?? '').isNotEmpty)
-                    "Đơn: ${widget.orderCode}",
-                  if ((widget.vehiclePlate ?? '').isNotEmpty)
-                    "Xe: ${widget.vehiclePlate}",
-                ].join(" • "),
-                style: const TextStyle(fontSize: 11.5, color: Colors.white70),
+            Expanded(
+              child: CenterLoadingOverlay(
+                isLoading: _isSubmitting,
+                message: OfflineDeliveryQueueService.isDeliveryStep(
+                  _normalizedType,
+                )
+                    ? 'Đang lưu & gửi ảnh chứng từ...'
+                    : 'Đang lưu ảnh chứng từ lên máy chủ...',
+                child: _buildBody(),
               ),
+            ),
           ],
         ),
-      ),
-      body: CenterLoadingOverlay(
-        isLoading: _isSubmitting,
-        message: 'Đang lưu ảnh chứng từ lên máy chủ...',
-        child: _buildBody(),
       ),
     );
   }
@@ -803,7 +989,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
                 Expanded(
                   child: _buildDarkTextField(
                     controller: _tonnageController,
-                    label: "Khối lượng cân (Tấn)",
+                    label: "Khối lượng cân (Tấn) *",
                     hint: "VD: 32.5",
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
@@ -827,7 +1013,7 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
                 Expanded(
                   child: _buildDarkTextField(
                     controller: _odoController,
-                    label: "Số Km đồng hồ Taplo (km)",
+                    label: "Nhập nhanh số Taplo *",
                     hint: "VD: 125480",
                     keyboardType: TextInputType.number,
                     onChanged: (_) => _userEditedOdo = true,
@@ -1116,121 +1302,359 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
     );
   }
 
-  Widget _buildCameraPreview() {
-    final controller = _cameraController;
-    final captured = _capturedPath;
-    return Column(
-      children: [
-        Expanded(
-          child: Stack(
-            fit: StackFit.expand,
+  Widget _buildCameraInfoCard() {
+    final fix = _gpsFix;
+    final err = _gpsError;
+    final pickupName =
+        (_resolvedOrder?['pickup_location_name'] ??
+                _resolvedOrder?['pickup_address'] ??
+                '')
+            .toString()
+            .trim();
+    final deliveryName =
+        (_resolvedOrder?['delivery_address'] ??
+                _resolvedOrder?['destination_name'] ??
+                '')
+            .toString()
+            .trim();
+    final String zoneHint = _normalizedType == 'pump_slip_before' ||
+            _normalizedType == 'weigh_slip'
+        ? (pickupName.isNotEmpty ? 'Đang ở vùng $pickupName' : 'Đã ghi nhận tọa độ GPS')
+        : (deliveryName.isNotEmpty
+            ? 'Đang ở vùng $deliveryName'
+            : 'Đã ghi nhận tọa độ GPS');
+
+    String gpsLine;
+    Color gpsIconColor;
+    if (fix != null) {
+      gpsLine = _radiusSummary ?? zoneHint;
+      gpsIconColor = _isWithinRadius == false
+          ? DriverColors.orange
+          : const Color(0xFF22C55E);
+    } else if (_isLocating) {
+      gpsLine = 'Đang lấy tọa độ GPS thiết bị...';
+      gpsIconColor = DriverColors.orange;
+    } else {
+      gpsLine = err?.message ?? 'Chưa có tọa độ GPS — bấm Lấy lại';
+      gpsIconColor = const Color(0xFFF87171);
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: DriverColors.cameraSurface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: DriverColors.cameraBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Row(
             children: [
-              if (captured != null)
-                Image.file(File(captured), fit: BoxFit.contain)
-              else if (controller != null && _isCameraReady)
-                CameraPreview(controller)
-              else
-                const CenterLoadingBox(message: 'Đang khởi động camera...'),
-              if (captured == null)
-                Positioned(
-                  top: 12,
-                  left: 16,
-                  right: 16,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.black54,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
+              Icon(
+                Icons.access_time_rounded,
+                size: 16,
+                color: DriverColors.orange,
+              ),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Giờ chụp, tọa độ tự ghi vào ảnh',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Icon(Icons.location_on_outlined, size: 16, color: gpsIconColor),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  gpsLine,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: DriverColors.navyMutedText,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              if (fix == null && !_isLocating) ...[
+                const SizedBox(width: 6),
+                InkWell(
+                  onTap: _captureGpsFix,
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                     child: Text(
-                      _guideText,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.white,
+                      'Lấy lại',
+                      style: TextStyle(
+                        color: DriverColors.orange,
                         fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        decoration: TextDecoration.underline,
                       ),
                     ),
                   ),
                 ),
+              ],
             ],
           ),
-        ),
-        // Thanh trang thai GPS: hien luon de doi chieu truoc khi chup
-        _buildGpsStatusBar(),
-        if (captured != null) _buildExtraMetadataFields(),
-        Container(
-          color: Colors.black,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              if (captured == null)
-                IconButton(
-                  onPressed: () {
-                    setState(() => _flashOn = !_flashOn);
-                    final c = _cameraController;
-                    if (c != null && c.value.isInitialized) {
-                      c.setFlashMode(
-                        _flashOn ? FlashMode.always : FlashMode.off,
-                      );
-                    }
-                  },
-                  icon: Icon(
-                    _flashOn ? Icons.flash_on : Icons.flash_off,
-                    color: Colors.white,
-                    size: 28,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCameraPreview() {
+    final controller = _cameraController;
+    final captured = _capturedPath;
+    if (captured == null) {
+      // Bố cục màn chụp trực tiếp chuẩn 100% ảnh 02_chup_phieu_can.png
+      return Column(
+        children: [
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 10),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: (controller != null && _isCameraReady)
+                        ? FittedBox(
+                            fit: BoxFit.cover,
+                            child: SizedBox(
+                              width: controller.value.previewSize?.height ?? 720,
+                              height: controller.value.previewSize?.width ?? 1280,
+                              child: CameraPreview(controller),
+                            ),
+                          )
+                        : Container(
+                            color: DriverColors.cameraSurface,
+                            alignment: Alignment.center,
+                            child: const CenterLoadingBox(
+                              message: 'Đang khởi động camera...',
+                            ),
+                          ),
                   ),
-                )
-              else
-                TextButton.icon(
-                  onPressed: _isSubmitting
-                      ? null
-                      : () => setState(() {
-                          _capturedPath = null;
-                          _gpsFix = null;
-                          _gpsError = null;
-                          _isScanningOdo = false;
-                          _userEditedOdo = false;
-                          _odoController.clear();
-                        }),
-                  icon: const Icon(
-                    Icons.refresh,
-                    color: Colors.white,
-                    size: 20,
+                  const DriverCameraFrameOverlay(
+                    frameColor: DriverColors.orange,
+                    borderRadius: 18,
                   ),
-                  label: const Text(
-                    "Chụp lại",
-                    style: TextStyle(color: Colors.white, fontSize: 12.5),
-                  ),
-                ),
-              GestureDetector(
-                onTap: _isSubmitting
-                    ? null
-                    : (captured == null ? _takePicture : _confirmSubmit),
-                child: Container(
-                  width: 64,
-                  height: 64,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: captured == null
-                        ? Colors.white
-                        : Colors.green.shade600,
-                    border: Border.all(color: Colors.white70, width: 3),
-                  ),
-                  child: Icon(
-                          captured == null ? Icons.camera_alt : Icons.check,
-                          color: captured == null
-                              ? Colors.black87
-                              : Colors.white,
-                          size: 30,
-                        ),
-                ),
+                ],
               ),
-              const SizedBox(width: 48),
-            ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            child: Text(
+              _shortFramePrompt,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            child: _buildCameraInfoCard(),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(24, 16, 24, 18),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  // Nút bật/tắt đèn Flash tròn tối chuẩn ảnh 02
+                  Material(
+                    color: DriverColors.cameraSurface,
+                    shape: const CircleBorder(
+                      side: BorderSide(color: DriverColors.cameraBorder),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () {
+                        setState(() => _flashOn = !_flashOn);
+                        final c = _cameraController;
+                        if (c != null && c.value.isInitialized) {
+                          () async {
+                            try {
+                              await c.setFlashMode(_flashOn ? FlashMode.torch : FlashMode.off);
+                            } catch (_) {
+                              try {
+                                await c.setFlashMode(_flashOn ? FlashMode.always : FlashMode.off);
+                              } catch (_) {}
+                            }
+                          }();
+                        }
+                      },
+                      child: SizedBox(
+                        width: 54,
+                        height: 54,
+                        child: Icon(
+                          _flashOn
+                              ? Icons.bolt_rounded
+                              : Icons.flash_off_rounded,
+                          color: _flashOn ? DriverColors.orange : Colors.white70,
+                          size: 28,
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Nút chụp tròn lớn trắng viền cam chuẩn ảnh 02
+                  GestureDetector(
+                    key: const ValueKey('slip_camera_shutter_btn'),
+                    onTap: _isCapturing ? null : _takePicture,
+                    child: Container(
+                      width: 74,
+                      height: 74,
+                      padding: const EdgeInsets.all(5),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: DriverColors.orange,
+                          width: 4,
+                        ),
+                      ),
+                      child: Container(
+                        decoration: const BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(
+                    width: 64,
+                    child: Text(
+                      'Chụp\ntrực tiếp',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: DriverColors.navyMutedText,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        height: 1.25,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    // Chế độ xem lại ảnh vừa chụp & xác nhận gửi
+    return Column(
+      children: [
+        Expanded(
+          child: Container(
+            width: double.infinity,
+            color: DriverColors.cameraBg,
+            padding: const EdgeInsets.all(12),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Image.file(File(captured), fit: BoxFit.contain),
+            ),
+          ),
+        ),
+        _buildGpsStatusBar(),
+        _buildExtraMetadataFields(),
+        Container(
+          color: DriverColors.cameraBg,
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+          child: SafeArea(
+            top: false,
+            child: Row(
+              children: [
+                Expanded(
+                  flex: 1,
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      backgroundColor: DriverColors.cameraSurface,
+                      side: const BorderSide(color: DriverColors.cameraBorder),
+                      minimumSize: const Size(0, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          DriverRadius.button,
+                        ),
+                      ),
+                    ),
+                    onPressed: _isSubmitting
+                        ? null
+                        : () => setState(() {
+                            _capturedPath = null;
+                            _gpsFix = null;
+                            _gpsError = null;
+                            _isScanningOdo = false;
+                            _userEditedOdo = false;
+                            _odoController.clear();
+                          }),
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        'Chụp lại',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 1,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: DriverColors.orange,
+                      foregroundColor: DriverColors.textPrimary,
+                      elevation: 0,
+                      minimumSize: const Size(0, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(
+                          DriverRadius.button,
+                        ),
+                      ),
+                    ),
+                    onPressed: _isSubmitting ? null : _confirmSubmit,
+                    icon: const Icon(Icons.check_rounded, size: 18),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        'Xác nhận gửi',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ],

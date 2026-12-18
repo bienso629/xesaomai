@@ -38,7 +38,7 @@ Map<String, dynamic> _sampleInspection({
 
 void main() {
   testWidgets(
-    'DriverInspectionHistoryScreen ẩn hết 5 ảnh khi lượt kiểm tra bị Yêu cầu chụp lại (rejected) và vẫn hiện khi đã duyệt',
+    'DriverInspectionHistoryScreen ẩn hết 8 ảnh khi lượt kiểm tra bị Yêu cầu chụp lại (rejected) và vẫn hiện khi đã duyệt',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -76,12 +76,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Mặc định chọn bản ghi đầu tiên (rejected): ẩn hoàn toàn 5 ảnh đã chụp
+      // Mặc định chọn bản ghi đầu tiên (rejected): ẩn hoàn toàn 8 ảnh đã chụp
       expect(
         find.byKey(const Key('driver_inspection_rejected_photos_hidden')),
         findsOneWidget,
       );
-      expect(find.text('5 ảnh chụp chưa đạt yêu cầu'), findsOneWidget);
+      expect(find.text('8 ảnh chụp chưa đạt yêu cầu'), findsOneWidget);
       expect(find.text('Ghi chú điều hành: Ảnh gầm trước bị mờ'), findsOneWidget);
       expect(find.text('1. Gầm trước'), findsNothing);
       expect(find.text('2. Gầm sau'), findsNothing);
@@ -89,7 +89,7 @@ void main() {
       expect(find.text('4. Hông phải'), findsNothing);
       expect(find.text('5. Táp-lô (ODO)'), findsNothing);
 
-      // Chuyển sang bản ghi đã duyệt: hiển thị đủ 5 ảnh bình thường
+      // Chuyển sang bản ghi đã duyệt: hiển thị đủ 8 ảnh bình thường
       await tester.tap(find.text('Đã Phê Duyệt'));
       await tester.pumpAndSettle();
 
@@ -106,7 +106,7 @@ void main() {
   );
 
   testWidgets(
-    'DriverInspectionHistoryScreen trên màn hình điện thoại (mobile embedded) ẩn 5 ảnh khi bị Yêu cầu chụp lại',
+    'DriverInspectionHistoryScreen trên màn hình điện thoại (mobile embedded) ẩn 8 ảnh khi bị Yêu cầu chụp lại',
     (tester) async {
       tester.view.physicalSize = const Size(420, 840);
       tester.view.devicePixelRatio = 1.0;
@@ -150,7 +150,7 @@ void main() {
   );
 
   testWidgets(
-    'VehicleInspectionReviewScreen ẩn hết 5 ảnh ngay khi Điều phối bấm Yêu Cầu Chụp Lại và vẫn hiện với lượt đã duyệt',
+    'VehicleInspectionReviewScreen ẩn hết 8 ảnh ngay khi Điều phối bấm Yêu Cầu Chụp Lại và vẫn hiện với lượt đã duyệt',
     (tester) async {
       tester.view.physicalSize = const Size(1400, 900);
       tester.view.devicePixelRatio = 1.0;
@@ -202,12 +202,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Lúc đầu ở trạng thái Chờ duyệt -> hiện đủ 5 ảnh
-      expect(find.text('1. Gầm trước xe (Cản & Trục lái)'), findsOneWidget);
-      expect(find.text('2. Bầu vi sai & Gầm sau xe'), findsOneWidget);
-      expect(find.text('3. Hông trái xe (Lốp & Bồn)'), findsOneWidget);
-      expect(find.text('4. Hông phải xe (Bình dầu & Lốp)'), findsOneWidget);
-      expect(find.text('5. Táp-lô & Đồng hồ ODO'), findsOneWidget);
+      // Lúc đầu ở trạng thái Chờ duyệt -> hiện đủ 8 ảnh
+      expect(find.text('1. Đầu xe'), findsOneWidget);
+      expect(find.text('2. Lốp & Hông phải'), findsOneWidget);
+      expect(find.text('3. Bình dầu & ắc-quy'), findsOneWidget);
+      expect(find.text('4. Hông phải Rơ-mooc'), findsOneWidget);
+      expect(find.text('8. Táp-lô (ODO)'), findsOneWidget);
       expect(
         find.byKey(const Key('vehicle_inspection_rejected_photos_hidden')),
         findsNothing,
@@ -221,31 +221,31 @@ void main() {
       await tester.tap(find.text('Yêu Cầu Chụp Lại'));
       await tester.pumpAndSettle();
 
-      // Toàn bộ 5 ảnh biến mất, hiện thông báo đã ẩn kèm ghi chú
+      // Toàn bộ 8 ảnh biến mất, hiện thông báo đã ẩn kèm ghi chú
       expect(
         find.byKey(const Key('vehicle_inspection_rejected_photos_hidden')),
         findsOneWidget,
       );
-      expect(find.text('5 ảnh chụp chưa đạt yêu cầu'), findsOneWidget);
+      expect(find.text('8 ảnh chụp chưa đạt yêu cầu'), findsOneWidget);
       expect(
         find.text('Ghi chú yêu cầu chụp lại: Ảnh mờ không rõ số ODO'),
         findsOneWidget,
       );
-      expect(find.text('1. Gầm trước xe (Cản & Trục lái)'), findsNothing);
+      expect(find.text('1. Đầu xe'), findsNothing);
       expect(find.text('2. Bầu vi sai & Gầm sau xe'), findsNothing);
       expect(find.text('3. Hông trái xe (Lốp & Bồn)'), findsNothing);
       expect(find.text('4. Hông phải xe (Bình dầu & Lốp)'), findsNothing);
-      expect(find.text('5. Táp-lô & Đồng hồ ODO'), findsNothing);
+      expect(find.text('8. Táp-lô (ODO)'), findsNothing);
 
-      // Chuyển sang xe khác đã duyệt -> lại thấy đủ 5 ảnh bình thường
+      // Chuyển sang xe khác đã duyệt -> lại thấy đủ 8 ảnh bình thường
       await tester.tap(find.text('50H-449.66'));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('vehicle_inspection_rejected_photos_hidden')),
         findsNothing,
       );
-      expect(find.text('1. Gầm trước xe (Cản & Trục lái)'), findsOneWidget);
-      expect(find.text('5. Táp-lô & Đồng hồ ODO'), findsOneWidget);
+      expect(find.text('1. Đầu xe'), findsOneWidget);
+      expect(find.text('8. Táp-lô (ODO)'), findsOneWidget);
     },
   );
 

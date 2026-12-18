@@ -79,15 +79,9 @@ void main() {
       appState.syncAssignedTripFromOrder(buildOrder());
       await tester.pump();
 
-      final scheduleCard = find.ancestor(
-        of: find.text('Lịch Trình Chuyến & Mốc Giờ'),
-        matching: find.byType(Card),
-      );
-      final cardDivider = find.descendant(
-        of: scheduleCard,
-        matching: find.byType(Divider),
-      );
-      final expectedInnerWidth = tester.getRect(cardDivider.first).width;
+      final scheduleCard = find.byKey(const Key('driver_today_trip_card'));
+      expect(scheduleCard, findsOneWidget);
+      final expectedInnerWidth = tester.getRect(scheduleCard).width - 32.0;
 
       void expectOnlyActiveFullWidthStep(int activeStep, String expectedTitle) {
         for (int i = 1; i <= 4; i++) {

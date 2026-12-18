@@ -456,6 +456,7 @@ CREATE TABLE IF NOT EXISTS fuel_requests (
     approved_at TIMESTAMP WITH TIME ZONE,
     after_taplo_photo_url TEXT,
     after_odo_km DOUBLE PRECISION,
+    fuel_tank_photo_url TEXT,
     fuel_receipt_photo_url TEXT,
     liters_filled DOUBLE PRECISION,
     completion_note TEXT,

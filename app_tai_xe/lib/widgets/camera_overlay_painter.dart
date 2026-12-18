@@ -10,7 +10,7 @@ class CameraOverlayPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final backgroundPaint = Paint()
-      ..color = Colors.black.withOpacity(0.55)
+      ..color = Colors.black.withValues(alpha: 0.55)
       ..style = PaintingStyle.fill;
 
     final borderPaint = Paint()
@@ -40,15 +40,26 @@ class CameraOverlayPainter extends CustomPainter {
 
     // Vẽ khung mẫu mô phỏng xe theo từng bước & chủng loại xe
     switch (step) {
-      case InspectionStep.frontUndercarriage:
-        _drawFrontUndercarriageGuideline(canvas, targetRect);
+      case InspectionStep.front:
+        _drawFrontGuide(canvas, targetRect);
         break;
-      case InspectionStep.rearUndercarriage:
-        _drawRearUndercarriageGuideline(canvas, targetRect);
+      case InspectionStep.frontTiresRight:
+        _drawTiresGuide(canvas, targetRect);
         break;
-      case InspectionStep.leftFlank:
-      case InspectionStep.rightFlank:
+      case InspectionStep.fuelTankRight:
+        _drawFuelTankGuide(canvas, targetRect);
+        break;
+      case InspectionStep.trailerRightFlank:
         _drawFlankGuideline(canvas, targetRect);
+        break;
+      case InspectionStep.trailerRear:
+        _drawRearGuide(canvas, targetRect);
+        break;
+      case InspectionStep.trailerLeftFlank:
+        _drawFlankGuideline(canvas, targetRect);
+        break;
+      case InspectionStep.fifthWheelLanding:
+        _drawFifthWheelGuide(canvas, targetRect);
         break;
       case InspectionStep.dashboard:
         _drawDashboardGuideline(canvas, targetRect);
@@ -56,13 +67,12 @@ class CameraOverlayPainter extends CustomPainter {
     }
   }
 
-  void _drawFrontUndercarriageGuideline(Canvas canvas, Rect rect) {
+  void _drawFrontGuide(Canvas canvas, Rect rect) {
     final paint = Paint()
-      ..color = Colors.yellowAccent.withOpacity(0.8)
+      ..color = Colors.yellowAccent.withValues(alpha: 0.8)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2.0;
 
-    // Khung mô phỏng cản trước & vị trí trục/bánh xe
     final axleY = rect.bottom - rect.height * 0.35;
     canvas.drawLine(
       Offset(rect.left + 30, axleY),
@@ -70,7 +80,6 @@ class CameraOverlayPainter extends CustomPainter {
       paint,
     );
 
-    // Khung bánh trái & bánh phải
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromLTWH(rect.left + 20, axleY - 40, 50, 90),
@@ -87,15 +96,39 @@ class CameraOverlayPainter extends CustomPainter {
     );
   }
 
-  void _drawRearUndercarriageGuideline(Canvas canvas, Rect rect) {
+  void _drawTiresGuide(Canvas canvas, Rect rect) {
     final paint = Paint()
-      ..color = Colors.lightBlueAccent.withOpacity(0.8)
+      ..color = Colors.lightBlueAccent.withValues(alpha: 0.8)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2.0;
 
-    // Cụm cầu sau & nhíp
+    canvas.drawCircle(Offset(rect.left + 90, rect.bottom - 50), 40, paint);
+    canvas.drawCircle(Offset(rect.right - 90, rect.bottom - 50), 40, paint);
+  }
+
+  void _drawFuelTankGuide(Canvas canvas, Rect rect) {
+    final paint = Paint()
+      ..color = Colors.orangeAccent.withValues(alpha: 0.8)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0;
+
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: rect.center, width: rect.width * 0.6, height: rect.height * 0.4),
+        const Radius.circular(12),
+      ),
+      paint,
+    );
+  }
+
+  void _drawRearGuide(Canvas canvas, Rect rect) {
+    final paint = Paint()
+      ..color = Colors.redAccent.withValues(alpha: 0.8)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0;
+
     final centerAxle = rect.center;
-    canvas.drawCircle(centerAxle, 30, paint); // Bầu vi sai cầu sau
+    canvas.drawCircle(centerAxle, 30, paint);
     canvas.drawLine(
       Offset(rect.left + 20, centerAxle.dy),
       Offset(rect.right - 20, centerAxle.dy),
@@ -103,13 +136,21 @@ class CameraOverlayPainter extends CustomPainter {
     );
   }
 
-  void _drawFlankGuideline(Canvas canvas, Rect rect) {
+  void _drawFifthWheelGuide(Canvas canvas, Rect rect) {
     final paint = Paint()
-      ..color = Colors.greenAccent.withOpacity(0.8)
+      ..color = Colors.cyanAccent.withValues(alpha: 0.8)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2.0;
 
-    // Dáng bồn / thùng và bánh xe đôi
+    canvas.drawCircle(rect.center, 45, paint);
+  }
+
+  void _drawFlankGuideline(Canvas canvas, Rect rect) {
+    final paint = Paint()
+      ..color = Colors.greenAccent.withValues(alpha: 0.8)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0;
+
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromLTWH(rect.left + 30, rect.top + 20, rect.width - 60, rect.height * 0.5),
@@ -118,18 +159,16 @@ class CameraOverlayPainter extends CustomPainter {
       paint,
     );
 
-    // 2 Bánh xe hông
     canvas.drawCircle(Offset(rect.left + 80, rect.bottom - 45), 35, paint);
     canvas.drawCircle(Offset(rect.right - 80, rect.bottom - 45), 35, paint);
   }
 
   void _drawDashboardGuideline(Canvas canvas, Rect rect) {
     final paint = Paint()
-      ..color = Colors.orangeAccent.withOpacity(0.8)
+      ..color = Colors.orangeAccent.withValues(alpha: 0.8)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2.0;
 
-    // Khung đồng hồ ODO hiển thị số km
     final odoRect = Rect.fromCenter(
       center: rect.center,
       width: rect.width * 0.65,

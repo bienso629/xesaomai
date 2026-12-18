@@ -89,6 +89,20 @@ class GpsService {
         capturedAt: DateTime.now(),
       );
     } catch (_) {
+      // Khi xe ở khu vực mất sóng 4G/nhà máy kín (không có A-GPS), tận dụng vị trí GPS gần nhất
+      // mà hệ điều hành đã lưu thay vì khóa tài xế không chụp được ảnh offline.
+      try {
+        final lastKnown = await Geolocator.getLastKnownPosition();
+        if (lastKnown != null &&
+            (lastKnown.latitude != 0.0 || lastKnown.longitude != 0.0)) {
+          return GpsFix(
+            lat: lastKnown.latitude,
+            lng: lastKnown.longitude,
+            accuracy: lastKnown.accuracy,
+            capturedAt: DateTime.now(),
+          );
+        }
+      } catch (_) {}
       throw const GpsException(
         "Không lấy được tọa độ GPS. Vui lòng ra chỗ thoáng, chờ vài giây rồi thử lại.",
       );

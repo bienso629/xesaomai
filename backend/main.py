@@ -1205,6 +1205,7 @@ FUEL_REQUESTS_DDL = [
         approved_at TIMESTAMP WITH TIME ZONE,
         after_taplo_photo_url TEXT,
         after_odo_km DOUBLE PRECISION,
+        fuel_tank_photo_url TEXT,
         fuel_receipt_photo_url TEXT,
         liters_filled DOUBLE PRECISION,
         completion_note TEXT,
@@ -1215,6 +1216,7 @@ FUEL_REQUESTS_DDL = [
         updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS fuel_tank_photo_url TEXT",
     "CREATE INDEX IF NOT EXISTS ix_fuel_requests_plate ON fuel_requests(plate_number)",
     "CREATE INDEX IF NOT EXISTS ix_fuel_requests_status ON fuel_requests(status)",
     "CREATE INDEX IF NOT EXISTS ix_fuel_requests_requested_at ON fuel_requests(requested_at DESC)",
@@ -10846,6 +10848,7 @@ class FuelRequestReview(BaseModel):
 
 class FuelRequestComplete(BaseModel):
     after_taplo_photo_url: str
+    fuel_tank_photo_url: str
     fuel_receipt_photo_url: str
     after_odo_km: Optional[float] = None
     liters_filled: Optional[float] = None
@@ -11176,7 +11179,7 @@ def create_fuel_request(
             if existing_open["status"] == "approved":
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Xe {canonical_plate} đang có lệnh đổ dầu đã được duyệt mở Mã QR. Vui lòng chụp Đồng hồ taplo + Phiếu nhận dầu để đóng lượt đổ hiện tại trước khi tạo đề xuất mới.",
+                    detail=f"Xe {canonical_plate} đang có lệnh đổ dầu đã được duyệt mở Mã QR. Vui lòng chụp đủ 03 ảnh sau khi đổ dầu (Đồng hồ taplo, Miệng bình dầu đầy, Phiếu dầu) để đóng lượt đổ hiện tại trước khi tạo đề xuất mới.",
                 )
             # Nếu đang pending thì cập nhật lại ảnh taplo/thông tin mới nhất của đề xuất đó (ODO bắt buộc do AI đọc)
             station_id = body.gas_station_id
@@ -11508,11 +11511,12 @@ def complete_fuel_request(
     current_user: dict = Depends(get_current_user),
 ):
     after_taplo = _clean(body.after_taplo_photo_url)
+    tank_photo = _clean(body.fuel_tank_photo_url)
     receipt_photo = _clean(body.fuel_receipt_photo_url)
-    if not after_taplo or not receipt_photo:
+    if not after_taplo or not tank_photo or not receipt_photo:
         raise HTTPException(
             status_code=400,
-            detail="Bắt buộc phải chụp đủ 02 ảnh: (1) Ảnh Đồng hồ taplo sau khi đổ và (2) Ảnh Phiếu nhận dầu để đóng lượt đổ dầu và ẩn Mã QR.",
+            detail="Bắt buộc phải chụp đủ 03 ảnh sau khi đổ dầu: (1) Ảnh Đồng hồ taplo sau khi đổ, (2) Ảnh Miệng bình dầu đầy và (3) Ảnh Phiếu dầu để đóng lượt đổ và ẩn Mã QR.",
         )
 
     conn_check = get_db()
@@ -11615,6 +11619,7 @@ def complete_fuel_request(
                    ai_after_odo_km = %s,
                    ai_anomaly_flag = COALESCE(ai_anomaly_flag, FALSE) OR %s,
                    ai_anomaly_note = COALESCE(%s, ai_anomaly_note),
+                   fuel_tank_photo_url = %s,
                    fuel_receipt_photo_url = %s,
                    liters_filled = %s,
                    completion_note = %s,
@@ -11629,6 +11634,7 @@ def complete_fuel_request(
                 ai_after_odo,
                 after_anomaly_flag,
                 final_anomaly_note,
+                tank_photo,
                 receipt_photo,
                 body.liters_filled,
                 _clean(body.note),
@@ -13092,12 +13098,15 @@ def _fill_inspection_taplo_ocr_background(
 
 @app.post("/api/v1/inspection/submit", status_code=status.HTTP_201_CREATED)
 def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_current_user)):
-    # 5 ảnh kiểm tra xe bắt buộc có GPS: tọa độ chung + tọa độ riêng của từng ảnh (nếu app gửi)
+    # Bộ ảnh kiểm tra xe (5 ảnh bản cũ hoặc 8 ảnh bản mới) bắt buộc có GPS: tọa độ chung + tọa độ riêng của từng ảnh
     _validate_gps(insp.gps_lat, insp.gps_lng, "Phiếu kiểm tra xe")
     photo_gps = None
     if insp.photo_gps is not None:
-        if len(insp.photo_gps) != 5:
-            raise HTTPException(status_code=400, detail="Phải có tọa độ GPS cho đủ 5 ảnh kiểm tra xe")
+        if len(insp.photo_gps) not in (5, 8):
+            raise HTTPException(
+                status_code=400,
+                detail="Phải có tọa độ GPS cho đủ bộ ảnh kiểm tra xe (5 hoặc 8 ảnh)",
+            )
         for idx, g in enumerate(insp.photo_gps, start=1):
             _validate_gps(g.get("lat"), g.get("lng"), f"Ảnh kiểm tra xe số {idx}")
         photo_gps = json.dumps(insp.photo_gps)
@@ -13109,7 +13118,7 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
     if not dashboard_url:
         raise HTTPException(
             status_code=400,
-            detail="Vui lòng chụp ảnh Đồng hồ Taplo (bước 5/5).",
+            detail="Vui lòng chụp ảnh Đồng hồ Taplo (bước cuối).",
         )
 
     actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
@@ -13179,7 +13188,7 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
             km_ocr=ai_km,
             photo_url=dashboard_url,
             recorded_by=actor_name,
-            note=f"Kiểm tra xe đầu ngày ({insp.check_date})",
+            note=f"Kiểm tra xe tuần ({insp.check_date})",
             anomaly_flag=bool(flag_deviation),
             anomaly_note=(
                 f"Km xác nhận ({confirmed_km:g} km) lệch Km AI OCR ({ai_km:g} km)"
@@ -13239,8 +13248,8 @@ def get_inspections(date: Optional[str] = None, plate_number: Optional[str] = No
             query += " AND k.check_date BETWEEN %s AND %s"
             params.extend([cycle_start, cycle_end])
         else:
-            query += " AND k.check_date = %s"
-            params.append(date)
+            query += " AND (k.check_date = %s OR DATE(k.completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = %s)"
+            params.extend([date, date])
     if plate_number:
         query += " AND k.plate_number ILIKE %s"
         params.append(f"%{plate_number}%")

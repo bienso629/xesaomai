@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../config/api_config.dart';
 import '../services/admin_service.dart';
 import '../services/app_state.dart';
+import '../theme/driver_mobile_theme.dart';
 import '../widgets/center_loading_overlay.dart';
 
 /// Màn hình Lịch sử Đề xuất đổ dầu dành cho Tài xế (App Mobile).
@@ -186,6 +187,7 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
     final approver = '${req['approved_by_name'] ?? ''}'.trim();
     final beforeUrl = _imgUrl('${req['before_taplo_photo_url'] ?? ''}');
     final afterUrl = _imgUrl('${req['after_taplo_photo_url'] ?? ''}');
+    final tankUrl = _imgUrl('${req['fuel_tank_photo_url'] ?? ''}');
     final receiptUrl = _imgUrl('${req['fuel_receipt_photo_url'] ?? ''}');
 
     showModalBottomSheet(
@@ -195,7 +197,9 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(4)),
       ),
-      builder: (ctx) => DraggableScrollableSheet(
+      builder: (ctx) => Theme(
+        data: DriverMobileTheme.apply(Theme.of(ctx)),
+        child: DraggableScrollableSheet(
         expand: false,
         initialChildSize: 0.80,
         maxChildSize: 0.92,
@@ -330,9 +334,13 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
                     const SizedBox(height: 10),
                     _photoCard('2. Ảnh Đồng hồ Taplo sau khi đổ', afterUrl),
                   ],
+                  if (tankUrl.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    _photoCard('3. Ảnh Miệng bình dầu đầy', tankUrl),
+                  ],
                   if (receiptUrl.isNotEmpty) ...[
                     const SizedBox(height: 10),
-                    _photoCard('3. Ảnh Phiếu nhận dầu', receiptUrl),
+                    _photoCard('4. Ảnh Phiếu dầu', receiptUrl),
                   ],
                 ],
               ),
@@ -360,6 +368,7 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
               ),
             ),
           ],
+        ),
         ),
       ),
     );
@@ -469,176 +478,212 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
       }
     }
 
-    return Container(
-      color: Colors.grey.shade50,
-      child: Column(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              border: Border(bottom: BorderSide(color: Colors.grey.shade300)),
-            ),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: _tab('all', 'Tất cả', total, Colors.blue.shade800),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: _tab(
-                        'active',
-                        'Đang xử lý',
-                        activeCnt,
-                        Colors.orange.shade800,
+    return Theme(
+      data: DriverMobileTheme.apply(Theme.of(context)),
+      child: Material(
+        color: DriverColors.bg,
+        child: Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              decoration: const BoxDecoration(
+                color: DriverColors.card,
+                border: Border(
+                  bottom: BorderSide(color: DriverColors.border, width: 1),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _tab('all', 'Tất cả', total, DriverColors.navy),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: _tab(
-                        'completed',
-                        'Hoàn tất',
-                        doneCnt,
-                        Colors.teal.shade700,
-                      ),
-                    ),
-                    if (rejCnt > 0) ...[
                       const SizedBox(width: 6),
                       Expanded(
                         child: _tab(
-                          'rejected',
-                          'Từ chối',
-                          rejCnt,
-                          Colors.red.shade700,
+                          'active',
+                          'Đang xử lý',
+                          activeCnt,
+                          DriverColors.warning,
                         ),
                       ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _tab(
+                          'completed',
+                          'Hoàn tất',
+                          doneCnt,
+                          DriverColors.success,
+                        ),
+                      ),
+                      if (rejCnt > 0) ...[
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: _tab(
+                            'rejected',
+                            'Từ chối',
+                            rejCnt,
+                            DriverColors.danger,
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  height: 36,
-                  child: TextField(
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
                     controller: _searchCtrl,
                     onChanged: (_) => setState(() {}),
-                    style: const TextStyle(fontSize: 13),
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      color: DriverColors.textPrimary,
+                    ),
                     decoration: InputDecoration(
                       hintText: 'Tìm cây dầu, biển số, ghi chú...',
-                      hintStyle: TextStyle(
-                        fontSize: 12.5,
-                        color: Colors.grey.shade500,
+                      hintStyle: const TextStyle(
+                        fontSize: 13.5,
+                        color: DriverColors.textMuted,
                       ),
-                      prefixIcon: Icon(
-                        Icons.search,
-                        size: 18,
-                        color: Colors.grey.shade600,
+                      prefixIcon: const Icon(
+                        Icons.search_rounded,
+                        size: 20,
+                        color: DriverColors.textMuted,
                       ),
-                      prefixIconConstraints: const BoxConstraints(
-                        minWidth: 34,
-                        minHeight: 36,
-                        maxHeight: 36,
-                      ),
+                      suffixIcon: _searchCtrl.text.isNotEmpty
+                          ? IconButton(
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() {});
+                              },
+                              icon: const Icon(Icons.close_rounded, size: 18),
+                            )
+                          : null,
                       isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 11,
+                      ),
                       filled: true,
-                      fillColor: Colors.grey.shade50,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(4),
+                      fillColor: DriverColors.bg,
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(DriverRadius.input),
+                        borderSide: const BorderSide(
+                          color: DriverColors.border,
+                        ),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(DriverRadius.input),
+                        borderSide: const BorderSide(
+                          color: DriverColors.navy,
+                          width: 1.6,
+                        ),
                       ),
                     ),
                   ),
-                ),
-                if (total > 0) ...[
-                  const SizedBox(height: 6),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'Hiển thị ${list.length} lượt đề xuất',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: Colors.grey.shade600,
+                  if (total > 0) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 4,
+                      alignment: WrapAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'Hiển thị ${list.length} lượt đề xuất',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: DriverColors.textMuted,
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
-                      ),
-                      Text(
-                        'Tổng dầu đã nghiệm thu: ${totalLiters.toStringAsFixed(1)} lít',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.blueGrey.shade700,
+                        Text(
+                          'Tổng dầu đã nghiệm thu: ${totalLiters.toStringAsFixed(1)} lít',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: DriverColors.navy,
+                            fontFeatures: DriverTypography.tabular,
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
+                      ],
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
-          ),
-          Expanded(
-            child: CenterLoadingOverlay(
-              isLoading: _isLoading,
-              message: 'Đang tải lịch sử đổ dầu...',
-              child: _isLoading
-                  ? const SizedBox.expand()
-                  : RefreshIndicator(
-                      onRefresh: _loadData,
-                      child: list.isEmpty
-                          ? ListView(
-                              physics: const AlwaysScrollableScrollPhysics(),
-                              children: [
-                                SizedBox(
-                                  height:
-                                      MediaQuery.of(context).size.height * 0.55,
-                                  child: Center(
-                                    child: Text(
-                                      'Chưa có lịch sử đề xuất đổ dầu.',
-                                      style: TextStyle(
-                                        fontSize: 13.5,
-                                        color: Colors.grey.shade600,
+            Expanded(
+              child: CenterLoadingOverlay(
+                isLoading: _isLoading,
+                message: 'Đang tải lịch sử đổ dầu...',
+                child: _isLoading
+                    ? const SizedBox.expand()
+                    : RefreshIndicator(
+                        color: DriverColors.navy,
+                        onRefresh: _loadData,
+                        child: list.isEmpty
+                            ? ListView(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                children: [
+                                  SizedBox(
+                                    height:
+                                        MediaQuery.of(context).size.height *
+                                            0.55,
+                                    child: const Center(
+                                      child: Padding(
+                                        padding: EdgeInsets.all(24),
+                                        child: Text(
+                                          'Chưa có lịch sử đề xuất đổ dầu.',
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w600,
+                                            color: DriverColors.textSecondary,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
+                                ],
+                              )
+                            : ListView.separated(
+                                physics: const AlwaysScrollableScrollPhysics(),
+                                padding: const EdgeInsets.fromLTRB(
+                                  14,
+                                  12,
+                                  14,
+                                  24,
                                 ),
-                              ],
-                            )
-                          : ListView.separated(
-                              physics: const AlwaysScrollableScrollPhysics(),
-                              padding: const EdgeInsets.fromLTRB(
-                                12,
-                                10,
-                                12,
-                                18,
+                                itemCount: list.length,
+                                separatorBuilder: (_, _) =>
+                                    const SizedBox(height: 12),
+                                itemBuilder: (_, i) => _buildCard(list[i]),
                               ),
-                              itemCount: list.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(height: 10),
-                              itemBuilder: (_, i) => _buildCard(list[i]),
-                            ),
-                    ),
+                      ),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
   Widget _tab(String key, String label, int cnt, Color activeColor) {
     final sel = _statusFilter == key;
-    return SizedBox(
-      height: 36,
+    return Material(
+      color: sel ? activeColor : DriverColors.bg,
+      borderRadius: BorderRadius.circular(DriverRadius.inner),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () => setState(() => _statusFilter = key),
-        borderRadius: BorderRadius.circular(4),
         child: Container(
+          constraints: const BoxConstraints(minHeight: 42),
           alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
           decoration: BoxDecoration(
-            color: sel ? activeColor : Colors.white,
-            borderRadius: BorderRadius.circular(4),
+            borderRadius: BorderRadius.circular(DriverRadius.inner),
             border: Border.all(
-              color: sel ? activeColor : Colors.grey.shade300,
+              color: sel ? activeColor : DriverColors.border,
+              width: sel ? 1.5 : 1,
             ),
           ),
           child: FittedBox(
@@ -646,9 +691,10 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
             child: Text(
               '$label ($cnt)',
               style: TextStyle(
-                fontSize: 12,
-                fontWeight: sel ? FontWeight.bold : FontWeight.w600,
-                color: sel ? Colors.white : Colors.blueGrey.shade800,
+                fontSize: 13,
+                fontWeight: sel ? FontWeight.w800 : FontWeight.w700,
+                color: sel ? Colors.white : DriverColors.textPrimary,
+                fontFeatures: DriverTypography.tabular,
               ),
             ),
           ),
@@ -665,37 +711,30 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
     final int pCnt =
         ('${it['before_taplo_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0) +
         ('${it['after_taplo_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0) +
+        ('${it['fuel_tank_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0) +
         ('${it['fuel_receipt_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0);
     final liters = _fmtNum(it['liters_filled']);
 
     return Material(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(4),
+      color: DriverColors.card,
+      borderRadius: BorderRadius.circular(DriverRadius.card),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () => _showDetailSheet(it),
-        borderRadius: BorderRadius.circular(4),
+        borderRadius: BorderRadius.circular(DriverRadius.card),
         child: Container(
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: Colors.grey.shade300),
+            borderRadius: BorderRadius.circular(DriverRadius.card),
+            border: Border.all(color: DriverColors.border, width: 1.2),
           ),
           child: IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Container(
-                  width: 4,
-                  decoration: BoxDecoration(
-                    color: color,
-                    borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(3),
-                      bottomLeft: Radius.circular(3),
-                    ),
-                  ),
-                ),
+                Container(width: 5, color: color),
                 Expanded(
                   child: Padding(
-                    padding: const EdgeInsets.all(12),
+                    padding: const EdgeInsets.all(14),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -708,20 +747,23 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
                                 children: [
                                   Text(
                                     station,
-                                    maxLines: 1,
+                                    maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: FontWeight.bold,
-                                      color: Color(0xFF0F172A),
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: DriverColors.navy,
+                                      height: 1.25,
                                     ),
                                   ),
-                                  const SizedBox(height: 2),
+                                  const SizedBox(height: 3),
                                   Text(
                                     '${_fmtTime(it['requested_at'])} • ${it['plate_number'] ?? ''}',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: Colors.grey.shade600,
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      color: DriverColors.textMuted,
+                                      fontWeight: FontWeight.w500,
+                                      fontFeatures: DriverTypography.tabular,
                                     ),
                                   ),
                                 ],
@@ -730,68 +772,79 @@ class _DriverFuelHistoryScreenState extends State<DriverFuelHistoryScreen> {
                             const SizedBox(width: 8),
                             Container(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 3,
+                                horizontal: 10,
+                                vertical: 4,
                               ),
                               decoration: BoxDecoration(
-                                color: color.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(4),
+                                color: color.withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(
+                                  DriverRadius.chip,
+                                ),
+                                border: Border.all(
+                                  color: color.withValues(alpha: 0.35),
+                                ),
                               ),
                               child: Text(
                                 _statusLabel(st),
                                 style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
                                   color: color,
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 10),
                         Row(
                           children: [
                             Expanded(
                               child: Text(
-                                'ODO: ${_fmtNum(it['before_odo_km'])} -> ${_fmtNum(it['after_odo_km'])} km${liters != '--' ? ' • $liters lít' : ''}',
+                                'ODO: ${_fmtNum(it['before_odo_km'])} → ${_fmtNum(it['after_odo_km'])} km${liters != '--' ? ' • $liters lít' : ''}',
                                 style: const TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: DriverColors.textPrimary,
+                                  fontFeatures: DriverTypography.tabular,
                                 ),
                               ),
                             ),
+                            const SizedBox(width: 6),
                             Container(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
+                                horizontal: 9,
+                                vertical: 3,
                               ),
                               decoration: BoxDecoration(
-                                color: pCnt == 3
-                                    ? Colors.teal.shade50
-                                    : Colors.grey.shade100,
-                                borderRadius: BorderRadius.circular(4),
+                                color: pCnt == 4
+                                    ? DriverColors.successBg
+                                    : DriverColors.bg,
+                                borderRadius: BorderRadius.circular(
+                                  DriverRadius.chip,
+                                ),
                                 border: Border.all(
-                                  color: pCnt == 3
-                                      ? Colors.teal.shade300
-                                      : Colors.grey.shade300,
+                                  color: pCnt == 4
+                                      ? DriverColors.successBorder
+                                      : DriverColors.border,
                                 ),
                               ),
                               child: Text(
-                                '$pCnt/3 ảnh',
+                                '$pCnt/4 ảnh',
                                 style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: pCnt == 3
-                                      ? Colors.teal.shade800
-                                      : Colors.blueGrey.shade700,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: pCnt == 4
+                                      ? DriverColors.success
+                                      : DriverColors.textSecondary,
+                                  fontFeatures: DriverTypography.tabular,
                                 ),
                               ),
                             ),
                             const SizedBox(width: 4),
-                            Icon(
-                              Icons.chevron_right,
-                              size: 18,
-                              color: Colors.grey.shade500,
+                            const Icon(
+                              Icons.chevron_right_rounded,
+                              size: 22,
+                              color: DriverColors.textMuted,
                             ),
                           ],
                         ),

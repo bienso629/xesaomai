@@ -338,6 +338,7 @@ class FakeTokenStoreCursor:
                     "liters_ocr": 180.5,
                     "before_taplo_photo_url": "/uploads/t_before.jpg",
                     "after_taplo_photo_url": "/uploads/t_after.jpg",
+                    "fuel_tank_photo_url": "/uploads/tank_full.jpg",
                     "fuel_receipt_photo_url": "/uploads/receipt.jpg",
                     "gps_lat": 10.78,
                     "gps_lng": 106.70,

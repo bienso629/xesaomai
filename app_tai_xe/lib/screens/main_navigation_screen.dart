@@ -1,3 +1,4 @@
+import 'breakdown_dialog.dart';
 import '../widgets/realtime_header_notification_bell.dart';
 import 'dart:async';
 
@@ -7,9 +8,13 @@ import '../services/app_state.dart';
 import '../config/api_config.dart';
 import '../services/auth_service.dart';
 import '../services/notification_helper.dart';
+import '../theme/driver_mobile_theme.dart';
+import '../widgets/driver_mobile_components.dart';
 import 'map_screen.dart';
 import 'dispatch_supervisor_screen.dart';
 import 'vehicle_inspection_screen.dart';
+import 'driver_community_screen.dart';
+import 'driver_income_screen.dart';
 import 'driver_inspection_history_screen.dart';
 import 'driver_schedule_screen.dart';
 import 'driver_orders_screen.dart';
@@ -23,7 +28,8 @@ class MainNavigationScreen extends StatefulWidget {
   State<MainNavigationScreen> createState() => _MainNavigationScreenState();
 }
 
-class _MainNavigationScreenState extends State<MainNavigationScreen> {
+class _MainNavigationScreenState extends State<MainNavigationScreen>
+    with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   int _currentRoot =
       2; // 0: GPS (Dispatcher/Manager), 1: Inspection Review, 2: Management, 3: Driver Photo History, 4: Driver Schedule
@@ -48,13 +54,22 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _approvalSyncTimer?.cancel();
     super.dispose();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState lifecycle) {
+    if (lifecycle == AppLifecycleState.resumed && mounted) {
+      unawaited(context.read<AppState>().syncOfflineDeliveryQueue(force: true));
+    }
+  }
+
+  @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final state = context.read<AppState>();
     final isDriver =
         state.userRoles.any((r) => r.toLowerCase() == 'driver') &&
@@ -317,7 +332,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               ),
             Expanded(
               child: Scaffold(
-                appBar: _currentRoot == 0
+                appBar: (_currentRoot == 0 || _currentRoot == 4)
                     ? null
                     : AppBar(
                         elevation: 0,
@@ -363,6 +378,75 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     }
 
     // Bố cục Mobile: Dùng Drawer phủ đè
+    final bool isDriverMobile =
+        state.currentUsername != 'admin' &&
+        !state.userRoles.any(
+          (r) => ['admin', 'manager', 'dispatcher'].contains(r.toLowerCase()),
+        );
+
+    if (isDriverMobile) {
+      final plate = state.selectedPlate.trim();
+      final driverName =
+          (state.currentFullName ?? state.currentUsername ?? 'Tài xế').trim();
+      final bool isHome = _currentRoot == 4;
+      final bool isLockedByBreakdown = state.isVehicleLockedByBreakdown();
+      final int pendingSyncCount = state.pendingDeliverySyncCount;
+      final bool isSyncingOffline = state.isSyncingOfflineDeliveryQueue;
+      final String mobileSyncText = pendingSyncCount > 0
+          ? (isSyncingOffline
+                ? 'Đang gửi $pendingSyncCount ảnh...'
+                : 'Chờ gửi $pendingSyncCount ảnh')
+          : (isLockedByBreakdown ? 'Đang báo hỏng' : 'Đã gửi hết');
+      final Color mobileSyncDot = pendingSyncCount > 0
+          ? DriverColors.orange
+          : (isLockedByBreakdown
+                ? const Color(0xFFF87171)
+                : const Color(0xFF22C55E));
+
+      return Theme(
+        data: DriverMobileTheme.apply(Theme.of(context)),
+        child: Scaffold(
+          key: _scaffoldKey,
+          backgroundColor: DriverColors.bg,
+          drawer: Drawer(
+            width: width * 0.85,
+            backgroundColor: DriverColors.navy,
+            elevation: 0,
+            child: sidebarContent,
+          ),
+          body: Column(
+            children: [
+              if (isHome)
+                DriverHomeHeader(
+                  driverName: driverName,
+                  plateNumber: plate,
+                  syncText: mobileSyncText,
+                  syncDotColor: mobileSyncDot,
+                  onTapLogo: () => _scaffoldKey.currentState?.openDrawer(),
+                  trailingBell: const RealtimeHeaderNotificationBell(
+                    onDarkHeader: true,
+                  ),
+                )
+              else
+                DriverSubScreenHeader(
+                  eyebrow: plate.isNotEmpty
+                      ? 'Xe $plate • $driverName'
+                      : driverName,
+                  title: _getAppTitle(),
+                  onBack: () => _onSelectRoot(4),
+                  leadingIcon: Icons.chevron_left_rounded,
+                  leadingTooltip: 'Quay lại Trang chính',
+                  actions: [
+                    const RealtimeHeaderNotificationBell(onDarkHeader: true),
+                  ],
+                ),
+              Expanded(child: _buildCurrentBody(isMobile: true)),
+            ],
+          ),
+        ),
+      );
+    }
+
     return Scaffold(
       key: _scaffoldKey,
       appBar: _currentRoot == 0
@@ -643,30 +727,22 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                           'dispatcher',
                         ].contains(r.toLowerCase()),
                       )) ...[
-                    _buildSectionHeader("DÀNH CHO TÀI XẾ"),
+                    _buildSectionHeader("CHỨC NĂNG TÀI XẾ"),
                     _buildDrawerItem(
                       isSelected: _currentRoot == 4,
-                      icon: Icons.event_note_outlined,
-                      activeIcon: Icons.event_note,
-                      title: "Lịch trình xe",
-                      subtitle: "Theo dõi chuyến đi & mốc giờ xe mình",
+                      icon: Icons.home_outlined,
+                      activeIcon: Icons.home,
+                      title: "Trang chính (Lịch trình)",
+                      subtitle: "Theo dõi chuyến đi & mốc giờ xe",
                       onTap: () => _onSelectRoot(4),
                     ),
                     _buildDrawerItem(
                       isSelected: _currentRoot == 5,
                       icon: Icons.local_shipping_outlined,
                       activeIcon: Icons.local_shipping,
-                      title: "Đơn hàng",
-                      subtitle: "Các đơn hàng xe đã vận chuyển",
+                      title: "Đơn hàng vận tải",
+                      subtitle: "Danh sách đơn & chứng từ 4 bước",
                       onTap: () => _onSelectRoot(5),
-                    ),
-                    _buildDrawerItem(
-                      isSelected: _currentRoot == 3,
-                      icon: Icons.photo_library_outlined,
-                      activeIcon: Icons.photo_library,
-                      title: "Hình chụp xe",
-                      subtitle: "Xem lại 5 ảnh kiểm tra xe các ca",
-                      onTap: () => _onSelectRoot(3),
                     ),
                     _buildDrawerItem(
                       isSelected: _currentRoot == 6,
@@ -675,6 +751,86 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                       title: "Lịch sử đổ dầu",
                       subtitle: "Các lần đề xuất và nghiệm thu đổ dầu",
                       onTap: () => _onSelectRoot(6),
+                    ),
+                    _buildDrawerItem(
+                      isSelected: _currentRoot == 3,
+                      icon: Icons.photo_library_outlined,
+                      activeIcon: Icons.photo_library,
+                      title: "Hình chụp xe (Rà soát)",
+                      subtitle: "Xem lại ảnh rà soát xe định kỳ",
+                      onTap: () => _onSelectRoot(3),
+                    ),
+                    _buildDrawerItem(
+                      isSelected: false,
+                      icon: Icons.credit_card_outlined,
+                      activeIcon: Icons.credit_card,
+                      title: "Thu nhập & Phiếu lương",
+                      subtitle: "Tạm tính tháng này & phiếu lương",
+                      onTap: () {
+                        if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+                          Navigator.of(context).pop();
+                        }
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const DriverIncomeScreen(),
+                          ),
+                        );
+                      },
+                    ),
+                    _buildDrawerItem(
+                      isSelected: false,
+                      icon: Icons.favorite_border_rounded,
+                      activeIcon: Icons.favorite_rounded,
+                      title: "Góc anh em",
+                      subtitle: "Tâm sự góp ý, phúc lợi & tin tức",
+                      onTap: () {
+                        if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+                          Navigator.of(context).pop();
+                        }
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const DriverCommunityScreen(),
+                          ),
+                        );
+                      },
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 16.0,
+                        vertical: 6.0,
+                      ),
+                      child: Divider(color: Color(0xFF1E293B), height: 1),
+                    ),
+                    _buildSectionHeader("NGHIỆP VỤ & SỰ CỐ"),
+                    _buildDrawerItem(
+                      isSelected: false,
+                      icon: Icons.warning_amber_rounded,
+                      activeIcon: Icons.warning_rounded,
+                      title: "Báo hỏng xe đột xuất",
+                      subtitle: "Gửi báo hỏng sự cố & chụp hiện trường",
+                      onTap: () {
+                        if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+                          Navigator.of(context).pop();
+                        }
+                        showDialog(
+                          context: context,
+                          barrierDismissible: false,
+                          builder: (ctx) => const BreakdownDialog(),
+                        );
+                      },
+                    ),
+                    _buildDrawerItem(
+                      isSelected: false,
+                      icon: Icons.event_busy_outlined,
+                      activeIcon: Icons.event_busy,
+                      title: "Yêu cầu Báo nghỉ",
+                      subtitle: "Gửi đề xuất xin nghỉ hoặc cập nhật lịch nghỉ",
+                      onTap: () {
+                        if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+                          Navigator.of(context).pop();
+                        }
+                        _onSelectRoot(4);
+                      },
                     ),
                     const Padding(
                       padding: EdgeInsets.symmetric(
@@ -807,7 +963,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 12),
                     child: Text(
-                      "Phiên bản hệ thống: v2.13.0",
+                      "Phiên bản hệ thống: v2.14.0",
                       style: TextStyle(fontSize: 11, color: Colors.white38),
                       textAlign: TextAlign.center,
                     ),
@@ -1024,7 +1180,16 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       }
       return const DriverInspectionHistoryScreen();
     } else if (_currentRoot == 4) {
-      return const DriverScheduleScreen();
+      return DriverScheduleScreen(
+        embeddedInHomeHeader: isMobile,
+        onOpenOrders: () => _onSelectRoot(5),
+        onTapHeaderLogo: (!isMobile && !_isDesktopSidebarVisible)
+            ? () => setState(() => _isDesktopSidebarVisible = true)
+            : null,
+        headerTrailingBell: !isMobile
+            ? const RealtimeHeaderNotificationBell(onDarkHeader: true)
+            : null,
+      );
     } else if (_currentRoot == 5) {
       return const DriverOrdersScreen();
     } else if (_currentRoot == 6) {

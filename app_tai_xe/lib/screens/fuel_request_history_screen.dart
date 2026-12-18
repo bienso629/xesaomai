@@ -426,6 +426,7 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
             final approver = '${req['approved_by_name'] ?? ''}'.trim();
             final beforeUrl = _imgUrl('${req['before_taplo_photo_url'] ?? ''}');
             final afterUrl = _imgUrl('${req['after_taplo_photo_url'] ?? ''}');
+            final tankUrl = _imgUrl('${req['fuel_tank_photo_url'] ?? ''}');
             final receiptUrl = _imgUrl(
               '${req['fuel_receipt_photo_url'] ?? ''}',
             );
@@ -735,9 +736,18 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                         ),
                         const SizedBox(width: 8),
                         Expanded(child: _photoBox('2. Taplo sau đổ', afterUrl)),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: _photoBox('3. Miệng bình dầu đầy', tankUrl),
+                        ),
                         const SizedBox(width: 8),
                         Expanded(
-                          child: _photoBox('3. Phiếu nhận dầu', receiptUrl),
+                          child: _photoBox('4. Phiếu dầu', receiptUrl),
                         ),
                       ],
                     ),
@@ -845,6 +855,7 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
         initialReq: initialReq,
         beforePhotoUrl: _imgUrl('${initialReq['before_taplo_photo_url'] ?? ''}'),
         afterPhotoUrl: _imgUrl('${initialReq['after_taplo_photo_url'] ?? ''}'),
+        tankPhotoUrl: _imgUrl('${initialReq['fuel_tank_photo_url'] ?? ''}'),
         receiptPhotoUrl: _imgUrl(
           '${initialReq['fuel_receipt_photo_url'] ?? ''}',
         ),
@@ -1397,6 +1408,7 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                         final int pCnt =
                             ('${it['before_taplo_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0) +
                             ('${it['after_taplo_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0) +
+                            ('${it['fuel_tank_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0) +
                             ('${it['fuel_receipt_photo_url'] ?? ''}'.trim().isNotEmpty ? 1 : 0);
                         final liters = _fmtNum(it['liters_filled']);
                         final aiSt = '${it['ai_ocr_status'] ?? ''}'
@@ -1439,7 +1451,7 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      '$pCnt/3 ảnh',
+                                      '$pCnt/4 ảnh',
                                       style: TextStyle(
                                         fontSize: 12,
                                         color: Colors.blue.shade800,
@@ -1574,6 +1586,7 @@ class _FuelRequestAdminEditDialog extends StatefulWidget {
   final Map<String, dynamic> initialReq;
   final String beforePhotoUrl;
   final String afterPhotoUrl;
+  final String tankPhotoUrl;
   final String receiptPhotoUrl;
   final String requestedAtLabel;
   final Widget Function(String title, String url) photoBoxBuilder;
@@ -1586,6 +1599,7 @@ class _FuelRequestAdminEditDialog extends StatefulWidget {
     required this.initialReq,
     required this.beforePhotoUrl,
     required this.afterPhotoUrl,
+    this.tankPhotoUrl = '',
     required this.receiptPhotoUrl,
     required this.requestedAtLabel,
     required this.photoBoxBuilder,
@@ -1774,6 +1788,7 @@ class _FuelRequestAdminEditDialogState
     final hasAnyPhoto =
         widget.beforePhotoUrl.isNotEmpty ||
         widget.afterPhotoUrl.isNotEmpty ||
+        widget.tankPhotoUrl.isNotEmpty ||
         widget.receiptPhotoUrl.isNotEmpty;
 
     return Dialog(
@@ -1897,10 +1912,22 @@ class _FuelRequestAdminEditDialogState
                             widget.afterPhotoUrl,
                           ),
                         ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: widget.photoBoxBuilder(
+                            '3. Miệng bình dầu đầy',
+                            widget.tankPhotoUrl,
+                          ),
+                        ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: widget.photoBoxBuilder(
-                            '3. Phiếu nhận dầu',
+                            '4. Phiếu dầu',
                             widget.receiptPhotoUrl,
                           ),
                         ),

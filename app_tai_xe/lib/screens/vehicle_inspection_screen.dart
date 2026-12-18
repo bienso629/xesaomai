@@ -41,7 +41,7 @@ class _VehicleInspectionReviewScreenState
   bool _isSubmitting = false;
   bool _isAiChecking = false; // Dang goi Proxy AI kiem tra chat luong xe
   Timer? _autoRefreshTimer;
-  // Lịch sử các lượt chụp 5 ảnh của biển số đang xem (phục vụ slide xem ngày trước / ngày sau)
+  // Lịch sử các lượt chụp 8 ảnh của biển số đang xem (phục vụ slide xem ngày trước / ngày sau)
   List<dynamic> _plateHistory = [];
   int _historyIndex = 0;
 
@@ -202,7 +202,7 @@ class _VehicleInspectionReviewScreenState
     return int.tryParse('$id');
   }
 
-  /// Tải toàn bộ lịch sử chụp 5 ảnh của một biển số (mọi ngày), sắp xếp theo ngày tăng dần.
+  /// Tải toàn bộ lịch sử chụp 8 ảnh của một biển số (mọi ngày), sắp xếp theo ngày tăng dần.
   /// Cùng một ngày có nhiều lượt chụp thì lượt mới nhất (id lớn) đứng sau để slide tới được lượt mới.
   Future<void> _loadPlateHistory(String plate, {int? focusInspectionId}) async {
     final data = await (widget.fetchInspectionsOverride ??
@@ -477,7 +477,7 @@ class _VehicleInspectionReviewScreenState
               ),
               const SizedBox(height: 12),
               Text(
-                "5 ảnh chụp chưa đạt yêu cầu",
+                "8 ảnh chụp chưa đạt yêu cầu",
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 15,
@@ -487,7 +487,7 @@ class _VehicleInspectionReviewScreenState
               ),
               const SizedBox(height: 6),
               Text(
-                "Lượt kiểm tra này đang ở trạng thái Yêu cầu chụp lại. Đang chờ tài xế chụp lại bộ 5 ảnh mới.",
+                "Lượt kiểm tra này đang ở trạng thái Yêu cầu chụp lại. Đang chờ tài xế chụp lại bộ 8 ảnh mới.",
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,
@@ -523,6 +523,51 @@ class _VehicleInspectionReviewScreenState
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildEightInspectionPhotosGrid(Map<String, dynamic> record, {required bool isDesktop}) {
+    final rawList = record['photo_gps'];
+    List<dynamic> photoList = [];
+    if (rawList is List) {
+      photoList = rawList;
+    }
+    
+    // 8 góc chụp chuẩn theo thứ tự quy trình
+    final stepConfigs = [
+      {'title': '1. Đầu xe', 'icon': Icons.directions_car_outlined, 'fallbackKey': 'img_front_underbody'},
+      {'title': '2. Lốp & Hông phải', 'icon': Icons.tire_repair_outlined, 'fallbackKey': 'img_right_side'},
+      {'title': '3. Bình dầu & ắc-quy', 'icon': Icons.local_gas_station_outlined, 'fallbackKey': null},
+      {'title': '4. Hông phải Rơ-mooc', 'icon': Icons.view_column_outlined, 'fallbackKey': null},
+      {'title': '5. Đuôi Mooc', 'icon': Icons.rv_hookup_outlined, 'fallbackKey': 'img_rear_underbody'},
+      {'title': '6. Hông trái Rơ-mooc', 'icon': Icons.compare_arrows_outlined, 'fallbackKey': 'img_left_side'},
+      {'title': '7. Mâm xoay & chân chống', 'icon': Icons.settings_input_component_outlined, 'fallbackKey': null},
+      {'title': '8. Táp-lô (ODO)', 'icon': Icons.speed_outlined, 'fallbackKey': 'img_dashboard'},
+    ];
+
+    return GridView.builder(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: isDesktop ? 4 : 2,
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 10,
+        childAspectRatio: 1.25,
+      ),
+      itemCount: 8,
+      itemBuilder: (ctx, idx) {
+        final cfg = stepConfigs[idx];
+        String? url;
+        if (photoList.length > idx && photoList[idx] is Map) {
+          final p = photoList[idx] as Map;
+          url = (p['url'] ?? p['image_url'] ?? '').toString();
+        }
+        if ((url == null || url.isEmpty) && cfg['fallbackKey'] != null) {
+          final fb = record[cfg['fallbackKey']];
+          if (fb != null && fb.toString().isNotEmpty) {
+            url = fb.toString();
+          }
+        }
+        return _buildPhotoThumbnail(cfg['title'] as String, url, cfg['icon'] as IconData);
+      },
     );
   }
 
@@ -949,7 +994,7 @@ class _VehicleInspectionReviewScreenState
             ),
             const SizedBox(height: 12),
 
-            // Khung làm việc 2 cột: Danh sách bên trái, Chi tiết 5 ảnh bên phải
+            // Khung làm việc 2 cột: Danh sách bên trái, Chi tiết 8 ảnh bên phải
             Expanded(
               child: _isLoading
                   ? const SizedBox.expand()
@@ -1435,7 +1480,7 @@ class _VehicleInspectionReviewScreenState
                         ),
                         const SizedBox(width: 14),
 
-                        // Cột 2: Toàn cảnh 5 ảnh và thanh điều khiển phê duyệt
+                        // Cột 2: Toàn cảnh 8 ảnh và thanh điều khiển phê duyệt
                         Expanded(
                           child: _selectedRecord == null
                               ? Container(
@@ -1458,7 +1503,7 @@ class _VehicleInspectionReviewScreenState
                                         ),
                                         const SizedBox(height: 12),
                                         Text(
-                                          "Vui lòng chọn một lượt kiểm tra xe ở danh sách bên trái để soi chi tiết 5 ảnh.",
+                                          "Vui lòng chọn một lượt kiểm tra xe ở danh sách bên trái để soi chi tiết 8 ảnh.",
                                           style: TextStyle(
                                             fontSize: 14,
                                             color: Colors.grey.shade600,
@@ -1485,44 +1530,15 @@ class _VehicleInspectionReviewScreenState
                                       _buildDayNavBar(),
                                       const SizedBox(height: 10),
 
-                                      // Lưới hiển thị 5 ảnh kiểm tra góc máy (ẩn toàn bộ 5 ảnh khi bị Yêu cầu chụp lại)
+                                      // Lưới hiển thị 8 ảnh kiểm tra góc máy (ẩn toàn bộ 8 ảnh khi bị Yêu cầu chụp lại)
                                       Expanded(
                                         child: _isRetakeRequested(_selectedRecord)
                                             ? _buildRejectedHiddenPhotosNotice(
                                                 _selectedRecord!,
                                               )
-                                            : GridView.count(
-                                                crossAxisCount: isDesktop ? 3 : 2,
-                                                crossAxisSpacing: 10,
-                                                mainAxisSpacing: 10,
-                                                childAspectRatio: 1.25,
-                                                children: [
-                                                  _buildPhotoThumbnail(
-                                                    "1. Gầm trước xe (Cản & Trục lái)",
-                                                    _selectedRecord!['img_front_underbody'],
-                                                    Icons.front_hand_outlined,
-                                                  ),
-                                                  _buildPhotoThumbnail(
-                                                    "2. Bầu vi sai & Gầm sau xe",
-                                                    _selectedRecord!['img_rear_underbody'],
-                                                    Icons.settings_suggest_outlined,
-                                                  ),
-                                                  _buildPhotoThumbnail(
-                                                    "3. Hông trái xe (Lốp & Bồn)",
-                                                    _selectedRecord!['img_left_side'],
-                                                    Icons.compare_arrows_outlined,
-                                                  ),
-                                                  _buildPhotoThumbnail(
-                                                    "4. Hông phải xe (Bình dầu & Lốp)",
-                                                    _selectedRecord!['img_right_side'],
-                                                    Icons.swap_horiz_outlined,
-                                                  ),
-                                                  _buildPhotoThumbnail(
-                                                    "5. Táp-lô & Đồng hồ ODO",
-                                                    _selectedRecord!['img_dashboard'],
-                                                    Icons.speed_outlined,
-                                                  ),
-                                                ],
+                                            : _buildEightInspectionPhotosGrid(
+                                                _selectedRecord!,
+                                                isDesktop: isDesktop,
                                               ),
                                       ),
                                       const SizedBox(height: 12),
@@ -1862,7 +1878,7 @@ class _VehicleInspectionReviewScreenState
     );
   }
 
-  /// Gọi Proxy AI (OpenAI-compatible Vision) soi 5 ảnh tài xế chụp đầu ca,
+  /// Gọi Proxy AI (OpenAI-compatible Vision) soi 8 ảnh tài xế chụp đầu ca,
   /// đánh giá chất lượng toàn diện của xe có đủ tiêu chuẩn an toàn để khởi hành
   /// hay không, gợi ý cho Điều phối và Quản lý.
   Future<void> _runAiQualityCheck() async {
@@ -1877,7 +1893,7 @@ class _VehicleInspectionReviewScreenState
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            "Lượt kiểm tra đang ở trạng thái Yêu cầu chụp lại, 5 ảnh đã được ẩn.",
+            "Lượt kiểm tra đang ở trạng thái Yêu cầu chụp lại, 8 ảnh đã được ẩn.",
           ),
         ),
       );
@@ -2060,8 +2076,8 @@ class _VehicleInspectionReviewScreenState
   /// System prompt chuẩn cho bài kiểm tra chất lượng xe đầu ca.
   String _aiSystemPrompt() {
     return 'Bạn là chuyên gia kiểm định an toàn phương tiện đường bộ (xe đầu kéo, xe tải). '
-        'Bạn nhận 5 ảnh kiểm tra xe MỚI NHẤT do tài xế chụp (gầm trước, bầu vi sai & gầm sau, hông trái, hông phải, táp-lô & ODO) '
-        'và, nếu có, 5 ảnh cùng vị trí của NGÀY GỬI TRƯỚC ĐÓ của cùng xe. Mỗi ảnh có dòng chữ ghi rõ vị trí và là ảnh mới hay ảnh ngày trước. '
+        'Bạn nhận 8 ảnh kiểm tra xe MỚI NHẤT do tài xế chụp (gầm trước, bầu vi sai & gầm sau, hông trái, hông phải, táp-lô & ODO) '
+        'và, nếu có, 8 ảnh cùng vị trí của NGÀY GỬI TRƯỚC ĐÓ của cùng xe. Mỗi ảnh có dòng chữ ghi rõ vị trí và là ảnh mới hay ảnh ngày trước. '
         'Nhiệm vụ: so sánh từng cặp ảnh cùng vị trí để phát hiện thay đổi giữa hai ngày: hư hỏng mới xuất hiện (nứt khung, rò rỉ dầu/nước làm mát, '
         'vết móp, vỡ kính/đèn/gương), lốp mòn thêm hoặc non hơi, đèn cảnh báo mới sáng trên táp-lô, số ODO bất thường (giảm, hoặc tăng phi lý), '
         'và dấu hiệu ảnh bị chụp lại/trùng với ngày trước hoặc chụp sai vị trí, ảnh không phải xe. '

@@ -333,7 +333,7 @@ class ZaloOrderRequestApiTests(unittest.TestCase):
         self.assertEqual(rl.json()["total"], 1)
         self.assertEqual(rl.json()["items"][0]["vehicle_count"], 2)
 
-    def test_linking_orders_auto_completes_when_reaching_vehicle_count(self):
+    def test_linking_orders_keeps_pending_until_dispatcher_marks_ordered(self):
         cur = _FakeReqCursor(self.store)
         u = {"id": 5, "full_name": "Điều phối 1"}
         # Tạo xe thứ 1/2 -> vẫn ở trạng thái pending
@@ -346,15 +346,20 @@ class ZaloOrderRequestApiTests(unittest.TestCase):
         self.assertEqual(r1["status"], "pending")
         self.assertEqual(len(r1["created_order_ids"]), 1)
 
-        # Tạo xe thứ 2/2 -> tự động chuyển thành ordered
+        # Tạo xe thứ 2/2 -> vẫn giữ pending để Điều phối chủ động bấm nút Đã xử lý
         r2 = record_created_order_for_zalo_request(
             cur,
             1,
             {"id": 102, "order_code": "10121", "assigned_vehicle_plate": "50H-446.76", "cargo_weight_tons": 40.0},
             u,
         )
-        self.assertEqual(r2["status"], "ordered")
+        self.assertEqual(r2["status"], "pending")
         self.assertEqual(len(r2["created_order_ids"]), 2)
+
+        # Điều phối bấm Đã xử lý qua PATCH -> chuyển sang ordered
+        rp = self.client.request("PATCH", "/api/v1/zalo-oa/order-requests/1", json_body={"status": "ordered"})
+        self.assertEqual(rp.status_code, 200)
+        self.assertEqual(self.store["reqs"][1]["status"], "ordered")
 
 
 if __name__ == "__main__":

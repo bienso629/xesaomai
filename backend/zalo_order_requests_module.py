@@ -983,7 +983,7 @@ def record_created_order_for_zalo_request(
     created_order: Dict[str, Any],
     current_user: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Gắn đơn hàng vừa tạo vào yêu cầu Zalo OA; nếu đã đủ số lượng xe yêu cầu thì tự chuyển sang 'ordered'."""
+    """Gắn đơn hàng vừa tạo vào yêu cầu Zalo OA; giữ trạng thái 'pending' để Điều phối chủ động bấm Đã xử lý khi đủ số chuyến."""
     cur.execute(
         "SELECT id, vehicle_count, status, created_order_ids FROM zalo_oa_order_requests WHERE id = %s",
         (request_id,),
@@ -1013,10 +1013,8 @@ def record_created_order_for_zalo_request(
             }
         )
 
-    needed = int(req_row.get("vehicle_count") or 1)
-    new_status = "ordered" if len(existing) >= max(1, needed) else (req_row.get("status") or "pending")
-    if new_status == "ignored":
-        new_status = "ordered" if len(existing) >= max(1, needed) else "pending"
+    current_status = (req_row.get("status") or "pending").strip().lower()
+    new_status = "pending" if current_status == "ignored" else current_status
 
     uid = (current_user or {}).get("id")
     uname = ((current_user or {}).get("full_name") or (current_user or {}).get("username") or "").strip() or None

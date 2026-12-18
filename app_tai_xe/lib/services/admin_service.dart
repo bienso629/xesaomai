@@ -174,9 +174,11 @@ class AdminService {
     }
   }
 
-  /// Lấy danh sách phương tiện thực tế.
-  /// [includeInactive] = true: lấy thêm xe Tạm ngừng hoạt động (không còn trên Vietmap / Bình Anh).
-  static Future<List<dynamic>> fetchVehicles({bool includeInactive = false}) async {
+  /// Lấy danh sách phương tiện thực tế; trả về `null` nếu mất mạng/timeout/non-200
+  /// để màn hình tài xế phân biệt lỗi mạng với danh sách rỗng và giữ nguyên dữ liệu cache offline.
+  static Future<List<dynamic>?> fetchVehiclesOrNull({
+    bool includeInactive = false,
+  }) async {
     try {
       final uri = Uri.parse(
         includeInactive
@@ -189,10 +191,19 @@ class AdminService {
 
       await _checkUnauthorized(res);
       if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        if (decoded is List<dynamic>) {
+          return decoded;
+        }
       }
     } catch (_) {}
-    return [];
+    return null;
+  }
+
+  /// Lấy danh sách phương tiện thực tế.
+  /// [includeInactive] = true: lấy thêm xe Tạm ngừng hoạt động (không còn trên Vietmap / Bình Anh).
+  static Future<List<dynamic>> fetchVehicles({bool includeInactive = false}) async {
+    return (await fetchVehiclesOrNull(includeInactive: includeInactive)) ?? [];
   }
 
   /// Nút "Tải lại danh sách" ở Đội xe: gọi ngay Vietmap + Bình Anh để đối chiếu và đồng bộ.
@@ -1386,10 +1397,13 @@ class AdminService {
     }
   }
 
-  /// Tài xế gửi 02 ảnh nghiệm thu (Ảnh Đồng hồ taplo sau khi đổ + Ảnh Phiếu nhận dầu) để đóng lượt đổ và ẩn Mã QR
+  /// Tài xế gửi đủ 03 ảnh nghiệm thu sau khi đổ dầu:
+  /// (1) Ảnh Đồng hồ taplo sau khi đổ, (2) Ảnh Miệng bình dầu đầy, (3) Ảnh Phiếu dầu
+  /// để đóng lượt đổ (tổng 4 hình cả 2 bước) và ẩn Mã QR.
   static Future<Map<String, dynamic>> completeFuelRequest(
     int requestId, {
     required String afterTaploPhotoUrl,
+    required String fuelTankPhotoUrl,
     required String fuelReceiptPhotoUrl,
     double? afterOdoKm,
     double? litersFilled,
@@ -1400,6 +1414,7 @@ class AdminService {
     try {
       final body = jsonEncode({
         'after_taplo_photo_url': afterTaploPhotoUrl.trim(),
+        'fuel_tank_photo_url': fuelTankPhotoUrl.trim(),
         'fuel_receipt_photo_url': fuelReceiptPhotoUrl.trim(),
         if (afterOdoKm != null) 'after_odo_km': afterOdoKm,
         if (litersFilled != null) 'liters_filled': litersFilled,
@@ -2049,8 +2064,9 @@ class AdminService {
     return [];
   }
 
-  /// Lấy danh sách kiểm tra xe 5 ảnh của tài xế
-  static Future<List<dynamic>> fetchInspections({
+  /// Lấy danh sách kiểm tra xe của tài xế; trả về `null` nếu lỗi mạng/timeout/non-200
+  /// để AppState không xóa nhầm trạng thái duyệt & chuyến hàng đang lưu offline.
+  static Future<List<dynamic>?> fetchInspectionsOrNull({
     String? date,
     String? plateNumber,
   }) async {
@@ -2068,10 +2084,25 @@ class AdminService {
 
       await _checkUnauthorized(res);
       if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-        return jsonDecode(utf8.decode(res.bodyBytes)) as List<dynamic>;
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        if (decoded is List<dynamic>) {
+          return decoded;
+        }
       }
     } catch (_) {}
-    return [];
+    return null;
+  }
+
+  /// Lấy danh sách kiểm tra xe 5 ảnh của tài xế
+  static Future<List<dynamic>> fetchInspections({
+    String? date,
+    String? plateNumber,
+  }) async {
+    return (await fetchInspectionsOrNull(
+          date: date,
+          plateNumber: plateNumber,
+        )) ??
+        [];
   }
 
   /// Gửi dữ liệu kiểm tra xe 5 ảnh của tài xế lên hệ thống
@@ -2212,7 +2243,7 @@ class AdminService {
             headers: await _headers(),
             body: jsonEncode(body),
           )
-          .timeout(const Duration(seconds: 20));
+          .timeout(const Duration(seconds: 15));
       await _checkUnauthorized(res);
       if (res.statusCode == 200 || res.statusCode == 201) {
         return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
@@ -2220,12 +2251,21 @@ class AdminService {
       try {
         final err = jsonDecode(utf8.decode(res.bodyBytes));
         final msg = err is Map ? (err['detail'] ?? err['message']) : null;
-        return {'_error': msg?.toString() ?? 'Lỗi tải ảnh lên máy chủ (${res.statusCode})'};
+        return {
+          '_error': msg?.toString() ?? 'Lỗi tải ảnh lên máy chủ (${res.statusCode})',
+          '_statusCode': res.statusCode,
+        };
       } catch (_) {
-        return {'_error': 'Lỗi máy chủ (${res.statusCode})'};
+        return {
+          '_error': 'Lỗi máy chủ (${res.statusCode})',
+          '_statusCode': res.statusCode,
+        };
       }
     } catch (e) {
-      return {'_error': 'Không thể kết nối máy chủ: $e'};
+      return {
+        '_error': 'Không thể kết nối máy chủ: $e',
+        '_networkError': true,
+      };
     }
   }
 
@@ -2440,7 +2480,7 @@ class AdminService {
     String normPlate(dynamic v) => (v ?? '').toString().trim().toUpperCase();
 
     const sourceLabels = <String, String>{
-      'inspection': 'Kiểm tra xe tuần (5 ảnh Thứ Bảy)',
+      'inspection': 'Kiểm tra xe tuần (8 ảnh Thứ Bảy)',
       'order_pump_slip_before': 'Giao hàng - B1. Vào nhà máy',
       'order_arrival_photo': 'Giao hàng - B3. Đến công trình',
       'fuel_before': 'Đổ dầu - Trước khi đổ',
@@ -2908,7 +2948,7 @@ class AdminService {
       'plates': plates,
       'source_types': const [
         {'code': 'ALL', 'label': 'Tất cả nghiệp vụ'},
-        {'code': 'inspection', 'label': 'Kiểm tra xe tuần (5 ảnh Thứ Bảy)'},
+        {'code': 'inspection', 'label': 'Kiểm tra xe tuần (8 ảnh Thứ Bảy)'},
         {'code': 'order_pump_slip_before', 'label': 'Giao hàng - B1. Vào nhà máy'},
         {'code': 'order_arrival_photo', 'label': 'Giao hàng - B3. Đến công trình'},
         {'code': 'fuel_before', 'label': 'Đổ dầu - Trước khi đổ'},

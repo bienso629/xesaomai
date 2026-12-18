@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,6 +9,7 @@ import '../models/reminder_model.dart';
 import '../models/quanlyxe_model.dart';
 import 'quanlyxe_service.dart';
 import 'admin_service.dart';
+import 'offline_delivery_queue_service.dart';
 
 enum UserRole {
   driver,
@@ -63,6 +65,7 @@ class AppState extends ChangeNotifier {
       currentRole = UserRole.driver;
     }
     ensureReadNotificationsLoaded();
+    unawaited(hydrateOfflineDeliveryState());
     notifyListeners();
   }
 
@@ -153,8 +156,19 @@ class AppState extends ChangeNotifier {
   bool isInspectionCompleted = false;
 
   // Xe chỉ ĐỦ ĐIỀU KIỆN CHẠY khi Điều phối viên bấm "Duyệt Nhận Chuyến" trên server.
-  // Tài xế gửi đủ 5 ảnh KHÔNG tự động kích hoạt trạng thái này.
+  // Tài xế gửi đủ 8 ảnh KHÔNG tự động kích hoạt trạng thái này.
   bool isApprovedByDispatcher = false;
+
+  // Cờ Điều phối yêu cầu chụp lại (flag_status == 'rejected') và lý do kèm theo
+  bool isInspectionRetakeRequired = false;
+  String inspectionRejectionReason = '';
+
+  /// Chỉ cho phép chụp / chụp lại 8 ảnh tuần khi chưa gửi đủ 8 ảnh trong chu kỳ
+  /// hoặc khi Điều phối bấm Yêu cầu chụp lại.
+  /// Khi đã gửi đủ 8 ảnh (đang chờ duyệt hoặc đã duyệt), tuyệt đối khóa không cho chụp lại.
+  bool get canCaptureWeeklyInspection =>
+      isInspectionRetakeRequired ||
+      (!isInspectionCompleted && !isApprovedByDispatcher);
 
   // Danh sách báo hỏng
   final List<BreakdownReport> breakdownReports = [];
@@ -166,12 +180,284 @@ class AppState extends ChangeNotifier {
   TripMilestone? currentTrip;
   Map<String, dynamic>? activeOrder;
 
+  // Hàng đợi offline cho quy trình chụp 4 ảnh giao hàng (B1 -> B4) & cache đơn hàng cục bộ
+  final OfflineDeliveryQueueService offlineDeliveryQueue;
+  bool isSyncingOfflineDeliveryQueue = false;
+  int offlineDeliverySyncVersion = 0;
+  bool _offlineHydratedForCurrentUser = false;
+  String _offlineHydratedUserKey = '';
+  Timer? _offlineSyncTimer;
+
   // Lịch sử vi phạm & tuân thủ
   int uninspectedMoveViolations = 0;
 
-  AppState() {
+  AppState({OfflineDeliveryQueueService? offlineDeliveryQueue})
+    : offlineDeliveryQueue =
+          offlineDeliveryQueue ?? OfflineDeliveryQueueService() {
     currentTrip = null;
     initQuanLyXeData();
+  }
+
+  @override
+  void dispose() {
+    _offlineSyncTimer?.cancel();
+    _offlineSyncTimer = null;
+    super.dispose();
+  }
+
+  /// Danh sách ảnh 4 bước giao hàng đang chờ gửi ngầm của tài xế hiện tại.
+  List<OfflineDeliveryPhotoItem> get pendingDeliveryQueueItems =>
+      offlineDeliveryQueue.itemsForUser(_currentNotifUserSuffix);
+
+  /// Số lượng ảnh 4 bước giao hàng đang chờ gửi ngầm lên máy chủ.
+  int get pendingDeliverySyncCount => pendingDeliveryQueueItems.length;
+
+  /// Số lượng ảnh đang chờ gửi ngầm riêng của một đơn hàng.
+  int pendingDeliverySyncCountForOrder(int? orderId) {
+    if (orderId == null) return 0;
+    return offlineDeliveryQueue
+        .itemsForOrder(orderId, userKey: _currentNotifUserSuffix)
+        .length;
+  }
+
+  /// Kiểm tra một bước giao hàng của đơn hàng có đang nằm trong hàng đợi offline hay không.
+  bool hasPendingOfflineDeliveryStep(int? orderId, String photoType) {
+    if (orderId == null) return false;
+    return offlineDeliveryQueue.hasPendingStep(
+      orderId,
+      photoType,
+      userKey: _currentNotifUserSuffix,
+    );
+  }
+
+  /// Trộn tiến độ chụp ảnh đang chờ gửi ngầm lên một bản ghi đơn hàng (dùng cho Trang chính & Đơn hàng).
+  Map<String, dynamic> applyOfflineOverlayToOrder(Map<String, dynamic> order) {
+    return offlineDeliveryQueue.applyPendingOverlayToOrder(
+      order,
+      userKey: _currentNotifUserSuffix,
+    );
+  }
+
+  void _ensureOfflineSyncTimer() {
+    if (pendingDeliverySyncCount > 0) {
+      _offlineSyncTimer ??= Timer.periodic(const Duration(seconds: 15), (_) {
+        unawaited(syncOfflineDeliveryQueue());
+      });
+    } else {
+      _offlineSyncTimer?.cancel();
+      _offlineSyncTimer = null;
+    }
+  }
+
+  /// Nạp lại hàng đợi ảnh 4 bước và đơn hàng đã cache dưới điện thoại (giữ nguyên dữ liệu khi mở app lúc mất mạng).
+  Future<void> hydrateOfflineDeliveryState({bool forceReload = false}) async {
+    final userKey = _currentNotifUserSuffix;
+    if (!forceReload &&
+        _offlineHydratedForCurrentUser &&
+        _offlineHydratedUserKey == userKey &&
+        offlineDeliveryQueue.isLoaded) {
+      return;
+    }
+
+    await offlineDeliveryQueue.load();
+    final snapshot = await offlineDeliveryQueue.loadDriverSnapshot(userKey);
+    bool changed = false;
+
+    if (snapshot != null && currentTrip == null && activeOrder == null) {
+      if (snapshot.selectedPlate.isNotEmpty) {
+        selectedPlate = snapshot.selectedPlate;
+        changed = true;
+      }
+      if (!isApprovedByDispatcher && snapshot.isApprovedByDispatcher) {
+        isApprovedByDispatcher = true;
+        changed = true;
+      }
+      if (!isInspectionCompleted && snapshot.isInspectionCompleted) {
+        isInspectionCompleted = true;
+        changed = true;
+      }
+      if (!isInspectionRetakeRequired && snapshot.isInspectionRetakeRequired) {
+        isInspectionRetakeRequired = true;
+        inspectionRejectionReason = snapshot.inspectionRejectionReason;
+        changed = true;
+      }
+      if (snapshot.activeOrder != null && isApprovedByDispatcher) {
+        syncAssignedTripFromOrder(snapshot.activeOrder, persistSnapshot: false);
+        changed = false; // syncAssignedTripFromOrder đã notifyListeners()
+      }
+    } else if (activeOrder != null) {
+      syncAssignedTripFromOrder(activeOrder, persistSnapshot: false);
+      changed = false;
+    }
+
+    _offlineHydratedForCurrentUser = true;
+    _offlineHydratedUserKey = userKey;
+    _ensureOfflineSyncTimer();
+    if (changed || pendingDeliverySyncCount > 0) {
+      notifyListeners();
+    }
+    if (pendingDeliverySyncCount > 0) {
+      unawaited(syncOfflineDeliveryQueue());
+    }
+  }
+
+  /// Lưu snapshot đơn hàng & trạng thái duyệt xe xuống bộ nhớ máy.
+  Future<void> persistDriverOfflineSnapshot() async {
+    final plate = selectedPlate.trim();
+    if (plate.isEmpty) return;
+    await offlineDeliveryQueue.saveDriverSnapshot(
+      CachedDriverTripSnapshot(
+        userKey: _currentNotifUserSuffix,
+        selectedPlate: plate,
+        isApprovedByDispatcher: isApprovedByDispatcher,
+        isInspectionCompleted: isInspectionCompleted,
+        isInspectionRetakeRequired: isInspectionRetakeRequired,
+        inspectionRejectionReason: inspectionRejectionReason,
+        activeOrder: activeOrder == null
+            ? null
+            : Map<String, dynamic>.from(activeOrder!),
+        savedAt: DateTime.now(),
+      ),
+    );
+  }
+
+  /// Lưu ảnh bước giao hàng (B1..B4) xuống bộ nhớ bền vững của máy rồi thử gửi ngay.
+  /// Nếu mất mạng hoặc mạng chập chờn, ảnh nằm lại hàng đợi cục bộ, UI tiến bước ngay
+  /// và hệ thống tự động gửi ngầm khi có mạng lại cho đến khi thành công.
+  Future<OfflineCaptureSubmitResult> submitDeliveryStepPhoto({
+    required int orderId,
+    required String orderCode,
+    required String vehiclePlate,
+    required String photoType,
+    required String sourcePhotoPath,
+    Map<String, dynamic>? orderData,
+    String note = '',
+    double? tonnage,
+    String slipCode = '',
+    double? odoKm,
+    String location = '',
+    required double gpsLat,
+    required double gpsLng,
+    required double gpsAccuracy,
+    required String gpsCapturedAt,
+  }) async {
+    final result = await offlineDeliveryQueue.enqueueAndTrySync(
+      userKey: _currentNotifUserSuffix,
+      orderId: orderId,
+      orderCode: orderCode,
+      vehiclePlate: vehiclePlate,
+      photoType: photoType,
+      sourcePhotoPath: sourcePhotoPath,
+      note: note,
+      tonnage: tonnage,
+      slipCode: slipCode,
+      odoKm: odoKm,
+      location: location,
+      gpsLat: gpsLat,
+      gpsLng: gpsLng,
+      gpsAccuracy: gpsAccuracy,
+      gpsCapturedAt: gpsCapturedAt,
+    );
+
+    if (result.syncedImmediately && result.serverOrder != null) {
+      final serverOrder = result.serverOrder!;
+      if (currentTrip?.orderId == orderId ||
+          activeOrder?['id'] == orderId ||
+          isApprovedByDispatcher) {
+        syncAssignedTripFromOrder(serverOrder);
+      } else {
+        notifyListeners();
+      }
+      _ensureOfflineSyncTimer();
+      return result;
+    }
+
+    if (result.queuedOffline) {
+      final baseOrder = activeOrder ?? currentTrip?.rawOrder ?? orderData;
+      if (baseOrder != null && isApprovedByDispatcher) {
+        syncAssignedTripFromOrder(baseOrder);
+      } else if (currentTrip != null && currentTrip!.orderId == orderId) {
+        final localPath = result.queuedItem?.localPhotoPath ?? sourcePhotoPath;
+        final now = DateTime.now();
+        switch (photoType) {
+          case 'pump_slip_before':
+            recordPumpBeforePhoto(photoUrl: localPath, odoKm: odoKm);
+            break;
+          case 'weigh_slip':
+            recordWeighSlip(
+              photoUrl: localPath,
+              tonnage: tonnage,
+              weighTime: now,
+            );
+            break;
+          case 'arrival_photo':
+            recordArrivalPhoto(photoUrl: localPath, odoKm: odoKm);
+            break;
+          case 'delivery_slip':
+            recordDeliverySlip(photoUrl: localPath);
+            break;
+        }
+        unawaited(persistDriverOfflineSnapshot());
+      } else {
+        notifyListeners();
+      }
+      _ensureOfflineSyncTimer();
+      return result;
+    }
+
+    _ensureOfflineSyncTimer();
+    notifyListeners();
+    return result;
+  }
+
+  /// Chạy đồng bộ ngầm hàng đợi ảnh giao hàng (theo thứ tự B1 -> B2 -> B3 -> B4).
+  Future<OfflineSyncBatchResult> syncOfflineDeliveryQueue({
+    bool force = false,
+  }) async {
+    if (isSyncingOfflineDeliveryQueue || offlineDeliveryQueue.isSyncing) {
+      return OfflineSyncBatchResult(
+        uploadedCount: 0,
+        remainingCount: pendingDeliverySyncCount,
+        authExpired: false,
+        updatedOrdersById: const {},
+      );
+    }
+    if (!offlineDeliveryQueue.isLoaded) {
+      await offlineDeliveryQueue.load();
+    }
+    if (pendingDeliverySyncCount == 0) {
+      _ensureOfflineSyncTimer();
+      return const OfflineSyncBatchResult(
+        uploadedCount: 0,
+        remainingCount: 0,
+        authExpired: false,
+        updatedOrdersById: {},
+      );
+    }
+
+    isSyncingOfflineDeliveryQueue = true;
+    notifyListeners();
+    try {
+      final batch = await offlineDeliveryQueue.syncPendingQueue(
+        force: force,
+        userKey: _currentNotifUserSuffix,
+      );
+      if (batch.uploadedCount > 0) {
+        offlineDeliverySyncVersion++;
+        final curOrderId = currentTrip?.orderId;
+        if (curOrderId != null &&
+            batch.updatedOrdersById.containsKey(curOrderId)) {
+          syncAssignedTripFromOrder(batch.updatedOrdersById[curOrderId]);
+        } else {
+          unawaited(persistDriverOfflineSnapshot());
+        }
+      }
+      return batch;
+    } finally {
+      isSyncingOfflineDeliveryQueue = false;
+      _ensureOfflineSyncTimer();
+      notifyListeners();
+    }
   }
 
   Future<void> initQuanLyXeData() async {
@@ -243,32 +529,50 @@ class AppState extends ChangeNotifier {
 
   /// Đồng bộ chuyến hiện tại từ đơn hàng do Điều phối gắn sau khi xe đã được Duyệt Nhận Chuyến.
   /// Nếu xe chưa được duyệt nhận chuyến hoặc chưa có đơn hàng gắn cho xe -> currentTrip = null.
-  void syncAssignedTripFromOrder(Map<String, dynamic>? order) {
+  /// Luôn tự động trộn các ảnh bước giao hàng đang nằm trong hàng đợi offline để UI không bị bật lùi bước.
+  void syncAssignedTripFromOrder(
+    Map<String, dynamic>? order, {
+    bool persistSnapshot = true,
+  }) {
     if (!isApprovedByDispatcher || order == null) {
       activeOrder = null;
       if (currentTrip != null) {
         currentTrip = null;
         notifyListeners();
       }
+      if (persistSnapshot) {
+        unawaited(persistDriverOfflineSnapshot());
+      }
       return;
     }
-    activeOrder = order;
-    final String code = (order['order_code'] ?? '').toString().trim();
+    final effectiveOrder = applyOfflineOverlayToOrder(order);
+    activeOrder = effectiveOrder;
+    final String code = (effectiveOrder['order_code'] ?? '').toString().trim();
     if (code.isEmpty) {
       activeOrder = null;
       if (currentTrip != null) {
         currentTrip = null;
         notifyListeners();
       }
+      if (persistSnapshot) {
+        unawaited(persistDriverOfflineSnapshot());
+      }
       return;
     }
-    final String dest = (order['delivery_address'] ?? order['destination_name'] ?? 'Điểm giao khách hàng').toString().trim();
-    final double dLat = double.tryParse('${order['delivery_lat'] ?? ''}') ?? 10.7500;
-    final double dLng = double.tryParse('${order['delivery_lng'] ?? ''}') ?? 106.7500;
+    final String dest =
+        (effectiveOrder['delivery_address'] ??
+                effectiveOrder['destination_name'] ??
+                'Điểm giao khách hàng')
+            .toString()
+            .trim();
+    final double dLat =
+        double.tryParse('${effectiveOrder['delivery_lat'] ?? ''}') ?? 10.7500;
+    final double dLng =
+        double.tryParse('${effectiveOrder['delivery_lng'] ?? ''}') ?? 106.7500;
 
-    final int? oid = order['id'] is int
-        ? order['id'] as int
-        : int.tryParse('${order['id'] ?? ''}');
+    final int? oid = effectiveOrder['id'] is int
+        ? effectiveOrder['id'] as int
+        : int.tryParse('${effectiveOrder['id'] ?? ''}');
     if (currentTrip == null ||
         currentTrip!.orderCode != code ||
         currentTrip!.vehiclePlate != selectedPlate) {
@@ -279,10 +583,10 @@ class AppState extends ChangeNotifier {
         destinationName: dest,
         destinationLat: dLat,
         destinationLng: dLng,
-        rawOrder: order,
+        rawOrder: effectiveOrder,
       );
     } else {
-      currentTrip!.rawOrder = order;
+      currentTrip!.rawOrder = effectiveOrder;
       if (currentTrip!.orderId == null && oid != null) {
         currentTrip!.orderId = oid;
       }
@@ -292,32 +596,81 @@ class AppState extends ChangeNotifier {
       return double.tryParse('${raw ?? ''}'.trim());
     }
 
-    final pBefore = (order['pump_slip_before_photo_url'] ?? '').toString().trim();
+    DateTime? parseTime(dynamic raw) {
+      final s = (raw ?? '').toString().trim();
+      if (s.isEmpty) return null;
+      return DateTime.tryParse(s);
+    }
+
+    final pBefore = (effectiveOrder['pump_slip_before_photo_url'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.pumpBeforePhotoUrl = pBefore.isNotEmpty ? pBefore : null;
-    currentTrip!.pumpBeforeOdoKm = parseDouble(order['pump_slip_before_odo_km']);
-    final pZalo = (order['pump_slip_before_zalo_status'] ?? '').toString().trim();
+    currentTrip!.pumpBeforeOdoKm = parseDouble(
+      effectiveOrder['pump_slip_before_odo_km'],
+    );
+    currentTrip!.pumpBeforeTime =
+        parseTime(effectiveOrder['pump_slip_before_time']) ??
+        parseTime(effectiveOrder['pump_slip_before_gps_captured_at']) ??
+        (pBefore.isNotEmpty ? currentTrip!.pumpBeforeTime : null);
+    final pZalo = (effectiveOrder['pump_slip_before_zalo_status'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.pumpBeforeZaloStatus = pZalo.isNotEmpty ? pZalo : null;
 
-    final wPhoto = (order['weigh_slip_photo_url'] ?? '').toString().trim();
+    final wPhoto = (effectiveOrder['weigh_slip_photo_url'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.weighSlipPhotoUrl = wPhoto.isNotEmpty ? wPhoto : null;
-    currentTrip!.weighTonnage = parseDouble(order['weigh_slip_tonnage']);
-    final wZalo = (order['weigh_slip_zalo_status'] ?? '').toString().trim();
+    currentTrip!.weighTonnage = parseDouble(
+      effectiveOrder['weigh_slip_tonnage'],
+    );
+    currentTrip!.weighTime =
+        parseTime(effectiveOrder['weigh_slip_time']) ??
+        parseTime(effectiveOrder['weigh_slip_gps_captured_at']) ??
+        (wPhoto.isNotEmpty ? currentTrip!.weighTime : null);
+    final wZalo = (effectiveOrder['weigh_slip_zalo_status'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.weighOrderStatus = wZalo.isNotEmpty ? wZalo : null;
 
-    final aPhoto = (order['arrival_photo_url'] ?? '').toString().trim();
+    final aPhoto = (effectiveOrder['arrival_photo_url'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.arrivalPhotoUrl = aPhoto.isNotEmpty ? aPhoto : null;
-    currentTrip!.arrivalOdoKm = parseDouble(order['arrival_photo_odo_km']);
-    final aZalo = (order['arrival_photo_zalo_status'] ?? '').toString().trim();
+    currentTrip!.arrivalOdoKm = parseDouble(
+      effectiveOrder['arrival_photo_odo_km'],
+    );
+    currentTrip!.arrivalTime =
+        parseTime(effectiveOrder['arrival_photo_time']) ??
+        parseTime(effectiveOrder['arrival_photo_gps_captured_at']) ??
+        (aPhoto.isNotEmpty ? currentTrip!.arrivalTime : null);
+    final aZalo = (effectiveOrder['arrival_photo_zalo_status'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.arrivalZaloStatus = aZalo.isNotEmpty ? aZalo : null;
 
-    final dPhoto = (order['delivery_slip_photo_url'] ?? '').toString().trim();
+    final dPhoto = (effectiveOrder['delivery_slip_photo_url'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.deliverySlipPhotoUrl = dPhoto.isNotEmpty ? dPhoto : null;
-    final dZalo = (order['delivery_slip_zalo_status'] ?? '').toString().trim();
+    currentTrip!.deliveryTime =
+        parseTime(effectiveOrder['delivery_slip_time']) ??
+        parseTime(effectiveOrder['delivery_slip_gps_captured_at']) ??
+        (dPhoto.isNotEmpty ? currentTrip!.deliveryTime : null);
+    final dZalo = (effectiveOrder['delivery_slip_zalo_status'] ?? '')
+        .toString()
+        .trim();
     currentTrip!.deliveryZaloStatus = dZalo.isNotEmpty ? dZalo : null;
-    if (order['has_breakdown'] == true) {
+    if (effectiveOrder['has_breakdown'] == true) {
       currentTrip!.hasBreakdown = true;
-      currentTrip!.breakdownReason = (order['breakdown_reason'] ?? '').toString();
-      currentTrip!.breakdownPhotoUrl = (order['breakdown_photo_url'] ?? '').toString();
+      currentTrip!.breakdownReason = (effectiveOrder['breakdown_reason'] ?? '')
+          .toString();
+      currentTrip!.breakdownPhotoUrl =
+          (effectiveOrder['breakdown_photo_url'] ?? '').toString();
+    }
+    if (persistSnapshot) {
+      unawaited(persistDriverOfflineSnapshot());
     }
     notifyListeners();
   }
@@ -329,6 +682,8 @@ class AppState extends ChangeNotifier {
     currentTrip = null;
     isInspectionCompleted = false;
     isApprovedByDispatcher = false;
+    isInspectionRetakeRequired = false;
+    inspectionRejectionReason = '';
     todayInspection = null;
     refreshCurrentVehicleGps();
     notifyListeners();
@@ -355,8 +710,10 @@ class AppState extends ChangeNotifier {
       flagStatus: isKmFlagged ? 'Theo doi' : 'None',
     );
     isInspectionCompleted = true;
-    // Tài xế mới chỉ gửi đủ 5 ảnh: reset cờ duyệt, chờ Điều phối bấm "Duyệt Nhận Chuyến"
+    // Tài xế mới chỉ gửi đủ 8 ảnh: reset cờ duyệt & yêu cầu chụp lại, chờ Điều phối duyệt
     isApprovedByDispatcher = false;
+    isInspectionRetakeRequired = false;
+    inspectionRejectionReason = '';
     notifyListeners();
   }
 
@@ -365,6 +722,16 @@ class AppState extends ChangeNotifier {
     final DateTime ref = now ?? DateTime.now();
     final int daysSinceSaturday = (ref.weekday - DateTime.saturday) % 7;
     return DateTime(ref.year, ref.month, ref.day - daysSinceSaturday);
+  }
+
+  /// Số ngày còn lại trong chu kỳ rà soát xe hàng tuần (tính đến Thứ Bảy kế tiếp).
+  static int daysRemainingInInspectionCycle([DateTime? now]) {
+    final DateTime ref = now ?? DateTime.now();
+    final DateTime today = DateTime(ref.year, ref.month, ref.day);
+    final DateTime nextSaturday = inspectionCycleSaturday(
+      ref,
+    ).add(const Duration(days: 7));
+    return nextSaturday.difference(today).inDays.clamp(1, 7);
   }
 
   /// Đồng bộ trạng thái duyệt của Điều phối từ server về cho chu kỳ tuần hiện tại.
@@ -377,11 +744,18 @@ class AppState extends ChangeNotifier {
       final DateTime cycleSaturday = inspectionCycleSaturday();
       final String cycleStr =
           "${cycleSaturday.year.toString().padLeft(4, '0')}-${cycleSaturday.month.toString().padLeft(2, '0')}-${cycleSaturday.day.toString().padLeft(2, '0')}";
-      final data = await AdminService.fetchInspections(
+      final data = await AdminService.fetchInspectionsOrNull(
         date: cycleStr,
         plateNumber: selectedPlate,
       );
+      if (data == null) {
+        // Mất mạng / timeout: giữ nguyên trạng thái duyệt & chuyến hàng đang lưu cục bộ
+        return;
+      }
       bool approved = false;
+      bool completedToday = false;
+      bool retakeRequired = false;
+      String rejectionReason = '';
       if (data.isNotEmpty) {
         // Chọn bản ghi kiểm tra có id lớn nhất (mới nhất) của biển số đang chọn
         Map<String, dynamic>? latest;
@@ -396,6 +770,10 @@ class AppState extends ChangeNotifier {
           }
         }
         final status = (latest?['flag_status'] ?? '').toString().trim().toLowerCase();
+        retakeRequired = status == 'rejected';
+        rejectionReason = retakeRequired
+            ? (latest?['flag_reason'] ?? '').toString().trim()
+            : '';
         approved = status == 'approved';
         // Xe đang "Tạm ngừng hoạt động" (Báo nghỉ): tài xế KHÔNG được nhận chuyến/đơn hàng
         // dù đã được Duyệt Nhận Chuyến. Chỉ mở lại khi Điều phối kích hoạt lại xe
@@ -404,8 +782,13 @@ class AppState extends ChangeNotifier {
         if (vehicleStatus == 'inactive' || vehicleStatus == 'stopped') {
           approved = false;
         }
+        if (!retakeRequired && latest != null) {
+          final photoGps = latest['photo_gps'];
+          completedToday =
+              status == 'approved' ||
+              (photoGps is List && photoGps.length >= 8);
+        }
       }
-      final bool completedToday = data.isNotEmpty;
       bool changed = false;
       if (isInspectionCompleted != completedToday) {
         isInspectionCompleted = completedToday;
@@ -415,6 +798,14 @@ class AppState extends ChangeNotifier {
         isApprovedByDispatcher = approved;
         changed = true;
       }
+      if (isInspectionRetakeRequired != retakeRequired) {
+        isInspectionRetakeRequired = retakeRequired;
+        changed = true;
+      }
+      if (inspectionRejectionReason != rejectionReason) {
+        inspectionRejectionReason = rejectionReason;
+        changed = true;
+      }
       if (!approved && currentTrip != null) {
         currentTrip = null;
         changed = true;
@@ -422,6 +813,7 @@ class AppState extends ChangeNotifier {
       if (changed) {
         notifyListeners();
       }
+      unawaited(persistDriverOfflineSnapshot());
     } catch (_) {
       // Lỗi mạng: giữ nguyên trạng thái hiện tại, không tự ý kích hoạt
     }

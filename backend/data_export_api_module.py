@@ -1585,6 +1585,7 @@ def register_data_export_routes(
                 fr.ai_liters_filled AS liters_ocr,
                 fr.before_taplo_photo_url,
                 fr.after_taplo_photo_url,
+                fr.fuel_tank_photo_url,
                 fr.fuel_receipt_photo_url,
                 fr.request_gps_lat AS gps_lat,
                 fr.request_gps_lng AS gps_lng,
@@ -1615,6 +1616,7 @@ def register_data_export_routes(
                 cd.liters_ocr,
                 cd.img_meter AS before_taplo_photo_url,
                 NULL::text AS after_taplo_photo_url,
+                NULL::text AS fuel_tank_photo_url,
                 cd.img_receipt AS fuel_receipt_photo_url,
                 cd.gps_lat,
                 cd.gps_lng,
@@ -1681,6 +1683,7 @@ def register_data_export_routes(
         ("anomaly_flag", "Cờ bất thường"),
         ("before_taplo_photo_url", "Ảnh Taplo trước đổ"),
         ("after_taplo_photo_url", "Ảnh Taplo sau đổ"),
+        ("fuel_tank_photo_url", "Ảnh Miệng bình dầu đầy"),
         ("fuel_receipt_photo_url", "Ảnh Phiếu dầu"),
     ]
 

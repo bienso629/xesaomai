@@ -9845,6 +9845,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final String afterTaploUrl = _resolveFullImageUrl(
       (req['after_taplo_photo_url'] ?? '').toString(),
     );
+    final String fuelTankUrl = _resolveFullImageUrl(
+      (req['fuel_tank_photo_url'] ?? '').toString(),
+    );
     final String receiptUrl = _resolveFullImageUrl(
       (req['fuel_receipt_photo_url'] ?? '').toString(),
     );
@@ -9914,10 +9917,22 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                         afterTaploUrl,
                       ),
                     ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: _buildFuelPhotoBox(
+                        "3. Ảnh Miệng bình dầu đầy (Sau khi đổ)",
+                        fuelTankUrl,
+                      ),
+                    ),
                     const SizedBox(width: 10),
                     Expanded(
                       child: _buildFuelPhotoBox(
-                        "3. Ảnh Phiếu nhận dầu (Nghiệm thu)",
+                        "4. Ảnh Phiếu dầu (Nghiệm thu)",
                         receiptUrl,
                       ),
                     ),
@@ -16398,6 +16413,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         (initialPrefill?['sender_name'] ?? '').toString().trim();
     final String initSentAt =
         (initialPrefill?['message_sent_at_vn'] ?? '').toString().trim();
+    bool isSubmittingOrder = false;
+    String? formErrorMessage;
 
     if (initialPrefill != null) {
       final initCustCode =
@@ -16530,75 +16547,111 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       // Huy/Luu (noi co dat co dialogClosed) - tranh timer bắn vào dialog đóng.
       context: context,
       builder: (dialogCtx) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
-          title: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: Colors.blue.shade50,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: const Icon(
-                  Icons.add_shopping_cart,
-                  size: 20,
-                  color: Colors.blue,
-                ),
+        builder: (context, setDialogState) {
+          final screenSize = MediaQuery.sizeOf(dialogCtx);
+          final double dialogWidth = screenSize.width >= 960
+              ? (screenSize.width * 0.72).clamp(760.0, 920.0)
+              : (screenSize.width - 32).clamp(320.0, 760.0);
+          final double maxDialogHeight =
+              (screenSize.height - 48).clamp(360.0, 860.0);
+          final dialogConstraints = BoxConstraints(
+            minWidth: dialogWidth,
+            maxWidth: dialogWidth,
+            maxHeight: maxDialogHeight,
+          );
+          final baseTheme = Theme.of(dialogCtx);
+
+          // Ghi đè DialogTheme mặc định (maxWidth: 480 trong main.dart) để form tạo đơn rộng rãi trên Desktop
+          return Theme(
+            data: baseTheme.copyWith(
+              dialogTheme: baseTheme.dialogTheme.copyWith(
+                constraints: dialogConstraints,
               ),
-              const SizedBox(width: 10),
-              const Text(
-                "Tạo đơn hàng vận tải mới",
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            child: AlertDialog(
+              key: const ValueKey('create_order_dialog'),
+              constraints: dialogConstraints,
+              insetPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 20,
               ),
-            ],
-          ),
-          content: SizedBox(
-            width: 520,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+              title: Row(
                 children: [
-                  if (initialPrefill != null && initZaloText.isNotEmpty) ...[
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      margin: const EdgeInsets.only(bottom: 14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFEAF3FF),
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(
-                          color: const Color(0xFF0068FF).withValues(alpha: 0.35),
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            "Yêu cầu từ nhóm Zalo: ${initGroupName.isNotEmpty ? initGroupName : initGroupId}"
-                            "${initSender.isNotEmpty ? ' · $initSender' : ''}"
-                            "${initSentAt.isNotEmpty ? ' ($initSentAt)' : ''}",
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF0047B3),
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            initZaloText,
-                            maxLines: 4,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: Colors.black87,
-                              height: 1.35,
-                            ),
-                          ),
-                        ],
+                  Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.shade50,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Icon(
+                      Icons.add_shopping_cart,
+                      size: 20,
+                      color: Colors.blue,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text(
+                      "Tạo đơn hàng vận tải mới",
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
                       ),
                     ),
-                  ],
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: math.max(280.0, dialogWidth - 48),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (initialPrefill != null &&
+                          initZaloText.isNotEmpty) ...[
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          margin: const EdgeInsets.only(bottom: 14),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEAF3FF),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: const Color(0xFF0068FF)
+                                  .withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                "Yêu cầu từ nhóm Zalo: ${initGroupName.isNotEmpty ? initGroupName : initGroupId}"
+                                "${initSender.isNotEmpty ? ' · $initSender' : ''}"
+                                "${initSentAt.isNotEmpty ? ' ($initSentAt)' : ''}",
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                  color: Color(0xFF0047B3),
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                initZaloText,
+                                maxLines: 6,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Colors.black87,
+                                  height: 1.35,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                   // Mã đơn hàng: Quản lý / Điều phối tự nhập khi tạo đơn
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -16606,6 +16659,12 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                       _buildFormLabel("Mã đơn hàng *"),
                       TextField(
                         controller: orderCodeCtrl,
+                        enabled: !isSubmittingOrder,
+                        onChanged: (_) {
+                          if (!dialogClosed && formErrorMessage != null) {
+                            setDialogState(() => formErrorMessage = null);
+                          }
+                        },
                         decoration: const InputDecoration(
                           isDense: true,
                           prefixIcon: Icon(
@@ -16620,6 +16679,40 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                       ),
                     ],
                   ),
+                  if (formErrorMessage != null &&
+                      formErrorMessage!.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.red.shade300),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.error_outline,
+                            size: 16,
+                            color: Colors.red.shade700,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              formErrorMessage!,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.red.shade900,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   // Mã nhà máy: ẩn khỏi form (giá trị mặc định vẫn được gửi kèm)
                   Offstage(
                     offstage: true,
@@ -16686,7 +16779,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                   pickupLat: lat,
                                   pickupLng: lng,
                                 );
-                            if (prioritizedCandidateVehicles.isNotEmpty) {
+                            if (transportType == 'INTERNAL' &&
+                                prioritizedCandidateVehicles.isNotEmpty) {
                               vehicleCtrl.text =
                                   prioritizedCandidateVehicles[0]['plate']
                                           ?.toString() ??
@@ -16963,13 +17057,15 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                               pickupLat: lat,
                               pickupLng: lng,
                             );
-                        if (prioritizedCandidateVehicles.isNotEmpty) {
-                          vehicleCtrl.text =
-                              prioritizedCandidateVehicles[0]['plate']
-                                      ?.toString() ??
-                                  '';
-                        } else {
-                          vehicleCtrl.text = '';
+                        if (transportType == 'INTERNAL') {
+                          if (prioritizedCandidateVehicles.isNotEmpty) {
+                            vehicleCtrl.text =
+                                prioritizedCandidateVehicles[0]['plate']
+                                        ?.toString() ??
+                                    '';
+                          } else {
+                            vehicleCtrl.text = '';
+                          }
                         }
                         if (!dialogClosed) setDialogState(() {});
                       }
@@ -17001,7 +17097,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                         final firstPlate = newList.isNotEmpty
                             ? newList[0]['plate']?.toString()
                             : null;
-                        if (firstPlate != null &&
+                        if (transportType == 'INTERNAL' &&
+                            firstPlate != null &&
                             vehicleCtrl.text.trim() != firstPlate &&
                             (prioritizedCandidateVehicles.isEmpty ||
                                 prioritizedCandidateVehicles[0]['distance_km'] ==
@@ -17182,147 +17279,206 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () {
-                dialogClosed = true;
-                FocusManager.instance.primaryFocus?.unfocus();
-                Navigator.of(dialogCtx).pop();
-                if (!resultCompleter.isCompleted) {
-                  resultCompleter.complete(null);
-                }
-              },
+              onPressed: isSubmittingOrder
+                  ? null
+                  : () {
+                      dialogClosed = true;
+                      FocusManager.instance.primaryFocus?.unfocus();
+                      Navigator.of(dialogCtx).pop();
+                      if (!resultCompleter.isCompleted) {
+                        resultCompleter.complete(null);
+                      }
+                    },
               child: const Text("Hủy"),
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.blue.shade800,
                 foregroundColor: Colors.white,
+                disabledBackgroundColor:
+                    Colors.blue.shade700.withValues(alpha: 0.72),
+                disabledForegroundColor: Colors.white,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(4),
                 ),
-                minimumSize: const Size(100, 36),
+                minimumSize: const Size(116, 36),
               ),
-              onPressed: () async {
-                final code = orderCodeCtrl.text.trim();
-                final factory = factoryCodeCtrl.text.trim();
-                final pickup = pickupAddrCtrl.text.trim();
-                final delivery = deliveryAddrCtrl.text.trim();
-                final weight =
-                    double.tryParse(cargoWeightCtrl.text.trim()) ?? 0.0;
+              onPressed: isSubmittingOrder
+                  ? null
+                  : () async {
+                      final code = orderCodeCtrl.text.trim();
+                      final factory = factoryCodeCtrl.text.trim();
+                      final pickup = pickupAddrCtrl.text.trim();
+                      final delivery = deliveryAddrCtrl.text.trim();
+                      final weight =
+                          double.tryParse(cargoWeightCtrl.text.trim()) ?? 0.0;
 
-                if (code.isEmpty ||
-                    factory.isEmpty ||
-                    pickup.isEmpty ||
-                    delivery.isEmpty) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text("Vui lòng điền đầy đủ thông tin bắt buộc"),
-                    ),
-                  );
-                  return;
-                }
-                if (selectedProductId == null) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text("Vui lòng chọn loại sản phẩm"),
-                    ),
-                  );
-                  return;
-                }
-                final vehiclePlate = vehicleCtrl.text.trim();
-                if (vehiclePlate.isEmpty) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text("Vui lòng chọn xe vận chuyển")),
-                  );
-                  return;
-                }
-                // Xe có trong Đội xe thì phải được gán tài xế phụ trách;
-                // xe nhập tự do (chưa có trong Đội xe) thì bỏ qua kiểm tra này.
-                final pickedVehicle = _vehicleByPlate(vehiclePlate);
-                if (pickedVehicle != null &&
-                    pickedVehicle['default_driver_id'] == null) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        "Xe $vehiclePlate chưa được gán tài xế phụ trách. Vào Đội xe & Tài xế để gán trước.",
-                      ),
-                    ),
-                  );
-                  return;
-                }
+                      if (code.isEmpty) {
+                        if (!dialogClosed) {
+                          setDialogState(
+                            () => formErrorMessage =
+                                "Vui lòng nhập mã đơn hàng.",
+                          );
+                        }
+                        return;
+                      }
+                      if (code.length > 50) {
+                        if (!dialogClosed) {
+                          setDialogState(
+                            () => formErrorMessage =
+                                "Mã đơn hàng không được vượt quá 50 ký tự.",
+                          );
+                        }
+                        return;
+                      }
+                      if (factory.isEmpty ||
+                          pickup.isEmpty ||
+                          delivery.isEmpty) {
+                        if (!dialogClosed) {
+                          setDialogState(
+                            () => formErrorMessage =
+                                "Vui lòng điền đầy đủ Nơi nhận hàng và Điểm giao hàng.",
+                          );
+                        }
+                        return;
+                      }
+                      if (selectedProductId == null) {
+                        if (!dialogClosed) {
+                          setDialogState(
+                            () => formErrorMessage =
+                                "Vui lòng chọn loại hàng hóa.",
+                          );
+                        }
+                        return;
+                      }
+                      final vehiclePlate = vehicleCtrl.text.trim();
+                      if (vehiclePlate.isEmpty) {
+                        if (!dialogClosed) {
+                          setDialogState(
+                            () => formErrorMessage =
+                                "Vui lòng chọn xe vận chuyển.",
+                          );
+                        }
+                        return;
+                      }
+                      // Xe có trong Đội xe thì phải được gán tài xế phụ trách;
+                      // xe nhập tự do (chưa có trong Đội xe) thì bỏ qua kiểm tra này.
+                      final pickedVehicle = _vehicleByPlate(vehiclePlate);
+                      if (pickedVehicle != null &&
+                          pickedVehicle['default_driver_id'] == null) {
+                        if (!dialogClosed) {
+                          setDialogState(
+                            () => formErrorMessage =
+                                "Xe $vehiclePlate chưa được gán tài xế phụ trách. Vào Đội xe & Tài xế để gán trước.",
+                          );
+                        }
+                        return;
+                      }
 
-                final pickupPt = _resolvePointCoords(
-                  pickupAddrCtrl.text,
-                  pickupCatalog,
-                  pickupOrig,
-                );
-                final deliveryPt = _resolvePointCoords(
-                  deliveryAddrCtrl.text,
-                  deliveryCatalog,
-                  deliveryOrig,
-                );
+                      final pickupPt = _resolvePointCoords(
+                        pickupAddrCtrl.text,
+                        pickupCatalog,
+                        pickupOrig,
+                      );
+                      final deliveryPt = _resolvePointCoords(
+                        deliveryAddrCtrl.text,
+                        deliveryCatalog,
+                        deliveryOrig,
+                      );
 
-                // Go focus de overlay goi y Autocomplete duoc go dung thu tu
-                // truoc khi dong dialog (tranh loi assertion _dependents.isEmpty).
-                FocusManager.instance.primaryFocus?.unfocus();
-                await WidgetsBinding.instance.endOfFrame;
-                dialogClosed = true;
-                if (!dialogCtx.mounted) return;
-                Navigator.of(dialogCtx).pop();
-                setState(() => _isLoading = true);
+                      if (!dialogClosed) {
+                        setDialogState(() {
+                          isSubmittingOrder = true;
+                          formErrorMessage = null;
+                        });
+                      }
 
-                final payload = <String, dynamic>{
-                  "order_code": code,
-                  "customer_code": customerCodeCtrl.text.trim(),
-                  "factory_code": factory,
-                  "product_id": selectedProductId,
-                  "product_detail": productDetailCtrl.text.trim(),
-                  "transport_type": transportType,
-                  "carrier_name": transportType == "RENTAL"
-                      ? carrierNameCtrl.text.trim()
-                      : "",
-                  "pickup_address": pickup,
-                  "pickup_lat": pickupPt.lat,
-                  "pickup_lng": pickupPt.lng,
-                  "pickup_radius_m": pickupPt.radius,
-                  "delivery_address": delivery,
-                  "delivery_lat": deliveryPt.lat,
-                  "delivery_lng": deliveryPt.lng,
-                  "delivery_radius_m": deliveryPt.radius,
-                  "assigned_vehicle_plate": vehiclePlate,
-                  "cargo_weight_tons": weight,
-                  if (initGroupId.isNotEmpty) "customer_group_id": initGroupId,
-                  if (zaloReqId != null) "zalo_order_request_id": zaloReqId,
-                };
+                      final payload = <String, dynamic>{
+                        "order_code": code,
+                        "customer_code": customerCodeCtrl.text.trim(),
+                        "factory_code": factory,
+                        "product_id": selectedProductId,
+                        "product_detail": productDetailCtrl.text.trim(),
+                        "transport_type": transportType,
+                        "carrier_name": transportType == "RENTAL"
+                            ? carrierNameCtrl.text.trim()
+                            : "",
+                        "pickup_address": pickup,
+                        "pickup_lat": pickupPt.lat,
+                        "pickup_lng": pickupPt.lng,
+                        "pickup_radius_m": pickupPt.radius,
+                        "delivery_address": delivery,
+                        "delivery_lat": deliveryPt.lat,
+                        "delivery_lng": deliveryPt.lng,
+                        "delivery_radius_m": deliveryPt.radius,
+                        "assigned_vehicle_plate": vehiclePlate,
+                        "cargo_weight_tons": weight,
+                        if (initGroupId.isNotEmpty)
+                          "customer_group_id": initGroupId,
+                        "zalo_order_request_id": ?zaloReqId,
+                      };
 
-                final res = await AdminService.createOrder(payload);
-                await _loadAllManagementData();
+                      final res = await AdminService.createOrder(payload);
+                      if (res['success'] != true || res['data'] is! Map) {
+                        if (!dialogClosed && dialogCtx.mounted) {
+                          setDialogState(() {
+                            isSubmittingOrder = false;
+                            formErrorMessage =
+                                (res['message'] ?? "Lỗi tạo đơn hàng")
+                                    .toString();
+                          });
+                        }
+                        return;
+                      }
 
-                if (!resultCompleter.isCompleted) {
-                  resultCompleter.complete(
-                    (res['success'] == true && res['data'] is Map)
-                        ? Map<String, dynamic>.from(res['data'] as Map)
-                        : null,
-                  );
-                }
+                      // Gỡ focus trước khi đóng dialog để tránh assertion overlay Autocomplete
+                      FocusManager.instance.primaryFocus?.unfocus();
+                      await WidgetsBinding.instance.endOfFrame;
+                      dialogClosed = true;
+                      if (dialogCtx.mounted) {
+                        Navigator.of(dialogCtx).pop();
+                      }
+                      if (mounted) {
+                        setState(() => _isLoading = true);
+                      }
+                      await _loadAllManagementData();
 
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    backgroundColor: res['success'] == true
-                        ? Colors.green
-                        : Colors.red,
-                    content: Text(
-                      res['success'] == true
-                          ? "Tạo đơn hàng thành công!"
-                          : "Lỗi: ${res['message']}",
-                    ),
-                  ),
-                );
-              },
-              child: const Text("Tạo đơn hàng"),
+                      if (!resultCompleter.isCompleted) {
+                        resultCompleter.complete(
+                          Map<String, dynamic>.from(res['data'] as Map),
+                        );
+                      }
+
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(this.context).showSnackBar(
+                        const SnackBar(
+                          backgroundColor: Colors.green,
+                          content: Text("Tạo đơn hàng thành công!"),
+                        ),
+                      );
+                    },
+              child: isSubmittingOrder
+                  ? const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        ),
+                        SizedBox(width: 8),
+                        Text("Đang tạo..."),
+                      ],
+                    )
+                  : const Text("Tạo đơn hàng"),
             ),
           ],
-        ),
+            ),
+          );
+        },
       ),
     ).then((_) {
       _custPointsDebounce?.cancel();
@@ -21123,7 +21279,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
               ),
               const SizedBox(height: 10),
               Text(
-                "5 ảnh chụp chưa đạt yêu cầu",
+                "8 ảnh chụp chưa đạt yêu cầu",
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 14.5,
@@ -21169,6 +21325,51 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildEightInspectionPhotosGrid(Map<String, dynamic> record, {required bool isDesktop}) {
+    final rawList = record['photo_gps'];
+    List<dynamic> photoList = [];
+    if (rawList is List) {
+      photoList = rawList;
+    }
+    
+    // 8 góc chụp chuẩn theo thứ tự quy trình
+    final stepConfigs = [
+      {'title': '1. Đầu xe', 'icon': Icons.directions_car_outlined, 'fallbackKey': 'img_front_underbody'},
+      {'title': '2. Lốp & Hông phải', 'icon': Icons.tire_repair_outlined, 'fallbackKey': 'img_right_side'},
+      {'title': '3. Bình dầu & ắc-quy', 'icon': Icons.local_gas_station_outlined, 'fallbackKey': null},
+      {'title': '4. Hông phải Rơ-mooc', 'icon': Icons.view_column_outlined, 'fallbackKey': null},
+      {'title': '5. Đuôi Mooc', 'icon': Icons.rv_hookup_outlined, 'fallbackKey': 'img_rear_underbody'},
+      {'title': '6. Hông trái Rơ-mooc', 'icon': Icons.compare_arrows_outlined, 'fallbackKey': 'img_left_side'},
+      {'title': '7. Mâm xoay & chân chống', 'icon': Icons.settings_input_component_outlined, 'fallbackKey': null},
+      {'title': '8. Táp-lô (ODO)', 'icon': Icons.speed_outlined, 'fallbackKey': 'img_dashboard'},
+    ];
+
+    return GridView.builder(
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: isDesktop ? 4 : 2,
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 10,
+        childAspectRatio: 1.25,
+      ),
+      itemCount: 8,
+      itemBuilder: (ctx, idx) {
+        final cfg = stepConfigs[idx];
+        String? url;
+        if (photoList.length > idx && photoList[idx] is Map) {
+          final p = photoList[idx] as Map;
+          url = (p['url'] ?? p['image_url'] ?? '').toString();
+        }
+        if ((url == null || url.isEmpty) && cfg['fallbackKey'] != null) {
+          final fb = record[cfg['fallbackKey']];
+          if (fb != null && fb.toString().isNotEmpty) {
+            url = fb.toString();
+          }
+        }
+        return _buildPhotoThumbnail(cfg['title'] as String, url, cfg['icon'] as IconData);
+      },
     );
   }
 
@@ -22132,7 +22333,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                           child: _selectedRecord == null
                               ? Center(
                                   child: Text(
-                                    "Chọn một lượt kiểm tra xe từ danh sách bên trái để soi chi tiết 5 ảnh",
+                                    "Chọn một lượt kiểm tra xe từ danh sách bên trái để soi chi tiết 8 ảnh",
                                     style: TextStyle(
                                       fontSize: 13,
                                       color: Colors.grey.shade600,
@@ -22235,7 +22436,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                                 ),
                                                 label: Text(
                                                   _showTimeSlider
-                                                      ? "Về lưới 5 ảnh"
+                                                      ? "Về lưới 8 ảnh"
                                                       : "Xem tiến lùi",
                                                   style: TextStyle(
                                                     fontSize: 11.5,
@@ -22251,7 +22452,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                     ),
                                     const SizedBox(height: 12),
 
-                                    // Lưới 5 ảnh hoặc trình chiếu Tiến Lùi theo thời gian (ẩn 5 ảnh khi bị Yêu cầu chụp lại)
+                                    // Lưới 8 ảnh hoặc trình chiếu Tiến Lùi theo thời gian (ẩn 8 ảnh khi bị Yêu cầu chụp lại)
                                     Expanded(
                                       child: _showTimeSlider
                                           ? _buildTimeSliderViewer(isDesktop)
@@ -22259,42 +22460,9 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                               ? _buildRejectedHiddenPhotosNotice(
                                                   _selectedRecord!,
                                                 )
-                                              : GridView.count(
-                                                  crossAxisCount:
-                                                      isDesktop ? 3 : 2,
-                                                  crossAxisSpacing: 10,
-                                                  mainAxisSpacing: 10,
-                                                  childAspectRatio: 1.25,
-                                                  children: [
-                                                    _buildPhotoThumbnail(
-                                                      "1. Gầm trước xe",
-                                                      _selectedRecord!['img_front_underbody'],
-                                                      Icons.front_hand_outlined,
-                                                    ),
-                                                    _buildPhotoThumbnail(
-                                                      "2. Bầu vi sai & Gầm sau",
-                                                      _selectedRecord!['img_rear_underbody'],
-                                                      Icons
-                                                          .settings_suggest_outlined,
-                                                    ),
-                                                    _buildPhotoThumbnail(
-                                                      "3. Hông trái xe",
-                                                      _selectedRecord!['img_left_side'],
-                                                      Icons
-                                                          .compare_arrows_outlined,
-                                                    ),
-                                                    _buildPhotoThumbnail(
-                                                      "4. Hông phải xe",
-                                                      _selectedRecord!['img_right_side'],
-                                                      Icons
-                                                          .swap_horiz_outlined,
-                                                    ),
-                                                    _buildPhotoThumbnail(
-                                                      "5. Táp-lô & Đồng hồ ODO",
-                                                      _selectedRecord!['img_dashboard'],
-                                                      Icons.speed_outlined,
-                                                    ),
-                                                  ],
+                                              : _buildEightInspectionPhotosGrid(
+                                                  _selectedRecord!,
+                                                  isDesktop: isDesktop,
                                                 )),
                                     ),
                                     const SizedBox(height: 12),

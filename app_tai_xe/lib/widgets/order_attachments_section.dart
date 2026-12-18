@@ -51,7 +51,10 @@ class OrderAttachmentsSection extends StatelessWidget {
     final s = rawUrl.trim();
     if (s.isEmpty) return;
     final bool isLocalFile =
-        s.startsWith('/') && !s.startsWith('/uploads/') && File(s).existsSync();
+        !s.startsWith('http://') &&
+        !s.startsWith('https://') &&
+        !s.startsWith('/uploads/') &&
+        File(s).existsSync();
     final fullUrl = isLocalFile ? s : resolvePhotoUrl(s);
 
     final bool hasGps = gpsLat != null &&
@@ -404,57 +407,80 @@ class OrderAttachmentsSection extends StatelessWidget {
     // Quan ly / Dieu phoi / Admin chi xem hinh chup cua cac bo phan, khong hien nut bat phai chup
     final allowCapture = !readOnly && !isAdminOrManager;
     final isDriver = allowCapture && roles.contains('driver');
+    final bool isDriverOrderLocked =
+        isDriver &&
+        (!state.isApprovedByDispatcher || state.isVehicleLockedByBreakdown());
+    final bool canDriverCaptureDelivery = isDriver && !isDriverOrderLocked;
     final isMechanic = allowCapture && roles.contains('mechanic');
+    final effectiveOrder = state.applyOfflineOverlayToOrder(order);
     final showGeo = readOnly || isAdminOrManager;
-    Widget? geo(String ptype) => showGeo ? _buildGeoCheck(order, ptype) : null;
-    String? geoSummary(String ptype) => _geoLabel(order, ptype);
+    Widget? geo(String ptype) =>
+        showGeo ? _buildGeoCheck(effectiveOrder, ptype) : null;
+    String? geoSummary(String ptype) => _geoLabel(effectiveOrder, ptype);
 
-    final int? orderId = order['id'] is int
-        ? order['id'] as int
-        : int.tryParse((order['id'] ?? '').toString());
-    final orderCode = (order['order_code'] ?? '').toString();
+    final int? orderId = effectiveOrder['id'] is int
+        ? effectiveOrder['id'] as int
+        : int.tryParse((effectiveOrder['id'] ?? '').toString());
+    final orderCode = (effectiveOrder['order_code'] ?? '').toString();
     final plate =
-        (order['assigned_vehicle_plate'] ?? order['vehicle_plate'] ?? '')
+        (effectiveOrder['assigned_vehicle_plate'] ??
+                effectiveOrder['vehicle_plate'] ??
+                '')
             .toString();
 
     final factoryInPhoto =
-        (order['pump_slip_before_photo_url'] ?? '').toString().trim();
-    final factoryInTime = _fmtTime(order['pump_slip_before_time']);
-    final factoryInOdo = _fmtOdo(order['pump_slip_before_odo_km']);
+        (effectiveOrder['pump_slip_before_photo_url'] ?? '').toString().trim();
+    final factoryInPending =
+        effectiveOrder['pump_slip_before_offline_pending'] == true;
+    final factoryInTime = _fmtTime(effectiveOrder['pump_slip_before_time']);
+    final factoryInOdo = _fmtOdo(effectiveOrder['pump_slip_before_odo_km']);
     final factoryInNote =
-        (order['pump_slip_before_note'] ?? '').toString().trim();
-    final factoryInLat = _asDouble(order['pump_slip_before_gps_lat']);
-    final factoryInLng = _asDouble(order['pump_slip_before_gps_lng']);
-    final factoryInAcc = _asDouble(order['pump_slip_before_gps_accuracy']);
+        (effectiveOrder['pump_slip_before_note'] ?? '').toString().trim();
+    final factoryInLat = _asDouble(effectiveOrder['pump_slip_before_gps_lat']);
+    final factoryInLng = _asDouble(effectiveOrder['pump_slip_before_gps_lng']);
+    final factoryInAcc = _asDouble(
+      effectiveOrder['pump_slip_before_gps_accuracy'],
+    );
     final factoryInGpsAt =
-        (order['pump_slip_before_gps_captured_at'] ?? '').toString();
+        (effectiveOrder['pump_slip_before_gps_captured_at'] ?? '').toString();
 
-    final weighPhoto = (order['weigh_slip_photo_url'] ?? '').toString().trim();
-    final weighTime = _fmtTime(order['weigh_slip_time']);
-    final weighTonnage = order['weigh_slip_tonnage'];
-    final weighCode = (order['weigh_slip_code'] ?? '').toString().trim();
-    final weighLat = _asDouble(order['weigh_slip_gps_lat']);
-    final weighLng = _asDouble(order['weigh_slip_gps_lng']);
-    final weighAcc = _asDouble(order['weigh_slip_gps_accuracy']);
-    final weighGpsAt = (order['weigh_slip_gps_captured_at'] ?? '').toString();
+    final weighPhoto =
+        (effectiveOrder['weigh_slip_photo_url'] ?? '').toString().trim();
+    final weighPending = effectiveOrder['weigh_slip_offline_pending'] == true;
+    final weighTime = _fmtTime(effectiveOrder['weigh_slip_time']);
+    final weighTonnage = effectiveOrder['weigh_slip_tonnage'];
+    final weighCode = (effectiveOrder['weigh_slip_code'] ?? '').toString().trim();
+    final weighLat = _asDouble(effectiveOrder['weigh_slip_gps_lat']);
+    final weighLng = _asDouble(effectiveOrder['weigh_slip_gps_lng']);
+    final weighAcc = _asDouble(effectiveOrder['weigh_slip_gps_accuracy']);
+    final weighGpsAt = (effectiveOrder['weigh_slip_gps_captured_at'] ?? '').toString();
 
-    final arrivalPhoto = (order['arrival_photo_url'] ?? '').toString().trim();
-    final arrivalTime = _fmtTime(order['arrival_photo_time']);
-    final arrivalOdo = _fmtOdo(order['arrival_photo_odo_km']);
-    final arrivalNote = (order['arrival_photo_note'] ?? '').toString().trim();
-    final arrivalLat = _asDouble(order['arrival_photo_gps_lat']);
-    final arrivalLng = _asDouble(order['arrival_photo_gps_lng']);
-    final arrivalAcc = _asDouble(order['arrival_photo_gps_accuracy']);
-    final arrivalGpsAt = (order['arrival_photo_gps_captured_at'] ?? '').toString();
+    final arrivalPhoto =
+        (effectiveOrder['arrival_photo_url'] ?? '').toString().trim();
+    final arrivalPending =
+        effectiveOrder['arrival_photo_offline_pending'] == true;
+    final arrivalTime = _fmtTime(effectiveOrder['arrival_photo_time']);
+    final arrivalOdo = _fmtOdo(effectiveOrder['arrival_photo_odo_km']);
+    final arrivalNote =
+        (effectiveOrder['arrival_photo_note'] ?? '').toString().trim();
+    final arrivalLat = _asDouble(effectiveOrder['arrival_photo_gps_lat']);
+    final arrivalLng = _asDouble(effectiveOrder['arrival_photo_gps_lng']);
+    final arrivalAcc = _asDouble(effectiveOrder['arrival_photo_gps_accuracy']);
+    final arrivalGpsAt =
+        (effectiveOrder['arrival_photo_gps_captured_at'] ?? '').toString();
 
     final deliveryPhoto =
-        (order['delivery_slip_photo_url'] ?? '').toString().trim();
-    final deliveryTime = _fmtTime(order['delivery_slip_time']);
-    final deliveryNote = (order['delivery_slip_note'] ?? '').toString().trim();
-    final deliveryLat = _asDouble(order['delivery_slip_gps_lat']);
-    final deliveryLng = _asDouble(order['delivery_slip_gps_lng']);
-    final deliveryAcc = _asDouble(order['delivery_slip_gps_accuracy']);
-    final deliveryGpsAt = (order['delivery_slip_gps_captured_at'] ?? '').toString();
+        (effectiveOrder['delivery_slip_photo_url'] ?? '').toString().trim();
+    final deliveryPending =
+        effectiveOrder['delivery_slip_offline_pending'] == true;
+    final deliveryTime = _fmtTime(effectiveOrder['delivery_slip_time']);
+    final deliveryNote =
+        (effectiveOrder['delivery_slip_note'] ?? '').toString().trim();
+    final deliveryLat = _asDouble(effectiveOrder['delivery_slip_gps_lat']);
+    final deliveryLng = _asDouble(effectiveOrder['delivery_slip_gps_lng']);
+    final deliveryAcc = _asDouble(effectiveOrder['delivery_slip_gps_accuracy']);
+    final deliveryGpsAt =
+        (effectiveOrder['delivery_slip_gps_captured_at'] ?? '').toString();
 
     final hasBreakdown =
         order['has_breakdown'] == true ||
@@ -496,7 +522,7 @@ class OrderAttachmentsSection extends StatelessWidget {
         orderId: orderId,
         orderCode: orderCode,
         vehiclePlate: plate,
-        orderData: order,
+        orderData: effectiveOrder,
       );
       if (res != null && onOrderUpdated != null) {
         onOrderUpdated!(res);
@@ -516,6 +542,43 @@ class OrderAttachmentsSection extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 8),
+        if (isDriverOrderLocked) ...[
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            margin: const EdgeInsets.only(bottom: 10),
+            decoration: BoxDecoration(
+              color: Colors.red.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.red.shade200),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(
+                  Icons.lock_outline_rounded,
+                  size: 18,
+                  color: Colors.red.shade700,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    state.isVehicleLockedByBreakdown()
+                        ? 'Khóa thao tác đơn hàng: Xe đang ở trạng thái Báo hỏng.'
+                        : (state.isInspectionCompleted
+                              ? 'Khóa thao tác đơn hàng: Xe đang chờ Điều phối duyệt 8 ảnh tuần này.'
+                              : 'Khóa thao tác đơn hàng: Xe chưa hoàn tất rà soát 8 ảnh tuần này.'),
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.red.shade800,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         _buildAttachmentCard(
           context,
           icon: Icons.speed_outlined,
@@ -523,13 +586,13 @@ class OrderAttachmentsSection extends StatelessWidget {
           title: "B1. Vào nhà máy — Đồng hồ taplo",
           photoUrl: factoryInPhoto,
           statusText: factoryInPhoto.isNotEmpty
-              ? "Đã chụp${factoryInTime.isNotEmpty ? ' • $factoryInTime' : ''}"
+              ? "${factoryInPending ? 'Đã lưu offline • Chờ gửi ngầm' : 'Đã chụp'}${factoryInTime.isNotEmpty ? ' • $factoryInTime' : ''}"
               : "Chưa chụp ảnh Đồng hồ taplo vào nhà máy",
           detailText: [
             if (factoryInOdo.isNotEmpty) "ODO vào nhà máy: $factoryInOdo",
             if (factoryInNote.isNotEmpty) "Ghi chú: $factoryInNote",
           ].join(" • "),
-          canCapture: isDriver && orderId != null,
+          canCapture: canDriverCaptureDelivery && orderId != null,
           captureLabel:
               factoryInPhoto.isNotEmpty ? "Chụp lại Taplo" : "Chụp Taplo",
           geoCheck: geo('pump_slip_before'),
@@ -548,7 +611,7 @@ class OrderAttachmentsSection extends StatelessWidget {
           title: "B2. Ra nhà máy — Phiếu cân",
           photoUrl: weighPhoto,
           statusText: weighPhoto.isNotEmpty
-              ? "Đã chụp${weighTime.isNotEmpty ? ' • $weighTime' : ''}"
+              ? "${weighPending ? 'Đã lưu offline • Chờ gửi ngầm' : 'Đã chụp'}${weighTime.isNotEmpty ? ' • $weighTime' : ''}"
               : (b1Done
                     ? "Chưa có ảnh Phiếu cân"
                     : "Chờ hoàn thành B1. Vào nhà máy"),
@@ -557,7 +620,7 @@ class OrderAttachmentsSection extends StatelessWidget {
               "Khối lượng cân: $weighTonnage Tấn",
             if (weighCode.isNotEmpty) "Mã phiếu: $weighCode",
           ].join(" • "),
-          canCapture: isDriver && orderId != null && b1Done,
+          canCapture: canDriverCaptureDelivery && orderId != null && b1Done,
           captureLabel:
               weighPhoto.isNotEmpty ? "Chụp lại Phiếu cân" : "Chụp Phiếu cân",
           geoCheck: geo('weigh_slip'),
@@ -576,7 +639,7 @@ class OrderAttachmentsSection extends StatelessWidget {
           title: "B3. Đến công trình — Đồng hồ taplo",
           photoUrl: arrivalPhoto,
           statusText: arrivalPhoto.isNotEmpty
-              ? "Đã chụp${arrivalTime.isNotEmpty ? ' • $arrivalTime' : ''}"
+              ? "${arrivalPending ? 'Đã lưu offline • Chờ gửi ngầm' : 'Đã chụp'}${arrivalTime.isNotEmpty ? ' • $arrivalTime' : ''}"
               : (b2Done
                     ? "Chưa chụp ảnh Đồng hồ taplo đến công trình"
                     : "Chờ hoàn thành B2. Ra nhà máy"),
@@ -584,7 +647,8 @@ class OrderAttachmentsSection extends StatelessWidget {
             if (arrivalOdo.isNotEmpty) "ODO đến công trình: $arrivalOdo",
             if (arrivalNote.isNotEmpty) "Ghi chú: $arrivalNote",
           ].join(" • "),
-          canCapture: isDriver && orderId != null && b1Done && b2Done,
+          canCapture:
+              canDriverCaptureDelivery && orderId != null && b1Done && b2Done,
           captureLabel:
               arrivalPhoto.isNotEmpty ? "Chụp lại Taplo" : "Chụp Taplo",
           geoCheck: geo('arrival_photo'),
@@ -603,12 +667,17 @@ class OrderAttachmentsSection extends StatelessWidget {
           title: "B4. Giao hàng xong — Biên bản giao hàng",
           photoUrl: deliveryPhoto,
           statusText: deliveryPhoto.isNotEmpty
-              ? "Đã chụp${deliveryTime.isNotEmpty ? ' • $deliveryTime' : ''}"
+              ? "${deliveryPending ? 'Đã lưu offline • Chờ gửi ngầm' : 'Đã chụp'}${deliveryTime.isNotEmpty ? ' • $deliveryTime' : ''}"
               : (b3Done
                     ? "Chưa có ảnh Biên bản giao hàng"
                     : "Chờ hoàn thành B3. Đến công trình"),
           detailText: deliveryNote.isNotEmpty ? "Ghi chú: $deliveryNote" : null,
-          canCapture: isDriver && orderId != null && b1Done && b2Done && b3Done,
+          canCapture:
+              canDriverCaptureDelivery &&
+              orderId != null &&
+              b1Done &&
+              b2Done &&
+              b3Done,
           captureLabel: deliveryPhoto.isNotEmpty
               ? "Chụp lại Biên bản giao"
               : "Chụp Biên bản giao",
@@ -817,7 +886,8 @@ class OrderAttachmentsSection extends StatelessWidget {
     final hasPhoto = photoUrl.trim().isNotEmpty;
     final bool isLocal =
         hasPhoto &&
-        photoUrl.startsWith('/') &&
+        !photoUrl.startsWith('http://') &&
+        !photoUrl.startsWith('https://') &&
         !photoUrl.startsWith('/uploads/') &&
         File(photoUrl).existsSync();
     final resolvedUrl = hasPhoto

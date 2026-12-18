@@ -1,3 +1,4 @@
+import '../screens/notifications_screen.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,7 +10,8 @@ import '../services/admin_service.dart';
 import '../models/breakdown_model.dart';
 
 class RealtimeHeaderNotificationBell extends StatefulWidget {
-  const RealtimeHeaderNotificationBell({super.key});
+  final bool onDarkHeader;
+  const RealtimeHeaderNotificationBell({super.key, this.onDarkHeader = false});
 
   @override
   State<RealtimeHeaderNotificationBell> createState() =>
@@ -735,11 +737,11 @@ class _RealtimeHeaderNotificationBellState
   }
 
   void _toggleSlidePanel() {
-    if (_isPanelOpen) {
-      _closeSlidePanel();
-    } else {
-      _openSlidePanel();
-    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => const NotificationsScreen(),
+      ),
+    );
   }
 
   void _openSlidePanel() {
