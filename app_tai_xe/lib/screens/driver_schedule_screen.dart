@@ -324,7 +324,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                 );
               },
               onCompleteFuel: (activeReq) async {
-                await _showCompleteFuelRequestDialog(activeReq, state);
+                return await _showCompleteFuelRequestDialog(activeReq, state);
               },
             ),
           ),
@@ -2797,64 +2797,13 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                     const SizedBox(height: 12),
                   ],
                   // Khu vực bắt buộc chụp ảnh Đồng hồ taplo
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade50,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(
-                        color: taploPhotoUrl.isNotEmpty
-                            ? Colors.green.shade400
-                            : Colors.orange.shade300,
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Expanded(
-                              child: Text(
-                                'Ảnh chụp Đồng hồ Taplo hiện tại (* Bắt buộc)',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ),
-                            if (taploPhotoUrl.isNotEmpty)
-                              Icon(
-                                Icons.check_circle,
-                                color: Colors.green.shade700,
-                                size: 18,
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        if (taploPhotoUrl.isNotEmpty) ...[
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(4),
-                            child: Container(
-                              height: 150,
-                              width: double.infinity,
-                              color: Colors.black12,
-                              child: Image.network(
-                                previewTaploUrl,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => const Center(
-                                  child: Icon(Icons.image_outlined, size: 40),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                        ],
-                        SizedBox(
-                          width: double.infinity,
-                          height: 48,
-                          child: ElevatedButton.icon(
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: double.infinity,
+                        height: 48,
+                        child: ElevatedButton.icon(
                             style: ElevatedButton.styleFrom(
                               backgroundColor: DriverColors.navy,
                               foregroundColor: Colors.white,
@@ -2889,9 +2838,26 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                                 : handleTakeTaplo,
                           ),
                         ),
+                        if (taploPhotoUrl.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(DriverRadius.card),
+                            child: Container(
+                              height: 150,
+                              width: double.infinity,
+                              color: Colors.black12,
+                              child: Image.network(
+                                previewTaploUrl,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => const Center(
+                                  child: Icon(Icons.image_outlined, size: 40),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
                     ),
-                  ),
                   if (isScanningAi ||
                       taploPhotoUrl.isNotEmpty ||
                       aiBeforeOdoKm != null) ...[
@@ -2928,18 +2894,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                       ),
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: noteCtrl,
-                    decoration: InputDecoration(
-                      labelText: 'Ghi chú (Tùy chọn)',
-                      hintText: 'VD: Xin đổ dầu chạy chuyến chiều',
-                      prefixIcon: const Icon(Icons.notes, size: 18),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                  ),
+
                   if (errorText.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     Container(
@@ -3085,12 +3040,12 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
     noteCtrl.dispose();
   }
 
-  Future<void> _showCompleteFuelRequestDialog(
+  Future<bool> _showCompleteFuelRequestDialog(
     Map<String, dynamic> activeReq,
     AppState state,
   ) async {
     final int? reqId = int.tryParse((activeReq['id'] ?? '').toString());
-    if (reqId == null) return;
+    if (reqId == null) return false;
     final String plate = (activeReq['plate_number'] ?? state.selectedPlate)
         .toString();
     final gps =
@@ -3135,14 +3090,16 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
 
     if (completed == true && mounted) {
       await _loadDriverData(silent: false);
-      if (!mounted) return;
+      if (!mounted) return true;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           backgroundColor: Colors.green.shade700,
           content: const Text('Đã nghiệm thu đổ dầu đủ 4 hình thành công!'),
         ),
       );
+      return true;
     }
+    return false;
   }
 }
 
@@ -3459,96 +3416,74 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
   Widget _buildSimplePhotoTile({
     required Key buttonKey,
     required IconData emptyIcon,
-    required String emptyLabel,
-    required String doneLabel,
     required String captureLabel,
+    required String retakeLabel,
     required String photoUrl,
     required bool isUploading,
     required VoidCallback onCapture,
   }) {
     final bool hasPhoto = photoUrl.isNotEmpty;
     final String previewUrl = widget.resolveImageUrl(photoUrl);
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: Colors.grey.shade50,
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(
-          color: hasPhoto ? Colors.green.shade400 : Colors.grey.shade300,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                hasPhoto ? Icons.check_circle : emptyIcon,
-                color: hasPhoto
-                    ? Colors.green.shade700
-                    : Colors.orange.shade800,
-                size: 20,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  hasPhoto ? doneLabel : emptyLabel,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 12.5,
-                  ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 48,
+          child: OutlinedButton.icon(
+              key: buttonKey,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: hasPhoto ? Colors.green.shade900 : DriverColors.navy,
+                backgroundColor: hasPhoto ? Colors.green.shade50 : Colors.white,
+                side: BorderSide(
+                  color: hasPhoto ? Colors.green.shade600 : DriverColors.navy,
+                  width: 1.3,
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(DriverRadius.button),
                 ),
               ),
-              const SizedBox(width: 6),
-              SizedBox(
-                height: 44,
-                child: OutlinedButton.icon(
-                  key: buttonKey,
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: DriverColors.navy,
-                    side: const BorderSide(color: DriverColors.navy, width: 1.2),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(DriverRadius.button),
+              icon: isUploading
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      hasPhoto ? Icons.check_circle : emptyIcon,
+                      size: 18,
+                      color: hasPhoto ? Colors.green.shade700 : DriverColors.navy,
                     ),
-                  ),
-                  icon: isUploading
-                      ? const SizedBox(
-                          width: 13,
-                          height: 13,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.camera_alt_outlined, size: 15),
-                  label: Text(
-                    hasPhoto ? 'Chụp lại' : captureLabel,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  onPressed: isUploading ? null : onCapture,
+              label: Text(
+                hasPhoto ? retakeLabel : captureLabel,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.bold,
+                  color: hasPhoto ? Colors.green.shade900 : DriverColors.navy,
                 ),
               ),
-            ],
+              onPressed: isUploading ? null : onCapture,
+            ),
           ),
-          if (hasPhoto && previewUrl.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: Container(
-                height: 110,
-                width: double.infinity,
-                color: Colors.black12,
-                child: Image.network(
-                  previewUrl,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => const Center(
-                    child: Icon(Icons.image_outlined, size: 32),
-                  ),
+        if (hasPhoto && previewUrl.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(DriverRadius.card),
+            child: Container(
+              height: 110,
+              width: double.infinity,
+              color: Colors.black12,
+              child: Image.network(
+                previewUrl,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => const Center(
+                  child: Icon(Icons.image_outlined, size: 32),
                 ),
               ),
             ),
-          ],
+          ),
         ],
-      ),
+      ],
     );
   }
 
@@ -3611,13 +3546,6 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                             fontWeight: FontWeight.bold,
                           ),
                         ),
-                        Text(
-                          'Taplo sau • Miệng bình đầy • Phiếu dầu',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.grey.shade600,
-                          ),
-                        ),
                       ],
                     ),
                   ),
@@ -3629,96 +3557,51 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
               ),
               const Divider(height: 20),
               // Ảnh 1: Đồng hồ taplo sau khi đổ
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade50,
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(
-                    color: (_afterTaploUrl.isNotEmpty &&
-                            effectiveAfterOdo != null &&
-                            effectiveAfterOdo > 0)
-                        ? Colors.green.shade400
-                        : Colors.grey.shade300,
-                  ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          (_afterTaploUrl.isNotEmpty &&
-                                  effectiveAfterOdo != null &&
-                                  effectiveAfterOdo > 0)
-                              ? Icons.check_circle
-                              : Icons.speed_outlined,
-                          color: (_afterTaploUrl.isNotEmpty &&
-                                  effectiveAfterOdo != null &&
-                                  effectiveAfterOdo > 0)
-                              ? Colors.green.shade700
-                              : Colors.orange.shade800,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _afterTaploUrl.isNotEmpty
-                                ? '1. Đã chụp Ảnh Đồng hồ Taplo (sau khi đổ)'
-                                : '1. Ảnh Đồng hồ Taplo sau khi đổ (* Bắt buộc)',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12.5,
-                            ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                    SizedBox(
+                      width: double.infinity,
+                      height: 48,
+                      child: OutlinedButton.icon(
+                        key: const ValueKey('fuel_capture_after_taplo_btn'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: _afterTaploUrl.isNotEmpty ? Colors.green.shade900 : DriverColors.navy,
+                          backgroundColor: _afterTaploUrl.isNotEmpty ? Colors.green.shade50 : Colors.white,
+                          side: BorderSide(
+                            color: _afterTaploUrl.isNotEmpty ? Colors.green.shade600 : DriverColors.navy,
+                            width: 1.3,
+                          ),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(DriverRadius.button),
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        SizedBox(
-                          height: 44,
-                          child: OutlinedButton.icon(
-                            key: const ValueKey('fuel_capture_after_taplo_btn'),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: DriverColors.navy,
-                              side: const BorderSide(
-                                color: DriverColors.navy,
-                                width: 1.2,
+                        icon: _isUploadingTaplo
+                            ? const SizedBox(
+                                width: 15,
+                                height: 15,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : Icon(
+                                _afterTaploUrl.isNotEmpty ? Icons.check_circle : Icons.speed_outlined,
+                                size: 18,
+                                color: _afterTaploUrl.isNotEmpty ? Colors.green.shade700 : DriverColors.navy,
                               ),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(
-                                  DriverRadius.button,
-                                ),
-                              ),
-                            ),
-                            icon: _isUploadingTaplo
-                                ? const SizedBox(
-                                    width: 13,
-                                    height: 13,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(
-                                    Icons.camera_alt_outlined,
-                                    size: 15,
-                                  ),
-                            label: Text(
-                              _afterTaploUrl.isEmpty
-                                  ? 'Chụp Taplo'
-                                  : 'Chụp lại',
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                            onPressed: (_isUploadingTaplo || _isScanningAi)
-                                ? null
-                                : () =>
-                                    _pickPhoto(_FuelCompletePhotoSlot.taplo),
+                        label: Text(
+                          _afterTaploUrl.isEmpty
+                              ? '1. Chụp Taplo sau khi đổ *'
+                              : '1. Chụp lại Taplo (Đã chụp)',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                            color: _afterTaploUrl.isNotEmpty ? Colors.green.shade900 : DriverColors.navy,
                           ),
                         ),
-                      ],
+                        onPressed: (_isUploadingTaplo || _isScanningAi)
+                            ? null
+                            : () => _pickPhoto(_FuelCompletePhotoSlot.taplo),
+                      ),
                     ),
                     if (_afterTaploUrl.isNotEmpty) ...[
                       const SizedBox(height: 8),
@@ -3772,21 +3655,19 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                         prefixIcon: const Icon(Icons.speed_outlined, size: 18),
                         suffixText: 'km',
                         border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(4),
+                          borderRadius: BorderRadius.circular(DriverRadius.input),
                         ),
                       ),
                     ),
-                  ],
-                ),
+                ],
               ),
               const SizedBox(height: 10),
               // Ảnh 2: Miệng bình dầu đầy
               _buildSimplePhotoTile(
                 buttonKey: const ValueKey('fuel_capture_tank_full_btn'),
                 emptyIcon: Icons.local_gas_station_outlined,
-                emptyLabel: '2. Ảnh Miệng bình dầu đầy (* Bắt buộc)',
-                doneLabel: '2. Đã chụp Ảnh Miệng bình dầu đầy',
-                captureLabel: 'Chụp Bình dầu',
+                captureLabel: '2. Chụp Miệng bình dầu đầy *',
+                retakeLabel: '2. Chụp lại Miệng bình (Đã chụp)',
                 photoUrl: _tankPhotoUrl,
                 isUploading: _isUploadingTank,
                 onCapture: () => _pickPhoto(_FuelCompletePhotoSlot.tankFull),
@@ -3796,9 +3677,8 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
               _buildSimplePhotoTile(
                 buttonKey: const ValueKey('fuel_capture_receipt_btn'),
                 emptyIcon: Icons.receipt_long_outlined,
-                emptyLabel: '3. Ảnh Phiếu dầu / Phiếu nhận dầu (* Bắt buộc)',
-                doneLabel: '3. Đã chụp Ảnh Phiếu dầu',
-                captureLabel: 'Chụp Phiếu dầu',
+                captureLabel: '3. Chụp Phiếu nhận dầu / Hóa đơn *',
+                retakeLabel: '3. Chụp lại Phiếu dầu (Đã chụp)',
                 photoUrl: _receiptPhotoUrl,
                 isUploading: _isUploadingReceipt,
                 onCapture: () => _pickPhoto(_FuelCompletePhotoSlot.receipt),

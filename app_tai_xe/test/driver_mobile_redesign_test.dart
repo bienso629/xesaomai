@@ -191,7 +191,7 @@ void main() {
             latestFuelRequest: null,
             onRefreshFuelData: () async => null,
             onProposeFuel: ({existingRequest}) async {},
-            onCompleteFuel: (_) async {},
+            onCompleteFuel: (_) async => true,
           ),
         ),
       );
@@ -217,7 +217,7 @@ void main() {
             latestFuelRequest: null,
             onRefreshFuelData: () async => null,
             onProposeFuel: ({existingRequest}) async {},
-            onCompleteFuel: (_) async {},
+            onCompleteFuel: (_) async => true,
           ),
         ),
       );
@@ -472,7 +472,7 @@ void main() {
             latestFuelRequest: null,
             onRefreshFuelData: () async => null,
             onProposeFuel: ({existingRequest}) async {},
-            onCompleteFuel: (_) async {},
+            onCompleteFuel: (_) async => true,
           ),
         ),
       );

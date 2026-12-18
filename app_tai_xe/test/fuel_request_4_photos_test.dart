@@ -86,15 +86,15 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.text('1. Ảnh Đồng hồ Taplo sau khi đổ (* Bắt buộc)'),
+        find.text('1. Chụp Taplo sau khi đổ *'),
         findsOneWidget,
       );
       expect(
-        find.text('2. Ảnh Miệng bình dầu đầy (* Bắt buộc)'),
+        find.text('2. Chụp Miệng bình dầu đầy *'),
         findsOneWidget,
       );
       expect(
-        find.text('3. Ảnh Phiếu dầu / Phiếu nhận dầu (* Bắt buộc)'),
+        find.text('3. Chụp Phiếu nhận dầu / Hóa đơn *'),
         findsOneWidget,
       );
 
@@ -123,7 +123,7 @@ void main() {
       await tester.ensureVisible(tankBtn);
       await tester.tap(tankBtn);
       await tester.pumpAndSettle();
-      expect(find.text('2. Đã chụp Ảnh Miệng bình dầu đầy'), findsOneWidget);
+      expect(find.text('2. Chụp lại Miệng bình (Đã chụp)'), findsOneWidget);
       expect(submitButton().onPressed, isNotNull);
 
       // Nhập số km odo và bấm Hoàn tất
