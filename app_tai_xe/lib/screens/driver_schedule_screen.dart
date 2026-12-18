@@ -2734,14 +2734,14 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'Bước 1: Đề xuất đổ dầu - Xe $plate',
+                              'Đề xuất đổ dầu',
                               style: const TextStyle(
                                 fontSize: 15.5,
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
                             Text(
-                              'Trước khi đổ dầu: chụp ảnh đồng hồ Taplo (1/4 hình)',
+                              'Chụp ảnh Taplo trước khi đổ dầu',
                               style: TextStyle(
                                 fontSize: 12,
                                 color: Colors.grey.shade600,
@@ -2969,7 +2969,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                             foregroundColor: DriverColors.navy,
                             side: const BorderSide(color: DriverColors.border, width: 1.5),
                             minimumSize: const Size(0, 48),
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(DriverRadius.button),
                             ),
@@ -2977,18 +2977,20 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                           onPressed: isSubmitting
                               ? null
                               : () => Navigator.pop(ctx),
-                          child: const Text('Hủy', style: TextStyle(fontWeight: FontWeight.w700)),
+                          child: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text('Hủy', maxLines: 1, style: TextStyle(fontWeight: FontWeight.w700)),
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
-                        flex: 2,
                         child: ElevatedButton.icon(
                           style: ElevatedButton.styleFrom(
                             backgroundColor: DriverColors.orange,
                             foregroundColor: DriverColors.textPrimary,
                             minimumSize: const Size(0, 48),
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
                             elevation: 0,
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(DriverRadius.button),
@@ -3004,13 +3006,15 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                                   ),
                                 )
                               : const Icon(Icons.send_outlined, size: 16),
-                          label: Text(
-                            isSubmitting
-                                ? 'Đang gửi...'
-                                : 'Gửi Đề xuất đổ dầu',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12.5,
+                          label: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              isSubmitting ? 'Đang gửi...' : 'Gửi đề xuất',
+                              maxLines: 1,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
                             ),
                           ),
                           onPressed: !canSubmitFuelReq
@@ -3498,12 +3502,13 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
               ),
               const SizedBox(width: 6),
               SizedBox(
-                height: 32,
+                height: 44,
                 child: OutlinedButton.icon(
                   key: buttonKey,
                   style: OutlinedButton.styleFrom(
                     foregroundColor: DriverColors.navy,
                     side: const BorderSide(color: DriverColors.navy, width: 1.2),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(DriverRadius.button),
                     ),
@@ -3600,14 +3605,14 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Bước 2: Nghiệm thu sau đổ dầu - Xe ${widget.plate}',
+                          'Chụp 3 ảnh sau khi đổ dầu',
                           style: const TextStyle(
                             fontSize: 15.5,
                             fontWeight: FontWeight.bold,
                           ),
                         ),
                         Text(
-                          'Chụp đủ 03 ảnh sau khi đổ: Đồng hồ taplo, Miệng bình dầu đầy, Phiếu dầu (tổng 4 hình cả 2 bước)',
+                          'Taplo sau • Miệng bình đầy • Phiếu dầu',
                           style: TextStyle(
                             fontSize: 12,
                             color: Colors.grey.shade600,
@@ -3670,7 +3675,7 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                         ),
                         const SizedBox(width: 6),
                         SizedBox(
-                          height: 32,
+                          height: 44,
                           child: OutlinedButton.icon(
                             key: const ValueKey('fuel_capture_after_taplo_btn'),
                             style: OutlinedButton.styleFrom(
@@ -3678,6 +3683,10 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                               side: const BorderSide(
                                 color: DriverColors.navy,
                                 width: 1.2,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
                               ),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(
@@ -3794,33 +3803,7 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                 isUploading: _isUploadingReceipt,
                 onCapture: () => _pickPhoto(_FuelCompletePhotoSlot.receipt),
               ),
-              const SizedBox(height: 12),
-              TextField(
-                key: const ValueKey('fuel_liters_input'),
-                controller: _litersCtrl,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                decoration: InputDecoration(
-                  labelText: 'Số lít dầu nhận (Tùy chọn)',
-                  prefixIcon: const Icon(Icons.local_gas_station, size: 18),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                key: const ValueKey('fuel_completion_note_input'),
-                controller: _noteCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Ghi chú nghiệm thu (Tùy chọn)',
-                  prefixIcon: const Icon(Icons.notes, size: 18),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
-              ),
+
               if (_errorText.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 Container(
@@ -3854,7 +3837,7 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                         ),
                         minimumSize: const Size(0, 48),
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
+                          horizontal: 6,
                           vertical: 12,
                         ),
                         shape: RoundedRectangleBorder(
@@ -3866,15 +3849,18 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                       onPressed: _isSubmitting
                           ? null
                           : () => _closeDialog(false),
-                      child: const Text(
-                        'Hủy',
-                        style: TextStyle(fontWeight: FontWeight.w700),
+                      child: const FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          'Hủy',
+                          maxLines: 1,
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ),
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    flex: 2,
                     child: ElevatedButton.icon(
                       key: const ValueKey('fuel_complete_submit_btn'),
                       style: ElevatedButton.styleFrom(
@@ -3882,7 +3868,7 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                         foregroundColor: Colors.white,
                         minimumSize: const Size(0, 48),
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
+                          horizontal: 6,
                           vertical: 12,
                         ),
                         elevation: 0,
@@ -3902,13 +3888,15 @@ class _CompleteFuelRequestDialogState extends State<CompleteFuelRequestDialog> {
                               ),
                             )
                           : const Icon(Icons.check_circle_outline, size: 16),
-                      label: Text(
-                        _isSubmitting
-                            ? 'Đang gửi...'
-                            : 'Hoàn tất đổ dầu & Ẩn Mã QR',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12.5,
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          _isSubmitting ? 'Đang gửi...' : 'Hoàn tất',
+                          maxLines: 1,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                          ),
                         ),
                       ),
                       onPressed: !canCompleteFuel ? null : _submit,

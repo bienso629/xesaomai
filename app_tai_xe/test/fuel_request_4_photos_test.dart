@@ -82,7 +82,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(
-        find.text('Bước 2: Nghiệm thu sau đổ dầu - Xe 50F-220.83'),
+        find.text('Chụp 3 ảnh sau khi đổ dầu'),
         findsOneWidget,
       );
       expect(
@@ -126,15 +126,7 @@ void main() {
       expect(find.text('2. Đã chụp Ảnh Miệng bình dầu đầy'), findsOneWidget);
       expect(submitButton().onPressed, isNotNull);
 
-      // Nhập thêm số lít và ghi chú rồi bấm Hoàn tất
-      await tester.enterText(
-        find.byKey(const ValueKey('fuel_liters_input')),
-        '185.5',
-      );
-      await tester.enterText(
-        find.byKey(const ValueKey('fuel_completion_note_input')),
-        'Đổ đầy bình',
-      );
+      // Nhập số km odo và bấm Hoàn tất
       await tester.pump();
 
       final submitBtnFinder = find.byKey(
@@ -155,8 +147,8 @@ void main() {
       expect(submittedPayload!['fuel_tank_photo_url'], '/uploads/tank_full.jpg');
       expect(submittedPayload!['fuel_receipt_photo_url'], '/uploads/receipt.jpg');
       expect(submittedPayload!['after_odo_km'], 124500.0);
-      expect(submittedPayload!['liters_filled'], 185.5);
-      expect(submittedPayload!['note'], 'Đổ đầy bình');
+      // liters_filled removed
+      // note removed
     },
   );
 

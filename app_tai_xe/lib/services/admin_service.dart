@@ -1400,6 +1400,38 @@ class AdminService {
   /// Tài xế gửi đủ 03 ảnh nghiệm thu sau khi đổ dầu:
   /// (1) Ảnh Đồng hồ taplo sau khi đổ, (2) Ảnh Miệng bình dầu đầy, (3) Ảnh Phiếu dầu
   /// để đóng lượt đổ (tổng 4 hình cả 2 bước) và ẩn Mã QR.
+  /// Hủy phiên đổ dầu (khi chưa đổ, cây xăng hỏng, đổi ý hoặc điều phối yêu cầu)
+  static Future<Map<String, dynamic>> cancelFuelRequest(
+    int requestId, {
+    String? reason,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/fuel-requests/$requestId/cancel'),
+            headers: await _headers(),
+            body: jsonEncode({
+              if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+            }),
+          )
+          .timeout(const Duration(seconds: 30));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200) {
+        return {'success': true, 'data': decoded};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message': detail?.toString() ?? 'Không thể hủy đề xuất đổ dầu (${res.statusCode})',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối khi hủy đề xuất: $e'};
+    }
+  }
+
   static Future<Map<String, dynamic>> completeFuelRequest(
     int requestId, {
     required String afterTaploPhotoUrl,

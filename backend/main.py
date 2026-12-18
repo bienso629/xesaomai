@@ -1217,6 +1217,10 @@ FUEL_REQUESTS_DDL = [
     )
     """,
     "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS fuel_tank_photo_url TEXT",
+    "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS qr_expires_at TIMESTAMP WITH TIME ZONE",
+    "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS cancel_reason TEXT",
+    "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP WITH TIME ZONE",
+    "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS cancelled_by_name VARCHAR(150)",
     "CREATE INDEX IF NOT EXISTS ix_fuel_requests_plate ON fuel_requests(plate_number)",
     "CREATE INDEX IF NOT EXISTS ix_fuel_requests_status ON fuel_requests(status)",
     "CREATE INDEX IF NOT EXISTS ix_fuel_requests_requested_at ON fuel_requests(requested_at DESC)",
@@ -10846,6 +10850,10 @@ class FuelRequestReview(BaseModel):
     note: Optional[str] = None
 
 
+class FuelRequestCancel(BaseModel):
+    reason: Optional[str] = None
+
+
 class FuelRequestComplete(BaseModel):
     after_taplo_photo_url: str
     fuel_tank_photo_url: str
@@ -10941,6 +10949,20 @@ def _format_fuel_request_row(row: dict, include_qr_for_manager: bool = False) ->
     return item
 
 
+def _auto_expire_stale_fuel_requests(cur):
+    try:
+        cur.execute(
+            """UPDATE fuel_requests
+               SET status = 'expired',
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE status = 'approved'
+                 AND qr_expires_at IS NOT NULL
+                 AND qr_expires_at < CURRENT_TIMESTAMP"""
+        )
+    except Exception as e:
+        pass
+
+
 def _fetch_fuel_requests(
     cur,
     request_id: Optional[int] = None,
@@ -10954,6 +10976,7 @@ def _fetch_fuel_requests(
     limit: int = 100,
     include_qr_for_manager: bool = False,
 ):
+    _auto_expire_stale_fuel_requests(cur)
     sql = """
         SELECT fr.*,
                COALESCE(gs.name, fr.gas_station_name) AS resolved_gas_station_name,
@@ -11457,6 +11480,7 @@ def review_fuel_request(
                    approved_by_name = %s,
                    approved_note = %s,
                    approved_at = CURRENT_TIMESTAMP,
+                   qr_expires_at = CURRENT_TIMESTAMP + INTERVAL '45 minutes',
                    updated_at = CURRENT_TIMESTAMP
                WHERE id = %s""",
             (
@@ -11710,7 +11734,77 @@ def complete_fuel_request(
         conn.close()
 
 
-VALID_FUEL_REQUEST_STATUSES = ("pending", "approved", "completed", "rejected")
+@app.post("/api/v1/fuel-requests/{request_id}/cancel")
+def cancel_fuel_request(
+    request_id: int,
+    body: FuelRequestCancel = None,
+    current_user: dict = Depends(get_current_user),
+):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM fuel_requests WHERE id = %s", (request_id,))
+        fr = cur.fetchone()
+        if not fr:
+            raise HTTPException(status_code=404, detail="Không tìm thấy đề xuất đổ dầu")
+        
+        cur_status = (fr.get("status") or "").strip().lower()
+        if cur_status not in ("pending", "approved"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Không thể hủy đề xuất ở trạng thái '{cur_status}'",
+            )
+        
+        user_roles = [str(r).strip().lower() for r in current_user.get("roles", [])]
+        user_id = current_user.get("id")
+        is_manager = current_user.get("username") == "admin" or any(r in ("admin", "manager", "dispatcher") for r in user_roles)
+        is_owner_driver = fr.get("driver_id") == user_id
+        
+        if not is_manager and not is_owner_driver:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền hủy đề xuất đổ dầu này")
+        
+        canceller_name = current_user.get("full_name") or current_user.get("username") or "Người dùng"
+        reason_txt = _clean((body.reason if body else None) or "Tài xế/Điều phối chủ động hủy phiên đổ dầu")
+        
+        cur.execute(
+            """UPDATE fuel_requests
+               SET status = 'cancelled',
+                   cancelled_at = CURRENT_TIMESTAMP,
+                   cancelled_by_name = %s,
+                   cancel_reason = %s,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = %s""",
+            (canceller_name, reason_txt, request_id),
+        )
+        
+        _record_activity_log(
+            cur,
+            user_id=user_id,
+            username=current_user.get("username"),
+            full_name=canceller_name,
+            role_code=user_roles[0] if user_roles else "driver",
+            action="HUY_DE_XUAT_DO_DAU",
+            action_detail=f"{canceller_name} đã hủy phiên đổ dầu #{request_id} xe {fr['plate_number']} (Lý do: {reason_txt})",
+            plate=fr["plate_number"],
+        )
+        conn.commit()
+        
+        rows = _fetch_fuel_requests(cur, request_id=request_id, limit=1, include_qr_for_manager=True)
+        result = rows[0] if rows else {"id": request_id, "status": "cancelled"}
+        _emit_event("fuel_request_cancelled", result, target_user_id=fr.get("driver_id"))
+        return result
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+VALID_FUEL_REQUEST_STATUSES = ("pending", "approved", "completed", "rejected", "expired", "cancelled")
 
 
 @app.put("/api/v1/fuel-requests/{request_id}")

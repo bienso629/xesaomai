@@ -1,3 +1,4 @@
+import 'package:url_launcher/url_launcher.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import '../theme/driver_mobile_theme.dart';
 import '../widgets/driver_mobile_components.dart';
 import 'camera_inspection_screen.dart';
 import 'driver_fuel_history_screen.dart';
+import '../services/admin_service.dart';
 
 /// Màn hình Đổ dầu chuyên biệt chuẩn phong cách ảnh 07a_do_dau_ma_qr và 07b_do_dau_bi_khoa.
 /// Giữ nguyên toàn bộ nghiệp vụ đề xuất đổ dầu, duyệt mở Mã QR 1 lần và nghiệm thu sau đổ.
@@ -247,6 +249,82 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
         );
       },
     );
+  }
+
+  Future<void> _handleCancelActiveFuelRequest(Map<String, dynamic> req) async {
+    final reqId = req['id'];
+    if (reqId == null) return;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text(
+          'Hủy phiên đổ dầu?',
+          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18, color: DriverColors.navy),
+        ),
+        content: const Text(
+          'Bạn chưa chụp 3 ảnh sau khi đổ dầu. Nếu hủy, mã QR sẽ bị vô hiệu hóa ngay và trạng thái xe sẽ trở về bình thường.',
+          style: TextStyle(fontSize: 14, color: DriverColors.textSecondary),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Đóng', style: TextStyle(color: DriverColors.textSecondary)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: DriverColors.danger,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Xác nhận hủy'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm != true || !mounted) return;
+
+    final res = await AdminService.cancelFuelRequest(
+      reqId is int ? reqId : int.tryParse(reqId.toString()) ?? 0,
+      reason: 'Tài xế chủ động hủy phiên đổ dầu trên ứng dụng',
+    );
+
+    if (!mounted) return;
+    if (res['success'] == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Đã hủy phiên đổ dầu thành công.'),
+          backgroundColor: DriverColors.navy,
+        ),
+      );
+      await _handleRefresh();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res['message']?.toString() ?? 'Không thể hủy phiên đổ dầu'),
+          backgroundColor: DriverColors.danger,
+        ),
+      );
+    }
+  }
+
+  Future<void> _callDispatcherHotline() async {
+    final uri = Uri(scheme: 'tel', path: '02838272727');
+    try {
+      if (await canLaunchUrl(uri)) {
+        await launchUrl(uri);
+        return;
+      }
+    } catch (_) {}
+    if (mounted) {
+      showDriverFeatureInProgress(
+        context,
+        'Gọi điều phối: 028.3827.2727 (hoặc liên hệ hotline ca trực)',
+      );
+    }
   }
 
   void _openFuelHistory() {
@@ -1005,8 +1083,8 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           DriverPrimaryActionButton(
-            label: 'Nghiệm thu sau đổ dầu',
-            subtitle: 'Chụp 3 ảnh: Taplo sau + Miệng bình dầu đầy + Phiếu dầu',
+            label: 'Chụp 3 ảnh sau khi đổ dầu',
+            subtitle: 'Taplo sau • Miệng bình đầy • Phiếu dầu',
             icon: Icons.task_alt_rounded,
             minHeight: 64,
             onTap: () async {
@@ -1016,10 +1094,17 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
           ),
           const SizedBox(height: 10),
           DriverSecondaryButton(
-            label: 'Xem lịch sử đổ dầu',
-            icon: Icons.history_rounded,
+            label: 'Gặp sự cố khi quét mã: gọi điều phối',
+            icon: Icons.phone_in_talk_rounded,
             minHeight: 54,
-            onTap: _openFuelHistory,
+            onTap: _callDispatcherHotline,
+          ),
+          const SizedBox(height: 10),
+          DriverSecondaryButton(
+            label: 'Hủy phiên đổ dầu (Chưa đổ)',
+            icon: Icons.cancel_outlined,
+            minHeight: 54,
+            onTap: () => _handleCancelActiveFuelRequest(_activeReq!),
           ),
         ],
       );
