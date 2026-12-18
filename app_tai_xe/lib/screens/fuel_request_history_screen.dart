@@ -405,6 +405,101 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
     }
   }
 
+  Future<void> _revokeQr(Map<String, dynamic> req) async {
+    final int? reqId = int.tryParse('${req['id'] ?? ''}');
+    if (reqId == null) return;
+    final plate = '${req['plate_number'] ?? 'N/A'}';
+    final reasonCtrl = TextEditingController(text: 'Ảnh không rõ ràng / nghi ngờ sai lệch');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        title: Text(
+          'Thu hồi Mã QR - Xe $plate (#$reqId)',
+          style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.deepOrange.shade800),
+        ),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Mã QR trên app tài xế sẽ lập tức bị đóng và thu hồi. Tài xế sẽ không thể dùng mã này để đổ dầu.',
+                style: TextStyle(fontSize: 12.5, color: Colors.black87),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: reasonCtrl,
+                maxLines: 2,
+                decoration: InputDecoration(
+                  labelText: 'Lý do thu hồi *',
+                  hintText: 'Nhập lý do thu hồi mã QR...',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Hủy'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.deepOrange.shade800,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            onPressed: () {
+              if (reasonCtrl.text.trim().isEmpty) return;
+              Navigator.pop(ctx, true);
+            },
+            child: const Text('Thu hồi Mã QR'),
+          ),
+        ],
+      ),
+    );
+    final reasonText = reasonCtrl.text.trim();
+    reasonCtrl.dispose();
+    if (ok != true) return;
+
+    final res = await AdminService.cancelFuelRequest(
+      reqId,
+      reason: reasonText.isNotEmpty ? reasonText : 'Thu hồi mã QR do nghi ngờ sai lệch',
+    );
+    if (!mounted) return;
+    if (res['success'] == true) {
+      await _loadRequests();
+      widget.onDataMutated?.call();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.deepOrange.shade800,
+          content: Text('Đã thu hồi Mã QR xe $plate (#$reqId).'),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.red.shade700,
+          content: Text('${res['message'] ?? 'Không thể thu hồi Mã QR'}'),
+        ),
+      );
+    }
+  }
+
   void _showDetail(Map<String, dynamic> initialReq) {
     Map<String, dynamic> req = Map<String, dynamic>.from(initialReq);
     bool isScanningAi = false;
@@ -584,11 +679,25 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                             '${req['approved_note'] ?? ''}'.trim(),
                           ),
                           const SizedBox(height: 4),
-                          _stepRow(
-                            '3. Nghiệm thu hoàn tất',
-                            _fmtDateTime(req['completed_at']),
-                            '${req['completion_note'] ?? ''}'.trim(),
-                          ),
+                          if (status == 'cancelled') ...[
+                            _stepRow(
+                              '3. Thu hồi / Hủy phiên${req['cancelled_by_name'] != null ? ' (${req['cancelled_by_name']})' : ''}',
+                              _fmtDateTime(req['cancelled_at']),
+                              '${req['cancel_reason'] ?? ''}'.trim(),
+                            ),
+                          ] else if (status == 'expired') ...[
+                            _stepRow(
+                              '3. Quá hạn mở QR',
+                              _fmtDateTime(req['updated_at']),
+                              'Hết hạn 45 phút, hệ thống tự động thu hồi QR.',
+                            ),
+                          ] else ...[
+                            _stepRow(
+                              '3. Nghiệm thu hoàn tất',
+                              _fmtDateTime(req['completed_at']),
+                              '${req['completion_note'] ?? ''}'.trim(),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -785,6 +894,24 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                               _review(req, approve: true);
                             },
                             child: const Text('Duyệt (OK)'),
+                          ),
+                          const SizedBox(width: 8),
+                        ] else if (status == 'approved') ...[
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.deepOrange.shade800,
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            icon: const Icon(Icons.block_rounded, size: 16),
+                            label: const Text('Thu hồi Mã QR'),
+                            onPressed: () {
+                              Navigator.pop(ctx);
+                              _revokeQr(req);
+                            },
                           ),
                           const SizedBox(width: 8),
                         ],
@@ -986,6 +1113,14 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
       label = 'Đã từ chối';
       bg = Colors.red.shade50;
       fg = Colors.red.shade800;
+    } else if (st == 'cancelled') {
+      label = 'Đã thu hồi / Hủy';
+      bg = Colors.deepOrange.shade50;
+      fg = Colors.deepOrange.shade900;
+    } else if (st == 'expired') {
+      label = 'Quá hạn QR';
+      bg = Colors.grey.shade100;
+      fg = Colors.grey.shade800;
     }
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -1548,6 +1683,21 @@ class _FuelRequestHistoryScreenState extends State<FuelRequestHistoryScreen> {
                                       ),
                                       onPressed: () => _review(it, approve: true),
                                       child: const Text('Duyệt', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                                    ),
+                                  ] else if (st == 'approved') ...[
+                                    const SizedBox(width: 6),
+                                    ElevatedButton(
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: Colors.deepOrange.shade800,
+                                        foregroundColor: Colors.white,
+                                        elevation: 0,
+                                        minimumSize: const Size(0, 32),
+                                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+                                      ),
+                                      onPressed: () => _revokeQr(it),
+                                      child: const Text('Thu hồi QR', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
                                     ),
                                   ],
                                 ],
