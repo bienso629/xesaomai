@@ -2511,533 +2511,70 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
       return;
     }
 
-    int? selectedStationId = int.tryParse(
-      (existingRequest?['gas_station_id'] ?? '').toString(),
-    );
-    if (selectedStationId == null && _gasStations.isNotEmpty) {
-      for (final gs in _gasStations) {
-        if (gs is Map && gs['qr_plates'] is List) {
-          final plates = (gs['qr_plates'] as List)
-              .map((e) => e.toString().toUpperCase())
-              .toList();
-          if (plates.contains(plate.toUpperCase())) {
-            selectedStationId = int.tryParse((gs['id'] ?? '').toString());
-            break;
-          }
-        }
-      }
-      selectedStationId ??= int.tryParse(
-        (_gasStations.first['id'] ?? '').toString(),
-      );
-    }
-
     final gps =
         state.currentGpsStatus ?? state.allFleetVehiclesStatus[state.selectedPlate];
 
-    final noteCtrl = TextEditingController(
-      text: (existingRequest?['request_note'] ?? '').toString(),
-    );
-    String taploPhotoUrl =
-        (existingRequest?['before_taplo_photo_url'] ?? '').toString();
-    final rawExistingOdo =
-        existingRequest?['before_odo_km'] ??
-        existingRequest?['ai_before_odo_km'];
-    final double? parsedExistingOdo = rawExistingOdo is num
-        ? rawExistingOdo.toDouble()
-        : double.tryParse('${rawExistingOdo ?? ''}');
-    final beforeOdoCtrl = TextEditingController(
-      text: (parsedExistingOdo != null && parsedExistingOdo > 0)
-          ? parsedExistingOdo.round().toString()
-          : '',
-    );
-    bool userEditedBeforeOdo = beforeOdoCtrl.text.trim().isNotEmpty;
-    final rawExistingAiOdo = existingRequest?['ai_before_odo_km'];
-    final double? parsedExistingAiOdo = rawExistingAiOdo is num
-        ? rawExistingAiOdo.toDouble()
-        : double.tryParse('${rawExistingAiOdo ?? ''}');
-    double? aiBeforeOdoKm =
-        (taploPhotoUrl.isNotEmpty &&
-            parsedExistingAiOdo != null &&
-            parsedExistingAiOdo > 0)
-        ? parsedExistingAiOdo
-        : null;
-    double? aiConfidence = existingRequest?['ai_confidence'] is num
-        ? (existingRequest!['ai_confidence'] as num).toDouble()
-        : null;
-    String aiRawText = '';
-    String aiSummary = (existingRequest?['ai_summary'] ?? '').toString().trim();
-    String aiAnomalyNote =
-        (existingRequest?['ai_anomaly_note'] ?? '').toString().trim();
-    String aiErrorText = '';
-    bool isUploadingPhoto = false;
-    bool isScanningAi = false;
-    bool isSubmitting = false;
-    bool autoScanTriggered = false;
-    String errorText = '';
-
-    double? parseBeforeOdoInput() {
-      final cleaned = beforeOdoCtrl.text
-          .trim()
-          .replaceAll(' ', '')
-          .replaceAll('.', '')
-          .replaceAll(',', '');
-      if (cleaned.isEmpty) return null;
-      final v = double.tryParse(cleaned);
-      return (v != null && v > 0) ? v : null;
-    }
-
-    await showDialog(
+    final bool? created = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => Theme(
         data: DriverMobileTheme.apply(Theme.of(ctx)),
-        child: StatefulBuilder(
-          builder: (ctx, setDialogState) {
-            final Size screenSize = MediaQuery.of(ctx).size;
-            final double targetWidth = math.min(580.0, screenSize.width * 0.95);
-          final previewTaploUrl = _resolveFullImageUrl(taploPhotoUrl);
-
-          Future<void> runAiBeforeTaploOcr(String urlToScan) async {
-            if (urlToScan.trim().isEmpty) return;
-            if (!ctx.mounted) return;
-            setDialogState(() {
-              isScanningAi = true;
-              aiBeforeOdoKm = null;
-              aiErrorText = '';
-              errorText = '';
-            });
-            final res = await AdminService.ocrTaploPhoto(
-              plateNumber: plate,
-              photoUrl: urlToScan,
-              contextLabel: 'đề xuất đổ dầu (trước khi đổ)',
-            );
-            if (!ctx.mounted) return;
-            if (res['success'] == true) {
-              final rawOdo = res['odo_km'];
-              final parsedOdo = rawOdo is num
-                  ? rawOdo.toDouble()
-                  : double.tryParse('${rawOdo ?? ''}');
-              final rawConf = res['confidence'];
-              final parsedConf = rawConf is num
-                  ? rawConf.toDouble()
-                  : double.tryParse('${rawConf ?? ''}');
-              final bool readable =
-                  res['readable'] == true &&
-                  parsedOdo != null &&
-                  parsedOdo > 0;
-              setDialogState(() {
-                isScanningAi = false;
-                aiBeforeOdoKm = readable ? parsedOdo : null;
-                aiConfidence = parsedConf;
-                aiRawText = '${res['raw_text'] ?? ''}'.trim();
-                aiSummary = '${res['summary'] ?? ''}'.trim();
-                aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
-                if (readable &&
-                    (!userEditedBeforeOdo ||
-                        beforeOdoCtrl.text.trim().isEmpty)) {
-                  beforeOdoCtrl.text = parsedOdo.round().toString();
-                }
-                aiErrorText = readable
-                    ? ''
-                    : 'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới hoặc chụp lại.';
-              });
-            } else {
-              setDialogState(() {
-                isScanningAi = false;
-                aiBeforeOdoKm = null;
-                aiErrorText =
-                    'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới.';
-              });
-            }
-          }
-
-          if (!autoScanTriggered &&
-              taploPhotoUrl.isNotEmpty &&
-              aiBeforeOdoKm == null) {
-            autoScanTriggered = true;
-            WidgetsBinding.instance.addPostFrameCallback(
-              (_) => runAiBeforeTaploOcr(taploPhotoUrl),
-            );
-          }
-
-          Future<void> handleTakeTaplo() async {
-            setDialogState(() {
-              isUploadingPhoto = true;
-              errorText = '';
-            });
-            final uploaded = await _captureFuelPhotoFromCamera();
-            if (!ctx.mounted) return;
-            if (uploaded != null && uploaded.isNotEmpty) {
-              setDialogState(() {
-                isUploadingPhoto = false;
-                taploPhotoUrl = uploaded;
-                aiBeforeOdoKm = null;
-                userEditedBeforeOdo = false;
-                aiRawText = '';
-                aiSummary = '';
-                aiAnomalyNote = '';
-                aiErrorText = '';
-              });
-              await runAiBeforeTaploOcr(uploaded);
-            } else {
-              setDialogState(() {
-                isUploadingPhoto = false;
-                errorText =
-                    'Chưa chụp được ảnh Đồng hồ taplo bằng Camera. Vui lòng thử lại.';
-              });
-            }
-          }
-
-          final double? effectiveBeforeOdo =
-              parseBeforeOdoInput() ?? aiBeforeOdoKm;
-          final bool canSubmitFuelReq =
-              !isSubmitting &&
-              !isUploadingPhoto &&
-              taploPhotoUrl.trim().isNotEmpty &&
-              effectiveBeforeOdo != null &&
-              effectiveBeforeOdo > 0;
-
-          return Dialog(
-            backgroundColor: DriverColors.card,
-            surfaceTintColor: DriverColors.card,
-            constraints: BoxConstraints(
-              minWidth: 310,
-              maxWidth: targetWidth,
-            ),
-            insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 24),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(DriverRadius.card),
-            ),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(18),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.orange.shade50,
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Icon(
-                          Icons.local_gas_station,
-                          color: Colors.orange.shade800,
-                          size: 22,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Đề xuất đổ dầu',
-                              style: const TextStyle(
-                                fontSize: 15.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            Text(
-                              'Chụp ảnh Taplo trước khi đổ dầu',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.grey.shade600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close, size: 20),
-                        onPressed: isSubmitting ? null : () => Navigator.pop(ctx),
-                      ),
-                    ],
-                  ),
-                  const Divider(height: 16),
-                  const SizedBox(height: 12),
-                  if (_gasStations.isNotEmpty) ...[
-                    DropdownButtonFormField<int>(
-                      value: selectedStationId,
-                      isExpanded: true,
-                      decoration: InputDecoration(
-                        labelText: 'Chọn Cây dầu dự kiến ghé đổ (*)',
-                        prefixIcon: const Icon(
-                          Icons.local_gas_station_outlined,
-                          size: 18,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                      ),
-                      items: _gasStations
-                          .map((gs) {
-                            final id = int.tryParse((gs['id'] ?? '').toString());
-                            if (id == null) return null;
-                            final name = (gs['name'] ?? 'Cây dầu #$id').toString();
-                            return DropdownMenuItem<int>(
-                              value: id,
-                              child: Text(
-                                name,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                            );
-                          })
-                          .whereType<DropdownMenuItem<int>>()
-                          .toList(),
-                      onChanged: (val) {
-                        setDialogState(() {
-                          selectedStationId = val;
-                        });
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                  ],
-                  // Khu vực bắt buộc chụp ảnh Đồng hồ taplo
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SizedBox(
-                        width: double.infinity,
-                        height: 48,
-                        child: ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: DriverColors.navy,
-                              foregroundColor: Colors.white,
-                              elevation: 0,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(DriverRadius.button),
-                              ),
-                            ),
-                            icon: isUploadingPhoto
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: Colors.white,
-                                    ),
-                                  )
-                                : const Icon(Icons.camera_alt_rounded, size: 18),
-                            label: Text(
-                              isUploadingPhoto
-                                  ? 'Đang tải ảnh...'
-                                  : (taploPhotoUrl.isEmpty
-                                      ? 'Chụp ảnh Taplo'
-                                      : 'Chụp lại ảnh Taplo'),
-                              style: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            onPressed: (isUploadingPhoto || isScanningAi)
-                                ? null
-                                : handleTakeTaplo,
-                          ),
-                        ),
-                        if (taploPhotoUrl.isNotEmpty) ...[
-                          const SizedBox(height: 8),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(DriverRadius.card),
-                            child: Container(
-                              height: 150,
-                              width: double.infinity,
-                              color: Colors.black12,
-                              child: Image.network(
-                                previewTaploUrl,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => const Center(
-                                  child: Icon(Icons.image_outlined, size: 40),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  if (isScanningAi ||
-                      taploPhotoUrl.isNotEmpty ||
-                      aiBeforeOdoKm != null) ...[
-                    const SizedBox(height: 10),
-                    _buildAiTaploOcrStatusBox(
-                      photoUrl: taploPhotoUrl,
-                      isScanning: isScanningAi,
-                      aiOdoKm: aiBeforeOdoKm,
-                      aiConfidence: aiConfidence,
-                      aiRawText: aiRawText,
-                      aiSummary: aiSummary,
-                      aiAnomalyNote: aiAnomalyNote,
-                      aiErrorText: aiErrorText,
-                      onRetryAi: () => runAiBeforeTaploOcr(taploPhotoUrl),
-                      titleLabel: 'Nhập nhanh số Taplo:',
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: beforeOdoCtrl,
-                    keyboardType: TextInputType.number,
-                    onChanged: (_) {
-                      setDialogState(() {
-                        userEditedBeforeOdo = true;
-                      });
-                    },
-                    decoration: InputDecoration(
-                      labelText: 'Nhập nhanh số Taplo *',
-                      hintText: 'Nhập nhanh số Taplo',
-                      prefixIcon: const Icon(Icons.speed_outlined, size: 18),
-                      suffixText: 'km',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                  ),
-
-                  if (errorText.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.red.shade50,
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: Colors.red.shade200),
-                      ),
-                      child: Text(
-                        errorText,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.red.shade800,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton(
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: DriverColors.navy,
-                            side: const BorderSide(color: DriverColors.border, width: 1.5),
-                            minimumSize: const Size(0, 48),
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(DriverRadius.button),
-                            ),
-                          ),
-                          onPressed: isSubmitting
-                              ? null
-                              : () => Navigator.pop(ctx),
-                          child: const FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text('Hủy', maxLines: 1, style: TextStyle(fontWeight: FontWeight.w700)),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: ElevatedButton.icon(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: DriverColors.orange,
-                            foregroundColor: DriverColors.textPrimary,
-                            minimumSize: const Size(0, 48),
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
-                            elevation: 0,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(DriverRadius.button),
-                            ),
-                          ),
-                          icon: isSubmitting
-                              ? const SizedBox(
-                                  width: 14,
-                                  height: 14,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : const Icon(Icons.send_outlined, size: 16),
-                          label: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text(
-                              isSubmitting ? 'Đang gửi...' : 'Gửi đề xuất',
-                              maxLines: 1,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                              ),
-                            ),
-                          ),
-                          onPressed: !canSubmitFuelReq
-                              ? null
-                              : () async {
-                                  final double? submitOdo =
-                                      parseBeforeOdoInput() ?? aiBeforeOdoKm;
-                                  if (taploPhotoUrl.trim().isEmpty ||
-                                      submitOdo == null ||
-                                      submitOdo <= 0) {
-                                    setDialogState(() {
-                                      errorText =
-                                          'Vui lòng chụp ảnh Đồng hồ taplo và nhập số km ODO hợp lệ trước khi gửi đề xuất!';
-                                    });
-                                    return;
-                                  }
-                                  setDialogState(() {
-                                    isSubmitting = true;
-                                    errorText = '';
-                                  });
-                                  final res =
-                                      await AdminService.createFuelRequest(
-                                        plateNumber: plate,
-                                        beforeTaploPhotoUrl: taploPhotoUrl,
-                                        beforeOdoKm: submitOdo,
-                                        gasStationId: selectedStationId,
-                                        orderId: state.currentTrip?.orderId,
-                                        orderCode: state.currentTrip?.orderCode,
-                                        requestNote: noteCtrl.text.trim(),
-                                        gpsLat: gps?.latitude,
-                                        gpsLng: gps?.longitude,
-                                      );
-                                  if (!mounted) return;
-                                  if (res['success'] == true) {
-                                    Navigator.pop(ctx);
-                                    await _loadDriverData(silent: false);
-                                    if (!mounted) return;
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(
-                                        backgroundColor: Colors.green.shade700,
-                                        content: const Text(
-                                          'Đã gửi Đề xuất đổ dầu kèm ảnh Taplo! Đang chờ duyệt.',
-                                        ),
-                                      ),
-                                    );
-                                  } else {
-                                    setDialogState(() {
-                                      isSubmitting = false;
-                                      errorText = (res['message'] ??
-                                              'Gửi đề xuất thất bại')
-                                          .toString();
-                                    });
-                                  }
-                                },
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
+        child: CreateFuelRequestDialog(
+          plate: plate,
+          existingRequest: existingRequest,
+          gasStations: _gasStations,
+          gpsLat: gps?.latitude,
+          gpsLng: gps?.longitude,
+          currentOrderId: state.currentTrip?.orderId,
+          currentOrderCode: state.currentTrip?.orderCode,
+          resolveImageUrl: _resolveFullImageUrl,
+          capturePhoto: _captureFuelPhotoFromCamera,
+          ocrTaploPhoto: ({
+            required String plateNumber,
+            required String photoUrl,
+            required String contextLabel,
+          }) => AdminService.ocrTaploPhoto(
+            plateNumber: plateNumber,
+            photoUrl: photoUrl,
+            contextLabel: contextLabel,
+          ),
+          submitRequest: ({
+            required String plateNumber,
+            required String beforeTaploPhotoUrl,
+            required double beforeOdoKm,
+            int? gasStationId,
+            int? orderId,
+            String? orderCode,
+            String? requestNote,
+            double? gpsLat,
+            double? gpsLng,
+          }) => AdminService.createFuelRequest(
+            plateNumber: plateNumber,
+            beforeTaploPhotoUrl: beforeTaploPhotoUrl,
+            beforeOdoKm: beforeOdoKm,
+            gasStationId: gasStationId,
+            orderId: orderId,
+            orderCode: orderCode,
+            requestNote: requestNote ?? '',
+            gpsLat: gpsLat,
+            gpsLng: gpsLng,
+          ),
         ),
       ),
     );
-    beforeOdoCtrl.dispose();
-    noteCtrl.dispose();
+
+    if (created == true && mounted) {
+      await _loadDriverData(silent: false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: Colors.green.shade700,
+          content: const Text(
+            'Đã gửi Đề xuất đổ dầu kèm ảnh Taplo! Đang chờ duyệt.',
+          ),
+        ),
+      );
+    }
   }
 
   Future<bool> _showCompleteFuelRequestDialog(
@@ -3138,6 +2675,598 @@ typedef FuelAiStatusBoxBuilder = Widget Function({
 /// Hộp thoại Bước 2: Nghiệm thu sau khi đổ dầu gồm đủ 03 ảnh bắt buộc:
 /// (1) Đồng hồ taplo sau khi đổ, (2) Miệng bình dầu đầy, (3) Phiếu dầu.
 /// Cộng với 01 ảnh Taplo trước khi đổ ở Bước 1 = tổng 04 hình.
+class CreateFuelRequestDialog extends StatefulWidget {
+  final String plate;
+  final Map<String, dynamic>? existingRequest;
+  final List<dynamic> gasStations;
+  final double? gpsLat;
+  final double? gpsLng;
+  final int? currentOrderId;
+  final String? currentOrderCode;
+  final String Function(String rawUrl) resolveImageUrl;
+  final Future<String?> Function() capturePhoto;
+  final Future<Map<String, dynamic>> Function({
+    required String plateNumber,
+    required String photoUrl,
+    required String contextLabel,
+  }) ocrTaploPhoto;
+  final Future<Map<String, dynamic>> Function({
+    required String plateNumber,
+    required String beforeTaploPhotoUrl,
+    required double beforeOdoKm,
+    int? gasStationId,
+    int? orderId,
+    String? orderCode,
+    String? requestNote,
+    double? gpsLat,
+    double? gpsLng,
+  }) submitRequest;
+
+  const CreateFuelRequestDialog({
+    super.key,
+    required this.plate,
+    this.existingRequest,
+    required this.gasStations,
+    this.gpsLat,
+    this.gpsLng,
+    this.currentOrderId,
+    this.currentOrderCode,
+    required this.resolveImageUrl,
+    required this.capturePhoto,
+    required this.ocrTaploPhoto,
+    required this.submitRequest,
+  });
+
+  @override
+  State<CreateFuelRequestDialog> createState() => _CreateFuelRequestDialogState();
+}
+
+class _CreateFuelRequestDialogState extends State<CreateFuelRequestDialog> {
+  late final TextEditingController _beforeOdoCtrl;
+  late final TextEditingController _noteCtrl;
+  int? _selectedStationId;
+  String _taploPhotoUrl = '';
+  double? _aiBeforeOdoKm;
+  double? _aiConfidence;
+  String _aiRawText = '';
+  String _aiSummary = '';
+  String _aiAnomalyNote = '';
+  String _aiErrorText = '';
+  bool _userEditedBeforeOdo = false;
+  bool _isUploadingPhoto = false;
+  bool _isScanningAi = false;
+  bool _isSubmitting = false;
+  bool _autoScanTriggered = false;
+  bool _isClosing = false;
+  String _errorText = '';
+
+  @override
+  void initState() {
+    super.initState();
+    final req = widget.existingRequest;
+    _noteCtrl = TextEditingController(text: (req?['request_note'] ?? '').toString());
+    _taploPhotoUrl = (req?['before_taplo_photo_url'] ?? '').toString();
+
+    final rawExistingOdo = req?['before_odo_km'] ?? req?['ai_before_odo_km'];
+    final double? parsedExistingOdo = rawExistingOdo is num
+        ? rawExistingOdo.toDouble()
+        : double.tryParse('${rawExistingOdo ?? ''}');
+    _beforeOdoCtrl = TextEditingController(
+      text: (parsedExistingOdo != null && parsedExistingOdo > 0)
+          ? parsedExistingOdo.round().toString()
+          : '',
+    );
+    _userEditedBeforeOdo = _beforeOdoCtrl.text.trim().isNotEmpty;
+
+    final rawExistingAiOdo = req?['ai_before_odo_km'];
+    final double? parsedExistingAiOdo = rawExistingAiOdo is num
+        ? rawExistingAiOdo.toDouble()
+        : double.tryParse('${rawExistingAiOdo ?? ''}');
+    _aiBeforeOdoKm = (_taploPhotoUrl.isNotEmpty &&
+            parsedExistingAiOdo != null &&
+            parsedExistingAiOdo > 0)
+        ? parsedExistingAiOdo
+        : null;
+    _aiConfidence = req?['ai_confidence'] is num
+        ? (req!['ai_confidence'] as num).toDouble()
+        : null;
+    _aiSummary = (req?['ai_summary'] ?? '').toString().trim();
+    _aiAnomalyNote = (req?['ai_anomaly_note'] ?? '').toString().trim();
+
+    _selectedStationId = int.tryParse((req?['gas_station_id'] ?? '').toString());
+    if (_selectedStationId == null && widget.gasStations.isNotEmpty) {
+      for (final gs in widget.gasStations) {
+        if (gs is Map && gs['qr_plates'] is List) {
+          final plates = (gs['qr_plates'] as List)
+              .map((e) => e.toString().toUpperCase())
+              .toList();
+          if (plates.contains(widget.plate.toUpperCase())) {
+            _selectedStationId = int.tryParse((gs['id'] ?? '').toString());
+            break;
+          }
+        }
+      }
+      _selectedStationId ??= int.tryParse((widget.gasStations.first['id'] ?? '').toString());
+    }
+
+    if (!_autoScanTriggered && _taploPhotoUrl.isNotEmpty && _aiBeforeOdoKm == null) {
+      _autoScanTriggered = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _runAiBeforeTaploOcr(_taploPhotoUrl);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _beforeOdoCtrl.dispose();
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  double? _parseBeforeOdoInput() {
+    final cleaned = _beforeOdoCtrl.text
+        .trim()
+        .replaceAll(' ', '')
+        .replaceAll('.', '')
+        .replaceAll(',', '');
+    if (cleaned.isEmpty) return null;
+    final v = double.tryParse(cleaned);
+    return (v != null && v > 0) ? v : null;
+  }
+
+  Future<void> _runAiBeforeTaploOcr(String urlToScan) async {
+    if (urlToScan.trim().isEmpty || _isClosing || !mounted) return;
+    setState(() {
+      _isScanningAi = true;
+      _aiBeforeOdoKm = null;
+      _aiErrorText = '';
+      _errorText = '';
+    });
+    final res = await widget.ocrTaploPhoto(
+      plateNumber: widget.plate,
+      photoUrl: urlToScan,
+      contextLabel: 'đề xuất đổ dầu (trước khi đổ)',
+    );
+    if (!mounted || _isClosing) return;
+    if (res['success'] == true) {
+      final rawOdo = res['odo_km'];
+      final parsedOdo = rawOdo is num
+          ? rawOdo.toDouble()
+          : double.tryParse('${rawOdo ?? ''}');
+      final rawConf = res['confidence'];
+      final parsedConf = rawConf is num
+          ? rawConf.toDouble()
+          : double.tryParse('${rawConf ?? ''}');
+      final bool readable =
+          res['readable'] == true && parsedOdo != null && parsedOdo > 0;
+      setState(() {
+        _isScanningAi = false;
+        _aiBeforeOdoKm = readable ? parsedOdo : null;
+        _aiConfidence = parsedConf;
+        _aiRawText = '${res['raw_text'] ?? ''}'.trim();
+        _aiSummary = '${res['summary'] ?? ''}'.trim();
+        _aiAnomalyNote = '${res['anomaly_note'] ?? ''}'.trim();
+        if (readable && (!_userEditedBeforeOdo || _beforeOdoCtrl.text.trim().isEmpty)) {
+          _beforeOdoCtrl.text = parsedOdo.round().toString();
+        }
+        _aiErrorText = readable
+            ? ''
+            : 'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới hoặc chụp lại.';
+      });
+    } else {
+      setState(() {
+        _isScanningAi = false;
+        _aiBeforeOdoKm = null;
+        _aiErrorText =
+            'Chưa đọc được số km từ ảnh. Bạn có thể tự nhập số km bên dưới.';
+      });
+    }
+  }
+
+  Future<void> _handleTakeTaplo() async {
+    if (_isClosing || !mounted) return;
+    setState(() {
+      _isUploadingPhoto = true;
+      _errorText = '';
+    });
+    final uploaded = await widget.capturePhoto();
+    if (!mounted || _isClosing) return;
+    if (uploaded != null && uploaded.isNotEmpty) {
+      setState(() {
+        _isUploadingPhoto = false;
+        _taploPhotoUrl = uploaded;
+        _aiBeforeOdoKm = null;
+        _userEditedBeforeOdo = false;
+        _aiRawText = '';
+        _aiSummary = '';
+        _aiAnomalyNote = '';
+        _aiErrorText = '';
+      });
+      await _runAiBeforeTaploOcr(uploaded);
+    } else {
+      setState(() {
+        _isUploadingPhoto = false;
+        _errorText = 'Chưa chụp được ảnh Đồng hồ taplo bằng Camera. Vui lòng thử lại.';
+      });
+    }
+  }
+
+  Future<void> _submit() async {
+    if (_isClosing || _isSubmitting || !mounted) return;
+    final double? submitOdo = _parseBeforeOdoInput() ?? _aiBeforeOdoKm;
+    if (_taploPhotoUrl.trim().isEmpty || submitOdo == null || submitOdo <= 0) {
+      setState(() {
+        _errorText = 'Vui lòng chụp ảnh Đồng hồ taplo và nhập số km ODO hợp lệ trước khi gửi đề xuất!';
+      });
+      return;
+    }
+
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _isSubmitting = true;
+      _errorText = '';
+    });
+
+    final res = await widget.submitRequest(
+      plateNumber: widget.plate,
+      beforeTaploPhotoUrl: _taploPhotoUrl,
+      beforeOdoKm: submitOdo,
+      gasStationId: _selectedStationId,
+      orderId: widget.currentOrderId,
+      orderCode: widget.currentOrderCode,
+      requestNote: _noteCtrl.text.trim(),
+      gpsLat: widget.gpsLat,
+      gpsLng: widget.gpsLng,
+    );
+
+    if (!mounted) return;
+    if (res['success'] == true) {
+      _isClosing = true;
+      Navigator.of(context).pop(true);
+    } else {
+      setState(() {
+        _isSubmitting = false;
+        _errorText = (res['message'] ?? 'Gửi đề xuất thất bại').toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Size screenSize = MediaQuery.of(context).size;
+    final double targetWidth = math.min(580.0, screenSize.width * 0.95);
+    final previewTaploUrl = widget.resolveImageUrl(_taploPhotoUrl);
+    final double? effectiveBeforeOdo = _parseBeforeOdoInput() ?? _aiBeforeOdoKm;
+    final bool canSubmitFuelReq = !_isSubmitting &&
+        !_isUploadingPhoto &&
+        !_isClosing &&
+        _taploPhotoUrl.trim().isNotEmpty &&
+        effectiveBeforeOdo != null &&
+        effectiveBeforeOdo > 0;
+
+    return Dialog(
+      backgroundColor: DriverColors.card,
+      surfaceTintColor: DriverColors.card,
+      constraints: BoxConstraints(minWidth: 310, maxWidth: targetWidth),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(DriverRadius.card),
+      ),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.shade50,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Icon(
+                    Icons.local_gas_station,
+                    color: Colors.orange.shade800,
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Đề xuất đổ dầu',
+                        style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold),
+                      ),
+                      Text(
+                        'Chụp ảnh Taplo trước khi đổ dầu',
+                        style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 20),
+                  onPressed: (_isSubmitting || _isClosing) ? null : () => Navigator.pop(context, false),
+                ),
+              ],
+            ),
+            const Divider(height: 16),
+            const SizedBox(height: 12),
+            if (widget.gasStations.isNotEmpty) ...[
+              DropdownButtonFormField<int>(
+                value: _selectedStationId,
+                isExpanded: true,
+                decoration: InputDecoration(
+                  labelText: 'Chọn Cây dầu dự kiến ghé đổ (*)',
+                  prefixIcon: const Icon(Icons.local_gas_station_outlined, size: 18),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(DriverRadius.input)),
+                ),
+                items: widget.gasStations
+                    .map((gs) {
+                      final id = int.tryParse((gs['id'] ?? '').toString());
+                      if (id == null) return null;
+                      final name = (gs['name'] ?? 'Cây dầu #$id').toString();
+                      return DropdownMenuItem<int>(
+                        value: id,
+                        child: Text(name, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
+                      );
+                    })
+                    .whereType<DropdownMenuItem<int>>()
+                    .toList(),
+                onChanged: (_isSubmitting || _isClosing)
+                    ? null
+                    : (val) {
+                        setState(() {
+                          _selectedStationId = val;
+                        });
+                      },
+              ),
+              const SizedBox(height: 12),
+            ],
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: double.infinity,
+                  height: 48,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: DriverColors.navy,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(DriverRadius.button),
+                      ),
+                    ),
+                    icon: _isUploadingPhoto
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Icon(Icons.camera_alt_rounded, size: 18),
+                    label: Text(
+                      _isUploadingPhoto
+                          ? 'Đang tải ảnh...'
+                          : (_taploPhotoUrl.isEmpty ? 'Chụp ảnh Taplo' : 'Chụp lại ảnh Taplo'),
+                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                    ),
+                    onPressed: (_isUploadingPhoto || _isScanningAi || _isSubmitting || _isClosing)
+                        ? null
+                        : _handleTakeTaplo,
+                  ),
+                ),
+                if (_taploPhotoUrl.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(DriverRadius.card),
+                    child: Container(
+                      height: 150,
+                      width: double.infinity,
+                      color: Colors.black12,
+                      child: Image.network(
+                        previewTaploUrl,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => const Center(
+                          child: Icon(Icons.image_outlined, size: 40),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            if (_isScanningAi || _taploPhotoUrl.isNotEmpty || _aiBeforeOdoKm != null) ...[
+              const SizedBox(height: 10),
+              _buildAiStatusSection(),
+            ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _beforeOdoCtrl,
+              keyboardType: TextInputType.number,
+              onChanged: (_) {
+                setState(() {
+                  _userEditedBeforeOdo = true;
+                });
+              },
+              decoration: InputDecoration(
+                labelText: 'Nhập nhanh số Taplo *',
+                hintText: 'Nhập nhanh số Taplo',
+                prefixIcon: const Icon(Icons.speed_outlined, size: 18),
+                suffixText: 'km',
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(DriverRadius.input)),
+              ),
+            ),
+            if (_errorText.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade50,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.red.shade200),
+                ),
+                child: Text(
+                  _errorText,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Colors.red.shade800,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: DriverColors.navy,
+                      side: const BorderSide(color: DriverColors.border, width: 1.5),
+                      minimumSize: const Size(0, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(DriverRadius.button),
+                      ),
+                    ),
+                    onPressed: (_isSubmitting || _isClosing)
+                        ? null
+                        : () => Navigator.pop(context, false),
+                    child: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Hủy', maxLines: 1, style: TextStyle(fontWeight: FontWeight.w700)),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: DriverColors.orange,
+                      foregroundColor: DriverColors.textPrimary,
+                      minimumSize: const Size(0, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(DriverRadius.button),
+                      ),
+                    ),
+                    icon: _isSubmitting
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                          )
+                        : const Icon(Icons.send_outlined, size: 16),
+                    label: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        _isSubmitting ? 'Đang gửi...' : 'Gửi đề xuất',
+                        maxLines: 1,
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                      ),
+                    ),
+                    onPressed: !canSubmitFuelReq ? null : _submit,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAiStatusSection() {
+    final bool hasOdo = _aiBeforeOdoKm != null && _aiBeforeOdoKm! > 0;
+    Color boxColor = Colors.blue.shade50;
+    Color borderColor = Colors.blue.shade200;
+    if (_aiErrorText.isNotEmpty && !hasOdo && !_isScanningAi) {
+      boxColor = Colors.orange.shade50;
+      borderColor = Colors.orange.shade300;
+    } else if (hasOdo) {
+      boxColor = Colors.green.shade50;
+      borderColor = Colors.green.shade300;
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: boxColor,
+        borderRadius: BorderRadius.circular(DriverRadius.card),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              if (_isScanningAi)
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Icon(
+                  hasOdo ? Icons.auto_awesome : Icons.info_outline,
+                  size: 16,
+                  color: hasOdo ? Colors.green.shade700 : Colors.blue.shade700,
+                ),
+              const SizedBox(width: 6),
+              const Text(
+                'Nhập nhanh số Taplo:',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+              ),
+              const Spacer(),
+              if (!_isScanningAi && _taploPhotoUrl.isNotEmpty)
+                InkWell(
+                  onTap: () => _runAiBeforeTaploOcr(_taploPhotoUrl),
+                  child: Text(
+                    'Đọc lại',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.blue.shade800,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          if (_isScanningAi)
+            const Text(
+              'AI đang đọc số ODO từ ảnh Taplo...',
+              style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+            )
+          else if (hasOdo)
+            Text(
+              'AI đọc được: ${_aiBeforeOdoKm!.round()} km',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.bold,
+                color: Colors.green.shade900,
+              ),
+            )
+          else if (_aiErrorText.isNotEmpty)
+            Text(
+              _aiErrorText,
+              style: TextStyle(fontSize: 11.5, color: Colors.orange.shade900),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class CompleteFuelRequestDialog extends StatefulWidget {
   final int requestId;
   final String plate;

@@ -1008,49 +1008,29 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
             ),
           ] else if (_normalizedType == 'pump_slip_before' ||
               _normalizedType == 'arrival_photo') ...[
-            Row(
-              children: [
-                Expanded(
-                  child: _buildDarkTextField(
-                    controller: _odoController,
-                    label: "Nhập nhanh số Taplo *",
-                    hint: "VD: 125480",
-                    keyboardType: TextInputType.number,
-                    onChanged: (_) => _userEditedOdo = true,
-                    suffixIcon: _isScanningOdo
-                        ? const Center(
-                            widthFactor: 1,
-                            heightFactor: 1,
-                            child: SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 1.8,
-                                color: Colors.white70,
-                              ),
-                            ),
-                          )
-                        : null,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _buildDarkTextField(
-                    controller: _noteController,
-                    label: "Ghi chú (nếu có)",
-                    hint: _normalizedType == 'pump_slip_before'
-                        ? "VD: Đã vào cổng nhà máy..."
-                        : "VD: Đã đến cổng công trình...",
-                  ),
-                ),
-              ],
+            _buildDarkTextField(
+              controller: _odoController,
+              label: "Nhập nhanh số Taplo *",
+              hint: "VD: 125480",
+              keyboardType: TextInputType.number,
+              onChanged: (_) => _userEditedOdo = true,
+              suffixIcon: _isScanningOdo
+                  ? const Center(
+                      widthFactor: 1,
+                      heightFactor: 1,
+                      child: SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    )
+                  : null,
             ),
           ] else if (_normalizedType == 'delivery_slip') ...[
-            _buildDarkTextField(
-              controller: _noteController,
-              label: "Ghi chú biên bản giao hàng (nếu có)",
-              hint: "VD: Khách hàng đã ký nhận đủ...",
-            ),
+            // Không yêu cầu nhập ghi chú tùy chọn
           ] else if (_normalizedType == 'breakdown') ...[
             _buildDarkTextField(
               controller: _noteController,
