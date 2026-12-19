@@ -1881,6 +1881,44 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
     );
     final bool isSyncingOffline = state.isSyncingOfflineDeliveryQueue;
 
+    Future<void> openWaitingDeliveryStep() async {
+      final nav = Navigator.of(this.context);
+      final updated = await nav.push<Map<String, dynamic>>(
+        MaterialPageRoute(
+          builder: (_) => const DriverWaitingDeliveryScreen(),
+        ),
+      );
+      if (updated == null || !mounted) return;
+      final bool isOfflineQueued = updated['_offlineQueued'] == true;
+      if (!isOfflineQueued) {
+        if (updated['id'] != null) {
+          state.syncAssignedTripFromOrder(updated);
+        }
+        await _loadDriverData(silent: true);
+      }
+    }
+
+    Future<void> openArrivedZoneStep() async {
+      final nav = Navigator.of(this.context);
+      final updated = await nav.push<Map<String, dynamic>>(
+        MaterialPageRoute(
+          builder: (_) => const DriverArrivedZoneScreen(),
+        ),
+      );
+      if (updated == null || !mounted) return;
+      final bool isOfflineQueued = updated['_offlineQueued'] == true;
+      if (!isOfflineQueued) {
+        if (updated['id'] != null) {
+          state.syncAssignedTripFromOrder(updated);
+        }
+        await _loadDriverData(silent: true);
+      }
+      // Chụp xong B3 (Đến khách) -> chuyển thẳng sang Màn 05 (Đang chờ giao)
+      if (mounted) {
+        await openWaitingDeliveryStep();
+      }
+    }
+
     Future<void> captureStep(String slipType) async {
       final nav = Navigator.of(this.context);
       final updated = await SlipCaptureScreen.show(
@@ -2103,38 +2141,9 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                   isDisabled: stepDisabled,
                   onTapStep1: () => captureStep('pump_slip_before'),
                   onTapStep2: () => captureStep('weigh_slip'),
-                  onTapStep3: () => captureStep('arrival_photo'),
-                  onTapStep4: () => captureStep('delivery_slip'),
+                  onTapStep3: openArrivedZoneStep,
+                  onTapStep4: openWaitingDeliveryStep,
                 ),
-                if (!stepDisabled && step2Done && !step3Done) ...[
-                  const SizedBox(height: 8),
-                  DriverSecondaryButton(
-                    label: 'Xe vào vùng khách • Gọi người nhận',
-                    icon: Icons.location_on_outlined,
-                    minHeight: 46,
-                    onTap: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => const DriverArrivedZoneScreen(),
-                        ),
-                      );
-                    },
-                  ),
-                ] else if (!stepDisabled && step3Done && !step4Done) ...[
-                  const SizedBox(height: 8),
-                  DriverSecondaryButton(
-                    label: 'Đang chờ giao • Chọn lý do chờ',
-                    icon: Icons.hourglass_bottom_rounded,
-                    minHeight: 46,
-                    onTap: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => const DriverWaitingDeliveryScreen(),
-                        ),
-                      );
-                    },
-                  ),
-                ],
                 if (pendingForOrder > 0) ...[
                   const SizedBox(height: 10),
                   _buildOfflineSyncBanner(

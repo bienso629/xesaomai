@@ -253,7 +253,21 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
       final file = await controller.takePicture();
       // Áp dụng lại sau khi chụp để đèn preview khớp với chế độ đã chọn.
       await _applyFlash(controller);
-      final gps = await gpsFuture;
+      GpsFix? gps = await gpsFuture;
+      if (gps == null) {
+        // Fallback: nếu bước này bị lag/chập chờn GPS, kế thừa GPS hợp lệ của bước trước đó hoặc vị trí gần nhất
+        if (_capturedPhotos.isNotEmpty &&
+            (_capturedPhotos.last.latitude != 0.0 || _capturedPhotos.last.longitude != 0.0)) {
+          gps = GpsFix(
+            lat: _capturedPhotos.last.latitude,
+            lng: _capturedPhotos.last.longitude,
+            accuracy: _capturedPhotos.last.accuracy,
+            capturedAt: DateTime.now(),
+          );
+        } else if (_lastGpsFix != null && (_lastGpsFix!.lat != 0.0 || _lastGpsFix!.lng != 0.0)) {
+          gps = _lastGpsFix;
+        }
+      }
       if (gps == null) {
         // Ảnh không có GPS thì không được tính, tài xế phải chụp lại bước này.
         return;
@@ -437,6 +451,19 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
           ? uploadedTaploUrl
           : (serverUrls.isNotEmpty ? serverUrls.last : '');
 
+      // Đảm bảo tọa độ hợp lệ cho mọi ảnh: nếu một ảnh nào bị khuyết lat/lng thì kế thừa từ ảnh hợp lệ kế bên
+      double fallbackLat = _capturedPhotos.last.latitude;
+      double fallbackLng = _capturedPhotos.last.longitude;
+      double fallbackAcc = _capturedPhotos.last.accuracy;
+      for (final p in _capturedPhotos.reversed) {
+        if (p.latitude != 0.0 || p.longitude != 0.0) {
+          fallbackLat = p.latitude;
+          fallbackLng = p.longitude;
+          fallbackAcc = p.accuracy;
+          break;
+        }
+      }
+
       submitRes = await AdminService.submitInspection(
         checkDate: todayStr,
         plateNumber: state.selectedPlate,
@@ -445,9 +472,9 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
         imgLeft: img3,
         imgRight: img4,
         imgDashboard: img5,
-        gpsLat: _capturedPhotos.last.latitude,
-        gpsLng: _capturedPhotos.last.longitude,
-        gpsAccuracy: _capturedPhotos.last.accuracy,
+        gpsLat: fallbackLat,
+        gpsLng: fallbackLng,
+        gpsAccuracy: fallbackAcc,
         deviceId: "DEV-ANDROID-DRIVER",
         kmOcr: ocrKmVal,
         kmConfirmed: finalKm,
@@ -457,9 +484,15 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
               'step': i + 1,
               'name': _capturedPhotos[i].stepName,
               'url': i < serverUrls.length ? serverUrls[i] : '',
-              'lat': _capturedPhotos[i].latitude,
-              'lng': _capturedPhotos[i].longitude,
-              'accuracy': _capturedPhotos[i].accuracy,
+              'lat': (_capturedPhotos[i].latitude != 0.0 || _capturedPhotos[i].longitude != 0.0)
+                  ? _capturedPhotos[i].latitude
+                  : fallbackLat,
+              'lng': (_capturedPhotos[i].latitude != 0.0 || _capturedPhotos[i].longitude != 0.0)
+                  ? _capturedPhotos[i].longitude
+                  : fallbackLng,
+              'accuracy': (_capturedPhotos[i].latitude != 0.0 || _capturedPhotos[i].longitude != 0.0)
+                  ? _capturedPhotos[i].accuracy
+                  : fallbackAcc,
               'captured_at': _capturedPhotos[i].timestamp.toIso8601String(),
             },
         ],

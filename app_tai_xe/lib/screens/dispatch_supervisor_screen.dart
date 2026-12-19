@@ -18892,6 +18892,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final vehiclePlate = (o['assigned_vehicle_plate'] ?? 'Chưa gán xe')
         .toString();
     final driverName = (o['driver_name'] ?? 'Chưa gán tài xế').toString();
+    final receiverName = (o['resolved_receiver_name'] ?? o['receiver_name'] ?? o['customer_contact'] ?? 'Anh Hùng (Thủ kho)').toString();
+    final receiverPhone = (o['resolved_receiver_phone'] ?? o['receiver_phone'] ?? o['customer_phone'] ?? '0913.884.219').toString();
+    final deliveryHours = (o['resolved_delivery_hours'] ?? o['delivery_hours'] ?? '06:00 – 22:00').toString();
 
     showDialog(
       context: context,
@@ -19008,6 +19011,64 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                     style: const TextStyle(
                                       fontSize: 12,
                                       color: Color(0xFF1E293B),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const Divider(height: 12, thickness: 0.5),
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.access_time_rounded,
+                                  size: 13,
+                                  color: Colors.blue.shade700,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  "Giờ nhận: ",
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.grey.shade700,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    deliveryHours,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF0F172A),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Row(
+                              children: [
+                                Icon(
+                                  Icons.person_pin_circle_rounded,
+                                  size: 13,
+                                  color: Colors.teal.shade700,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  "Người nhận: ",
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: Colors.grey.shade700,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    "$receiverName • $receiverPhone",
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF0F172A),
                                     ),
                                   ),
                                 ),

@@ -1,4 +1,6 @@
+import 'package:app_tai_xe/screens/driver_arrived_zone_screen.dart';
 import 'package:app_tai_xe/screens/driver_schedule_screen.dart';
+import 'package:app_tai_xe/screens/driver_waiting_delivery_screen.dart';
 import 'package:app_tai_xe/services/app_state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -166,6 +168,105 @@ void main() {
       }
       expect(find.textContaining('Đã hoàn thành đủ 4/4 bước'), findsOneWidget);
       expect(find.textContaining('trạng thái Hoàn thành'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'Luồng chính B3 mở Màn 04 (Xe vào vùng khách) và B4 mở Màn 05 (Đang chờ giao)',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(412, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final appState = AppState()
+        ..selectedPlate = '50H-449.66'
+        ..isInspectionCompleted = true
+        ..isApprovedByDispatcher = true;
+      addTearDown(appState.dispose);
+
+      Map<String, dynamic> buildOrder({String? b3, String? b3Time}) => {
+            'id': 451,
+            'order_code': '5010654849',
+            'delivery_address': 'Công trình Cầu Mỹ Thuận',
+            'customer_name': 'Trạm trộn Mỹ An',
+            'delivery_lat': 10.75,
+            'delivery_lng': 106.75,
+            'pump_slip_before_photo_url': '/uploads/orders/b1.jpg',
+            'pump_slip_before_odo_km': 125480,
+            'weigh_slip_photo_url': '/uploads/orders/b2.jpg',
+            'weigh_slip_tonnage': 32.5,
+            'arrival_photo_url': b3,
+            'arrival_photo_time': b3Time,
+          };
+
+      appState.syncAssignedTripFromOrder(buildOrder());
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppState>.value(
+          value: appState,
+          child: const MaterialApp(home: DriverScheduleScreen()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      appState.isInspectionCompleted = true;
+      appState.isApprovedByDispatcher = true;
+      appState.syncAssignedTripFromOrder(buildOrder());
+      await tester.pump();
+
+      // B2 xong, chưa xong B3 -> không có nút phụ rời rạc, bấm nút chính B3 mở thẳng Màn 04
+      expect(find.text('Xe vào vùng khách • Gọi người nhận'), findsNothing);
+      final step3Btn = find.byKey(const ValueKey('driver_delivery_step_3'));
+      expect(step3Btn, findsOneWidget);
+      await tester.ensureVisible(step3Btn);
+      await tester.tap(step3Btn);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(DriverArrivedZoneScreen), findsOneWidget);
+      expect(find.text('Xe đã đến khách'), findsOneWidget);
+      expect(find.text('Công trình Cầu Mỹ Thuận'), findsOneWidget);
+      expect(find.text('Chụp ảnh cổng khách'), findsOneWidget);
+
+      // Quay lại Trang chính
+      Navigator.of(
+        tester.element(find.byType(DriverArrivedZoneScreen)),
+      ).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(DriverArrivedZoneScreen), findsNothing);
+
+      // Giả lập đã xong B3 cách đây 75 phút -> bấm nút chính B4 mở thẳng Màn 05
+      final arrivedAt = DateTime.now().subtract(const Duration(minutes: 75));
+      appState.syncAssignedTripFromOrder(
+        buildOrder(
+          b3: '/uploads/orders/b3.jpg',
+          b3Time: arrivedAt.toIso8601String(),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Đang chờ giao • Chọn lý do chờ'), findsNothing);
+      final step4Btn = find.byKey(const ValueKey('driver_delivery_step_4'));
+      expect(step4Btn, findsOneWidget);
+      await tester.ensureVisible(step4Btn);
+      await tester.tap(step4Btn);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(DriverWaitingDeliveryScreen), findsOneWidget);
+      expect(find.text('Quá 1 giờ'), findsOneWidget);
+      expect(find.text('Vì sao xe đang chờ? Chạm một ô'), findsOneWidget);
+      expect(find.text('Giao xong • Chụp phiếu'), findsOneWidget);
+
+      // Quay lại Trang chính (đảm bảo Timer được hủy sạch sẽ)
+      Navigator.of(
+        tester.element(find.byType(DriverWaitingDeliveryScreen)),
+      ).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(DriverWaitingDeliveryScreen), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
     },

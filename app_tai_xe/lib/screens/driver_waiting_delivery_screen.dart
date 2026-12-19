@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -32,6 +34,21 @@ class DriverWaitingDeliveryScreen extends StatefulWidget {
 class _DriverWaitingDeliveryScreenState
     extends State<DriverWaitingDeliveryScreen> {
   int _selectedReasonIndex = 2; // Mặc định chọn "Silo đầy" giống mockup
+  Timer? _clockTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _clockTimer?.cancel();
+    super.dispose();
+  }
 
   static const List<String> _waitReasons = [
     'Thủ kho chưa cho vào',
@@ -112,6 +129,12 @@ class _DriverWaitingDeliveryScreenState
         : 'VNCN – Mỹ An';
     final String elapsed = _computeElapsedLabel(trip?.arrivalTime);
     final String arrivedClock = _formatClock(trip?.arrivalTime);
+    final bool isOverOneHour =
+        (widget.waitedDurationLabel != null &&
+            widget.waitedDurationLabel!.trim().isNotEmpty) ||
+        trip?.arrivalTime == null ||
+        DateTime.now().difference(trip!.arrivalTime!) >=
+            const Duration(hours: 1);
 
     return Theme(
       data: DriverMobileTheme.apply(Theme.of(context)),
@@ -172,15 +195,19 @@ class _DriverWaitingDeliveryScreenState
                                 vertical: 5,
                               ),
                               decoration: BoxDecoration(
-                                color: DriverColors.orange,
+                                color: isOverOneHour
+                                    ? DriverColors.orange
+                                    : DriverColors.navySoft,
                                 borderRadius: BorderRadius.circular(
                                   DriverRadius.chip,
                                 ),
                               ),
-                              child: const Text(
-                                'Quá 1 giờ',
+                              child: Text(
+                                isOverOneHour ? 'Quá 1 giờ' : 'Đang chờ',
                                 style: TextStyle(
-                                  color: DriverColors.textPrimary,
+                                  color: isOverOneHour
+                                      ? DriverColors.textPrimary
+                                      : Colors.white,
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w800,
                                 ),
