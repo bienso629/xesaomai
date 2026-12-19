@@ -1753,6 +1753,11 @@ class _LocationsScreenState extends State<LocationsScreen> {
     final emailCtrl = TextEditingController(
       text: isEdit ? _s(location, 'email') : '',
     );
+    final deliveryHoursCtrl = TextEditingController(
+      text: isEdit && _s(location, 'delivery_hours').isNotEmpty
+          ? _s(location, 'delivery_hours')
+          : '06:00 – 22:00',
+    );
     bool allowStop = isEdit &&
         (location['allow_stop'] == true ||
             _s(location, 'allow_stop').toLowerCase() == 'true' ||
@@ -2379,6 +2384,12 @@ class _LocationsScreenState extends State<LocationsScreen> {
                           ),
                         ],
                       ),
+                      _textField(
+                        deliveryHoursCtrl,
+                        "Giờ Nhận Hàng (Khung giờ giao nhận)",
+                        Icons.access_time_outlined,
+                        hint: "VD: 06:00 – 22:00 hoặc 07:00 – 17:00",
+                      ),
                       Padding(
                         padding: const EdgeInsets.only(bottom: 10),
                         child: InkWell(
@@ -2519,6 +2530,7 @@ class _LocationsScreenState extends State<LocationsScreen> {
                             'contact_person': contactPersonCtrl.text.trim(),
                             'mobile': mobileCtrl.text.trim(),
                             'email': emailCtrl.text.trim(),
+                            'delivery_hours': deliveryHoursCtrl.text.trim(),
                             'allow_stop': allowStop,
                             'note': noteCtrl.text.trim(),
                             'customer_ids': selectedCustomerIds.toList(),
@@ -2561,6 +2573,7 @@ class _LocationsScreenState extends State<LocationsScreen> {
       contactPersonCtrl,
       mobileCtrl,
       emailCtrl,
+      deliveryHoursCtrl,
       noteCtrl,
       custSearchCtrl,
     ]) {
