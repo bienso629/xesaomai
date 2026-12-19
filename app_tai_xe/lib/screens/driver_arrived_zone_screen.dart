@@ -201,11 +201,17 @@ class _DriverArrivedZoneScreenState extends State<DriverArrivedZoneScreen> {
         : (raw != null
               ? 'Mã lệnh ${trip?.orderCode ?? ''}'
               : 'Trạm trộn công trường, cổng số 2');
-    final String displayHours = (widget.receiveHoursLabel ?? '').trim().isNotEmpty
-        ? widget.receiveHoursLabel!.trim()
-        : '06:00 – 22:00';
+    final String rawHours = (widget.receiveHoursLabel ??
+            raw?['delivery_hours'] ??
+            raw?['resolved_delivery_hours'] ??
+            '')
+        .toString()
+        .trim();
+    final String displayHours = rawHours.isNotEmpty ? rawHours : '06:00 – 22:00';
+
     final String displayReceiver = (widget.receiverName ??
             raw?['receiver_name'] ??
+            raw?['resolved_receiver_name'] ??
             raw?['customer_contact'] ??
             '')
         .toString()
@@ -213,8 +219,10 @@ class _DriverArrivedZoneScreenState extends State<DriverArrivedZoneScreen> {
     final String finalReceiver = displayReceiver.isNotEmpty
         ? displayReceiver
         : 'Anh Hùng (Thủ kho)';
+
     final String rawPhone = (widget.receiverPhone ??
             raw?['receiver_phone'] ??
+            raw?['resolved_receiver_phone'] ??
             raw?['customer_phone'] ??
             '')
         .toString()
