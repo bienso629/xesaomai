@@ -18892,8 +18892,10 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final vehiclePlate = (o['assigned_vehicle_plate'] ?? 'Chưa gán xe')
         .toString();
     final driverName = (o['driver_name'] ?? 'Chưa gán tài xế').toString();
-    final receiverName = (o['resolved_receiver_name'] ?? o['receiver_name'] ?? o['customer_contact'] ?? 'Anh Hùng (Thủ kho)').toString();
-    final receiverPhone = (o['resolved_receiver_phone'] ?? o['receiver_phone'] ?? o['customer_phone'] ?? '0913.884.219').toString();
+    final rawRecName = (o['resolved_receiver_name'] ?? o['receiver_name'] ?? o['customer_contact'] ?? '').toString().trim();
+    final receiverName = rawRecName.isNotEmpty ? rawRecName : 'Đang cập nhật';
+    final rawRecPhone = (o['resolved_receiver_phone'] ?? o['receiver_phone'] ?? o['customer_phone'] ?? '').toString().trim();
+    final receiverPhone = rawRecPhone.isNotEmpty ? rawRecPhone : 'Đang cập nhật';
     final deliveryHours = (o['resolved_delivery_hours'] ?? o['delivery_hours'] ?? '06:00 – 22:00').toString();
 
     showDialog(

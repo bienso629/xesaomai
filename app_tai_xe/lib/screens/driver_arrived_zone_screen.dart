@@ -136,7 +136,21 @@ class _DriverArrivedZoneScreenState extends State<DriverArrivedZoneScreen> {
   Future<void> _handleCallReceiver(BuildContext context, String phone) async {
     final cleaned = phone.replaceAll(RegExp(r'[^0-9+]'), '');
     if (cleaned.isEmpty) {
-      showDriverFeatureInProgress(context, 'Gọi người nhận hàng');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Row(
+            children: [
+              Icon(Icons.info_outline_rounded, color: Colors.white, size: 20),
+              SizedBox(width: 8),
+              Expanded(child: Text('Chưa có số điện thoại người nhận hàng.')),
+            ],
+          ),
+          backgroundColor: Colors.grey.shade800,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          duration: const Duration(seconds: 3),
+        ),
+      );
       return;
     }
     final uri = Uri(scheme: 'tel', path: cleaned);
@@ -218,7 +232,7 @@ class _DriverArrivedZoneScreenState extends State<DriverArrivedZoneScreen> {
         .trim();
     final String finalReceiver = displayReceiver.isNotEmpty
         ? displayReceiver
-        : 'Anh Hùng (Thủ kho)';
+        : 'Đang cập nhật';
 
     final String rawPhone = (widget.receiverPhone ??
             raw?['receiver_phone'] ??
@@ -227,7 +241,7 @@ class _DriverArrivedZoneScreenState extends State<DriverArrivedZoneScreen> {
             '')
         .toString()
         .trim();
-    final String resolvedPhone = rawPhone.isNotEmpty ? rawPhone : '0913.884.219';
+    final String resolvedPhone = rawPhone;
 
     final int reminderLimitSeconds = widget.reminderDuration.inSeconds;
     final bool isOverdue = _secondsElapsed >= reminderLimitSeconds;
