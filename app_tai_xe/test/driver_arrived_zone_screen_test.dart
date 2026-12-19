@@ -41,10 +41,10 @@ void main() {
     expect(find.text('Người nhận'), findsOneWidget);
     expect(find.text('Nguyễn Văn Nam'), findsOneWidget);
 
-    // 3. Số điện thoại người nhận hàng
-    expect(find.text('Số điện thoại người nhận'), findsOneWidget);
-    expect(find.text('0988.123.456'), findsOneWidget);
-    expect(find.text('Gọi người nhận hàng (0988.123.456)'), findsOneWidget);
+    // 3. Nút gọi người nhận hàng (gọn gàng, không lộ số điện thoại ra màn hình)
+    expect(find.text('Số điện thoại người nhận'), findsNothing);
+    expect(find.text('0988.123.456'), findsNothing);
+    expect(find.text('Gọi người nhận hàng'), findsOneWidget);
   });
 
   testWidgets('Màn 04 tự động nhắc Tài xế chụp lại sau 5 phút nếu chưa chụp',

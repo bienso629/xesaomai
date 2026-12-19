@@ -468,35 +468,6 @@ class _DriverArrivedZoneScreenState extends State<DriverArrivedZoneScreen> {
                                                 ),
                                               ],
                                             ),
-                                            const SizedBox(height: 12),
-                                            const Divider(height: 1, color: DriverColors.borderSoft),
-                                            const SizedBox(height: 12),
-                                            Row(
-                                              mainAxisAlignment:
-                                                  MainAxisAlignment.spaceBetween,
-                                              children: [
-                                                const Expanded(
-                                                  child: Text(
-                                                    'Số điện thoại người nhận',
-                                                    style: TextStyle(
-                                                      fontSize: 12.5,
-                                                      color: DriverColors.textMuted,
-                                                      fontWeight: FontWeight.w500,
-                                                    ),
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Text(
-                                                  resolvedPhone,
-                                                  style: const TextStyle(
-                                                    fontSize: 15.5,
-                                                    fontWeight: FontWeight.w800,
-                                                    color: DriverColors.warning,
-                                                    fontFeatures: DriverTypography.tabular,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
                                           ],
                                         ),
                                       ),
@@ -505,7 +476,7 @@ class _DriverArrivedZoneScreenState extends State<DriverArrivedZoneScreen> {
                                         key: const ValueKey(
                                           'arrived_call_receiver_btn',
                                         ),
-                                        label: 'Gọi người nhận hàng ($resolvedPhone)',
+                                        label: 'Gọi người nhận hàng',
                                         icon: Icons.phone_outlined,
                                         minHeight: 52,
                                         onTap: () => _handleCallReceiver(
