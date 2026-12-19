@@ -798,6 +798,9 @@ ORDER_ATTACHMENT_DDL = [
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_note TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_ocr_json JSONB",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_slip_ocr_summary TEXT",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS waiting_reason TEXT",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS waiting_recorded_at TIMESTAMP WITH TIME ZONE",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS waiting_voice_url TEXT",
     # Báo hỏng xe
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS has_breakdown BOOLEAN DEFAULT FALSE",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS breakdown_status VARCHAR(30)",
@@ -13659,6 +13662,73 @@ def _save_order_photo(order_id: int, photo_type: str, img_data: str) -> str:
     with open(filepath, "wb") as f:
         f.write(base64.b64decode(raw))
     return f"/uploads/orders/{filename}"
+
+class OrderWaitingReasonSubmit(BaseModel):
+    reason: str
+    voice_url: Optional[str] = None
+
+
+@app.post("/api/v1/orders/{order_id}/waiting-reason")
+def submit_order_waiting_reason(
+    order_id: int,
+    body: OrderWaitingReasonSubmit,
+    current_user: dict = Depends(get_current_user),
+):
+    """Tài xế gửi lý do vì sao xe đang chờ tại điểm giao."""
+    cleaned_reason = _clean(body.reason)
+    if not cleaned_reason:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn hoặc nhập lý do chờ")
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
+        order = cur.fetchone()
+        if not order:
+            raise HTTPException(status_code=404, detail="Không tìm thấy đơn hàng")
+
+        cur.execute(
+            """
+            UPDATE orders
+            SET waiting_reason = %s,
+                waiting_recorded_at = CURRENT_TIMESTAMP,
+                waiting_voice_url = COALESCE(%s, waiting_voice_url),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            RETURNING *
+            """,
+            (cleaned_reason, body.voice_url, order_id),
+        )
+        updated_order = cur.fetchone()
+        conn.commit()
+
+        # Tạo thông báo log nội bộ
+        actor = current_user.get("full_name") or current_user.get("username") or "Tài xế"
+        veh = (order.get("assigned_vehicle_plate") or "").strip()
+        ord_code = (order.get("order_code") or f"#{order_id}").strip()
+        try:
+            cur.execute(
+                """
+                INSERT INTO audit_logs (user_id, action, target_type, target_id, details)
+                VALUES (%s, 'ORDER_WAITING_REASON', 'orders', %s, %s)
+                """,
+                (current_user.get("id"), str(order_id), f"{actor} báo lý do xe {veh} chờ đơn {ord_code}: {cleaned_reason}")
+            )
+            conn.commit()
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "message": f"Đã ghi nhận lý do chờ: {cleaned_reason}",
+            "order_id": order_id,
+            "waiting_reason": cleaned_reason,
+            "waiting_recorded_at": str(updated_order.get("waiting_recorded_at")),
+        }
+    finally:
+        cur.close()
+        conn.close()
+
 
 @app.post("/api/v1/orders/{order_id}/attachment")
 def submit_order_attachment(

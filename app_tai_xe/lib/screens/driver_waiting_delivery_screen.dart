@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../services/admin_service.dart';
 import '../services/app_state.dart';
 import '../theme/driver_mobile_theme.dart';
 import '../widgets/driver_mobile_components.dart';
@@ -375,6 +376,83 @@ class _DriverWaitingDeliveryScreenState
     );
   }
 
+  Future<void> _handleSelectReason(
+    int index,
+    String label,
+    bool isVoiceTile,
+  ) async {
+    setState(() => _selectedReasonIndex = index);
+    if (isVoiceTile) {
+      showDriverFeatureInProgress(context, 'Ghi âm lý do chờ');
+      return;
+    }
+
+    final state = context.read<AppState>();
+    final trip = state.currentTrip;
+    final dynamic rawId = trip?.orderId ?? state.activeOrder?['id'];
+    final int? orderId = rawId is int ? rawId : int.tryParse((rawId ?? '').toString());
+
+    if (orderId == null || orderId <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("Đã chọn: $label (chưa có mã đơn online)"),
+          backgroundColor: DriverColors.navy,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: Text("Đang báo điều phối: $label...")),
+          ],
+        ),
+        backgroundColor: DriverColors.navy,
+        duration: const Duration(seconds: 1),
+      ),
+    );
+
+    final res = await AdminService.submitOrderWaitingReason(
+      orderId: orderId,
+      reason: label,
+    );
+
+    if (!mounted) return;
+    if (res['success'] == true) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Row(
+            children: [
+              const Icon(Icons.check_circle_rounded, color: Colors.white, size: 20),
+              const SizedBox(width: 10),
+              Expanded(child: Text("Đã báo điều phối: $label")),
+            ],
+          ),
+          backgroundColor: const Color(0xFF15803D),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res['message'] ?? "Chưa gửi được lý do chờ"),
+          backgroundColor: const Color(0xFFB91C1C),
+        ),
+      );
+    }
+  }
+
   Widget _buildReasonTile(int index) {
     final bool isSelected = _selectedReasonIndex == index;
     final bool isVoiceTile = index == _waitReasons.length - 1;
@@ -386,13 +464,7 @@ class _DriverWaitingDeliveryScreenState
       borderRadius: BorderRadius.circular(14),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: () {
-          setState(() => _selectedReasonIndex = index);
-          showDriverFeatureInProgress(
-            context,
-            isVoiceTile ? 'Ghi âm lý do chờ' : 'Gửi lý do chờ ($label)',
-          );
-        },
+        onTap: () => _handleSelectReason(index, label, isVoiceTile),
         child: Container(
           constraints: const BoxConstraints(minHeight: 72),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),

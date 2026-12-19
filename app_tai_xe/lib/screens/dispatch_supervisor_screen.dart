@@ -18897,6 +18897,21 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final rawRecPhone = (o['resolved_receiver_phone'] ?? o['receiver_phone'] ?? o['customer_phone'] ?? '').toString().trim();
     final receiverPhone = rawRecPhone.isNotEmpty ? rawRecPhone : 'Đang cập nhật';
     final deliveryHours = (o['resolved_delivery_hours'] ?? o['delivery_hours'] ?? '06:00 – 22:00').toString();
+    String formatDt(dynamic raw) {
+      final s = (raw ?? "").toString().trim();
+      if (s.isEmpty) return "--";
+      try {
+        final dt = DateTime.parse(s).toLocal();
+        final hh = dt.hour.toString().padLeft(2, "0");
+        final mi = dt.minute.toString().padLeft(2, "0");
+        final dd = dt.day.toString().padLeft(2, "0");
+        final mm = dt.month.toString().padLeft(2, "0");
+        return "$hh:$mi $dd/$mm/${dt.year}";
+      } catch (_) {
+        return s;
+      }
+    }
+
 
     showDialog(
       context: context,
@@ -19076,6 +19091,56 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                 ),
                               ],
                             ),
+                            if ((o["waiting_reason"] ?? "").toString().trim().isNotEmpty) ...[
+                              const Divider(height: 12, thickness: 0.5),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: Colors.amber.shade50,
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(color: Colors.amber.shade300),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Icon(
+                                      Icons.hourglass_top_rounded,
+                                      size: 14,
+                                      color: Colors.amber.shade900,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: RichText(
+                                        text: TextSpan(
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: Colors.amber.shade900,
+                                          ),
+                                          children: [
+                                            const TextSpan(
+                                              text: "Lý do xe chờ: ",
+                                              style: TextStyle(fontWeight: FontWeight.bold),
+                                            ),
+                                            TextSpan(
+                                              text: "${o["waiting_reason"]}",
+                                              style: const TextStyle(fontWeight: FontWeight.w600),
+                                            ),
+                                            if ((o["waiting_recorded_at"] ?? "").toString().isNotEmpty)
+                                              TextSpan(
+                                                text: " (báo lúc ${formatDt(o["waiting_recorded_at"])})",
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: Colors.grey.shade700,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),

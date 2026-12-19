@@ -2196,6 +2196,39 @@ class AdminService {
   }
 
   /// Điều phối viên duyệt / xử lý cờ kiểm tra xe 5 ảnh
+    /// Ghi nhận lý do vì sao xe đang chờ giao hàng
+  static Future<Map<String, dynamic>> submitOrderWaitingReason({
+    required int orderId,
+    required String reason,
+    String? voiceUrl,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/orders/$orderId/waiting-reason'),
+            headers: await _headers(),
+            body: jsonEncode({
+              'reason': reason,
+              'voice_url': voiceUrl,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        return {'success': true, 'data': jsonDecode(res.body)};
+      } else {
+        final err = jsonDecode(res.body);
+        return {
+          'success': false,
+          'message': err['detail'] ?? 'Lỗi ghi nhận lý do chờ',
+        };
+      }
+    } catch (e) {
+      return {'success': false, 'message': "Không thể kết nối API: $e"};
+    }
+  }
+
   static Future<Map<String, dynamic>> reviewInspection(
     int inspectionId, {
     required String flagStatus,
