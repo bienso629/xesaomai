@@ -1115,6 +1115,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               (r) =>
                   ['admin', 'manager', 'dispatcher'].contains(r.toLowerCase()),
             );
+        final canAccessZaloOaRequests =
+            state.currentUsername == 'admin' ||
+            state.userRoles.any(
+              (r) => ['admin', 'manager'].contains(r.toLowerCase()),
+            );
         // Tổng hợp danh sách tùy chọn động cho Dropdown từ dữ liệu đơn hàng, sản phẩm, xe, tài xế
         final productOptions = <String>{};
         for (final p in _products) {
@@ -2077,7 +2082,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                 ),
                               ),
                             ),
-                          if (canManageOrders)
+                          if (canAccessZaloOaRequests)
                             Tooltip(
                               message:
                                   "Xem yêu cầu đặt chuyến (số lượng xe, số tấn) của khách hàng gửi trong các nhóm Zalo OA",
