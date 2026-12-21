@@ -32,6 +32,8 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
   // Cờ ghi nhớ người dùng đã tự bật/tắt flash: khi đã tự chọn thì giữ nguyên
   // lựa chọn ở các bước tiếp theo, không áp lại mặc định của từng bước nữa.
   bool _userFlashOverride = false;
+  Offset? _focusPointOffset;
+  bool _showFocusRing = false;
   final List<PhotoMetadata> _capturedPhotos = [];
 
   // GPS thật của thiết bị: mỗi ảnh lấy tọa độ ngay lúc bấm chụp, không có thì không cho chụp tiếp
@@ -190,6 +192,9 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
       );
       final controller = CameraController(back, ResolutionPreset.high, enableAudio: false);
       await controller.initialize();
+      try {
+        await controller.setFocusMode(FocusMode.auto);
+      } catch (_) {}
       await _applyFlash(controller);
       if (!mounted) {
         controller.dispose();
@@ -226,6 +231,34 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
     }
   }
 
+  Future<void> _handleTapToFocus(TapUpDetails details, BoxConstraints constraints) async {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    final x = (details.localPosition.dx / constraints.maxWidth).clamp(0.0, 1.0);
+    final y = (details.localPosition.dy / constraints.maxHeight).clamp(0.0, 1.0);
+
+    setState(() {
+      _focusPointOffset = details.localPosition;
+      _showFocusRing = true;
+    });
+
+    try {
+      await controller.setFocusPoint(Offset(x, y));
+      await controller.setFocusMode(FocusMode.auto);
+    } catch (_) {}
+
+    try {
+      await controller.setExposurePoint(Offset(x, y));
+      await controller.setExposureMode(ExposureMode.auto);
+    } catch (_) {}
+
+    await Future.delayed(const Duration(milliseconds: 1200));
+    if (mounted) {
+      setState(() => _showFocusRing = false);
+    }
+  }
+
   Future<void> _applyFlash([CameraController? c]) async {
     final controller = c ?? _cameraController;
     if (controller == null || !controller.value.isInitialized) return;
@@ -249,6 +282,9 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
       // Android (Vivo, Oppo, Xiaomi...) tự đặt lại flash mode sau mỗi lần chụp
       // khiến lệnh tắt flash bị bỏ qua, nên phải gọi lại trước mỗi lần chụp.
       await _applyFlash(controller);
+      try {
+        await controller.setFocusMode(FocusMode.auto);
+      } catch (_) {}
       final gpsFuture = _fetchGps();
       final file = await controller.takePicture();
       // Áp dụng lại sau khi chụp để đèn preview khớp với chế độ đã chọn.
@@ -562,16 +598,63 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
   Widget _buildCameraPreview() {
     final controller = _cameraController;
     if (_isCameraReady && controller != null && controller.value.isInitialized) {
-      // Phủ kín khung hình, giữ đúng tỉ lệ ống kính
-      return ClipRect(
-        child: FittedBox(
-          fit: BoxFit.cover,
-          child: SizedBox(
-            width: controller.value.previewSize?.height ?? 1080,
-            height: controller.value.previewSize?.width ?? 1920,
-            child: CameraPreview(controller),
-          ),
-        ),
+      // Phủ kín khung hình, hỗ trợ chạm lấy nét (tap-to-focus)
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (details) => _handleTapToFocus(details, constraints),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                ClipRect(
+                  child: FittedBox(
+                    fit: BoxFit.cover,
+                    child: SizedBox(
+                      width: controller.value.previewSize?.height ?? 1080,
+                      height: controller.value.previewSize?.width ?? 1920,
+                      child: CameraPreview(controller),
+                    ),
+                  ),
+                ),
+                if (_showFocusRing && _focusPointOffset != null)
+                  Positioned(
+                    left: _focusPointOffset!.dx - 32,
+                    top: _focusPointOffset!.dy - 32,
+                    child: IgnorePointer(
+                      child: Container(
+                        width: 64,
+                        height: 64,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(color: DriverColors.orange, width: 2.2),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Colors.black38,
+                              blurRadius: 4,
+                              spreadRadius: 1,
+                            ),
+                          ],
+                        ),
+                        child: const Center(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: DriverColors.orange,
+                            ),
+                            child: SizedBox(
+                              width: 8,
+                              height: 8,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        },
       );
     }
 

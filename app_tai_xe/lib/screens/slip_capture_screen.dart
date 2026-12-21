@@ -83,6 +83,8 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
   final TextEditingController _locationController = TextEditingController();
   String _repairStatus = 'fixed';
   bool _userEditedOdo = false;
+  Offset? _focusPointOffset;
+  bool _showFocusRing = false;
   bool _isScanningOdo = false;
 
   String get _normalizedType {
@@ -378,6 +380,9 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
         enableAudio: false,
       );
       await controller.initialize();
+      try {
+        await controller.setFocusMode(FocusMode.auto);
+      } catch (_) {}
       if (!mounted) {
         controller.dispose();
         return;
@@ -391,6 +396,37 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
       if (mounted) setState(() => _permissionState = 'noCamera');
     } on CameraException {
       if (mounted) setState(() => _permissionState = 'error');
+    }
+  }
+
+  Future<void> _handleTapToFocus(
+    TapUpDetails details,
+    BoxConstraints constraints,
+  ) async {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    final x = (details.localPosition.dx / constraints.maxWidth).clamp(0.0, 1.0);
+    final y = (details.localPosition.dy / constraints.maxHeight).clamp(0.0, 1.0);
+
+    setState(() {
+      _focusPointOffset = details.localPosition;
+      _showFocusRing = true;
+    });
+
+    try {
+      await controller.setFocusPoint(Offset(x, y));
+      await controller.setFocusMode(FocusMode.auto);
+    } catch (_) {}
+
+    try {
+      await controller.setExposurePoint(Offset(x, y));
+      await controller.setExposureMode(ExposureMode.auto);
+    } catch (_) {}
+
+    await Future.delayed(const Duration(milliseconds: 1200));
+    if (mounted) {
+      setState(() => _showFocusRing = false);
     }
   }
 
@@ -462,6 +498,9 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
           );
         } catch (_) {}
       }
+      try {
+        await controller.setFocusMode(FocusMode.auto);
+      } catch (_) {}
       final file = await controller.takePicture();
       if (!mounted) return;
       setState(() {
@@ -1409,13 +1448,63 @@ class _SlipCaptureScreenState extends State<SlipCaptureScreen>
                   ClipRRect(
                     borderRadius: BorderRadius.circular(18),
                     child: (controller != null && _isCameraReady)
-                        ? FittedBox(
-                            fit: BoxFit.cover,
-                            child: SizedBox(
-                              width: controller.value.previewSize?.height ?? 720,
-                              height: controller.value.previewSize?.width ?? 1280,
-                              child: CameraPreview(controller),
-                            ),
+                        ? LayoutBuilder(
+                            builder: (context, constraints) {
+                              return GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTapUp: (details) => _handleTapToFocus(details, constraints),
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    FittedBox(
+                                      fit: BoxFit.cover,
+                                      child: SizedBox(
+                                        width: controller.value.previewSize?.height ?? 720,
+                                        height: controller.value.previewSize?.width ?? 1280,
+                                        child: CameraPreview(controller),
+                                      ),
+                                    ),
+                                    if (_showFocusRing && _focusPointOffset != null)
+                                      Positioned(
+                                        left: _focusPointOffset!.dx - 32,
+                                        top: _focusPointOffset!.dy - 32,
+                                        child: IgnorePointer(
+                                          child: Container(
+                                            width: 64,
+                                            height: 64,
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                color: DriverColors.orange,
+                                                width: 2.2,
+                                              ),
+                                              boxShadow: const [
+                                                BoxShadow(
+                                                  color: Colors.black38,
+                                                  blurRadius: 4,
+                                                  spreadRadius: 1,
+                                                ),
+                                              ],
+                                            ),
+                                            child: const Center(
+                                              child: DecoratedBox(
+                                                decoration: BoxDecoration(
+                                                  shape: BoxShape.circle,
+                                                  color: DriverColors.orange,
+                                                ),
+                                                child: SizedBox(
+                                                  width: 8,
+                                                  height: 8,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              );
+                            },
                           )
                         : Container(
                             color: DriverColors.cameraSurface,
