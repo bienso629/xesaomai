@@ -170,10 +170,12 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
         self.assertIn("Biên bản giao hàng", msg_b4)
         self.assertIn("Khách đã ký nhận đủ", msg_b4)
 
-    def test_zalo_order_push_routes_to_test_group_override(self):
+    def test_zalo_order_push_routes_to_customer_group_by_default(self):
         self.assertTrue(backend_main.ZALO_OA_ORDER_PUSH_ENABLED)
-        self.assertEqual(backend_main.ZALO_OA_ORDER_TEST_GROUP_ID, "614a90dc56b3bfede6a2")
+        self.assertEqual(backend_main.ZALO_OA_ORDER_TEST_GROUP_ID, "")
         self.assertEqual(backend_main.ZALO_OA_ORDER_TEST_GROUP_NAME, "TEST GỬI ẢNH")
+        self.assertEqual(backend_main.ZALO_OA_TEST_GROUP_ID, "614a90dc56b3bfede6a2")
+        self.assertEqual(backend_main.ZALO_OA_TEST_GROUP_NAME, "TEST GỬI ẢNH")
 
         mock_cur = MagicMock()
         order_with_real_group = {
@@ -181,7 +183,7 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
             "customer_code": "KH-REAL",
             "customer_group_id": "grp_real_customer_999",
         }
-        # Khi bật override nhóm test -> LUÔN ép gửi về nhóm TEST GỬI ẢNH, giữ nguyên tên khách hàng
+        # Mặc định (không set override nhóm test) -> gửi đúng nhóm thật của đơn/khách hàng
         with patch.object(
             backend_main,
             "_lookup_customer_zalo_info",
@@ -191,14 +193,33 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                 "customer_name": "Công ty Khách Thật",
             },
         ):
-            resolved = backend_main._resolve_order_zalo_group(mock_cur, order_with_real_group)
-        self.assertEqual(resolved["group_id"], "614a90dc56b3bfede6a2")
-        self.assertEqual(resolved["group_name"], "TEST GỬI ẢNH")
-        self.assertEqual(resolved["customer_name"], "Công ty Khách Thật")
-        self.assertTrue(resolved.get("is_test_override"))
+            resolved_prod = backend_main._resolve_order_zalo_group(mock_cur, order_with_real_group)
+        self.assertEqual(resolved_prod["group_id"], "grp_real_customer_999")
+        self.assertEqual(resolved_prod["group_name"], "NHÓM KHÁCH THẬT")
+        self.assertFalse(resolved_prod.get("is_test_override", False))
 
-        # Khi tắt override nhóm test (để rỗng) -> quay lại gửi đúng nhóm thật của đơn/khách hàng
-        with patch.object(backend_main, "ZALO_OA_ORDER_TEST_GROUP_ID", ""), \
+        # Khi đơn chưa có customer_group_id -> tự động tra cứu nhóm Zalo OA theo customer_code
+        order_without_explicit_group = {
+            "id": 1002,
+            "customer_code": "KH-REAL",
+            "customer_group_id": None,
+        }
+        with patch.object(
+            backend_main,
+            "_lookup_customer_zalo_info",
+            return_value={
+                "group_id": "grp_from_customer_table",
+                "group_name": "NHÓM TỪ KHÁCH HÀNG",
+                "customer_name": "Công ty Khách Thật",
+            },
+        ):
+            resolved_fallback = backend_main._resolve_order_zalo_group(mock_cur, order_without_explicit_group)
+        self.assertEqual(resolved_fallback["group_id"], "grp_from_customer_table")
+        self.assertEqual(resolved_fallback["group_name"], "NHÓM TỪ KHÁCH HÀNG")
+        self.assertFalse(resolved_fallback.get("is_test_override", False))
+
+        # Khi chủ động bật override nhóm test qua env -> vẫn chuyển hướng về TEST GỬI ẢNH, giữ nguyên tên khách hàng
+        with patch.object(backend_main, "ZALO_OA_ORDER_TEST_GROUP_ID", "614a90dc56b3bfede6a2"), \
              patch.object(
                  backend_main,
                  "_lookup_customer_zalo_info",
@@ -208,12 +229,13 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                      "customer_name": "Công ty Khách Thật",
                  },
              ):
-            resolved_prod = backend_main._resolve_order_zalo_group(mock_cur, order_with_real_group)
-        self.assertEqual(resolved_prod["group_id"], "grp_real_customer_999")
-        self.assertEqual(resolved_prod["group_name"], "NHÓM KHÁCH THẬT")
-        self.assertFalse(resolved_prod.get("is_test_override", False))
+            resolved = backend_main._resolve_order_zalo_group(mock_cur, order_with_real_group)
+        self.assertEqual(resolved["group_id"], "614a90dc56b3bfede6a2")
+        self.assertEqual(resolved["group_name"], "TEST GỬI ẢNH")
+        self.assertEqual(resolved["customer_name"], "Công ty Khách Thật")
+        self.assertTrue(resolved.get("is_test_override"))
 
-    def test_submit_order_attachment_pushes_only_step4_delivery_slip_to_test_group(self):
+    def test_submit_order_attachment_pushes_only_step4_delivery_slip_to_customer_group(self):
         self.assertEqual(backend_main.ZALO_OA_AUTO_PUSH_STEP_TYPES, ("delivery_slip",))
         driver = {"id": 57, "username": "taixe_test", "full_name": "Kim Vết", "roles": ["driver"]}
         base_order = {
@@ -221,7 +243,7 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
             "order_code": "SM-TEST-888",
             "assigned_vehicle_plate": "50H-449.66",
             "customer_code": "KH-SONADEZI",
-            "customer_group_id": "grp_real_should_not_receive",
+            "customer_group_id": "grp_real_customer_sonadezi",
             "product_id": None,
             "product_detail": "Xi măng PCB40 rời",
             "pickup_address": "Nhà máy Xi măng Nghi Sơn",
@@ -271,7 +293,7 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                      backend_main,
                      "_lookup_customer_zalo_info",
                      return_value={
-                         "group_id": "grp_real_should_not_receive",
+                         "group_id": "grp_real_customer_sonadezi",
                          "group_name": "KHÁCH THẬT",
                          "customer_name": "Công ty Sonadezi",
                      },
@@ -285,8 +307,8 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                 kw = dispatch_mock.call_args.kwargs
                 self.assertEqual(kw["order_id"], 888)
                 self.assertEqual(kw["ptype"], "delivery_slip")
-                self.assertEqual(kw["group_id"], "614a90dc56b3bfede6a2")
-                self.assertEqual(kw["group_name"], "TEST GỬI ẢNH")
+                self.assertEqual(kw["group_id"], "grp_real_customer_sonadezi")
+                self.assertEqual(kw["group_name"], "KHÁCH THẬT")
                 self.assertTrue(kw["image_url"].endswith(saved_rel))
                 self.assertEqual(kw["photo_path"], saved_rel)
                 self.assertIn(expected_title, kw["message_text"])
@@ -654,6 +676,7 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
             "id": 777,
             "order_code": "SM-2026-777",
             "assigned_vehicle_plate": "50H-449.66",
+            "customer_group_id": "grp_customer_777",
             "status": "in_progress",
             "pump_slip_before_photo_url": "/uploads/orders/b1.jpg",
             "weigh_slip_photo_url": "/uploads/orders/b2.jpg",
@@ -693,7 +716,7 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
         self.assertEqual(out["status"], "completed")
         self.assertEqual(out["delivery_slip_photo_url"], "/uploads/orders/b4.jpg")
         dispatch_mock.assert_called_once()
-        self.assertEqual(dispatch_mock.call_args.kwargs["group_id"], "614a90dc56b3bfede6a2")
+        self.assertEqual(dispatch_mock.call_args.kwargs["group_id"], "grp_customer_777")
         self.assertEqual(dispatch_mock.call_args.kwargs["ptype"], "delivery_slip")
         update_sql = cur.execute.call_args_list[1].args[0]
         self.assertIn("SET delivery_slip_photo_url = %s", update_sql)

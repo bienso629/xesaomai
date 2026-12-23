@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'auth_service.dart';
@@ -3366,6 +3367,184 @@ class AdminService {
       };
     } catch (e) {
       return {'success': false, 'message': 'Lỗi kết nối khi xử lý ảnh Taplo: $e'};
+    }
+  }
+
+  static Uri _driverPhotosExportUri(
+    String path, {
+    String category = 'all',
+    String? dateFrom,
+    String? dateTo,
+    String? plateNumber,
+  }) {
+    final qp = <String, String>{
+      'category': category.trim().isEmpty ? 'all' : category.trim(),
+      if (dateFrom != null && dateFrom.trim().isNotEmpty)
+        'date_from': dateFrom.trim(),
+      if (dateTo != null && dateTo.trim().isNotEmpty) 'date_to': dateTo.trim(),
+      if (plateNumber != null && plateNumber.trim().isNotEmpty)
+        'plate_number': plateNumber.trim(),
+    };
+    return Uri.parse('$baseUrl$path').replace(queryParameters: qp);
+  }
+
+  /// Lấy thống kê số lượng & dung lượng hình ảnh tài xế đã chụp (chỉ admin + manager).
+  static Future<Map<String, dynamic>> fetchDriverPhotosExportSummary({
+    String category = 'all',
+    String? dateFrom,
+    String? dateTo,
+    String? plateNumber,
+  }) async {
+    try {
+      final uri = _driverPhotosExportUri(
+        '/driver-photos/export/summary',
+        category: category,
+        dateFrom: dateFrom,
+        dateTo: dateTo,
+        plateNumber: plateNumber,
+      );
+      final res = await http
+          .get(uri, headers: await _headers())
+          .timeout(const Duration(seconds: 45));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && decoded is Map) {
+        return {
+          'ok': true,
+          'status': res.statusCode,
+          'data': Map<String, dynamic>.from(decoded),
+        };
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'ok': false,
+        'status': res.statusCode,
+        'message':
+            detail?.toString() ??
+            'Không tải được thống kê hình ảnh (${res.statusCode})',
+      };
+    } catch (e) {
+      return {
+        'ok': false,
+        'status': 0,
+        'message': 'Lỗi kết nối khi thống kê hình ảnh: $e',
+      };
+    }
+  }
+
+  /// Tải trực tiếp file ZIP hình ảnh tài xế theo kiểu streaming ra ổ đĩa cục bộ
+  /// để tránh nạp toàn bộ tệp lớn vào RAM.
+  static Future<Map<String, dynamic>> downloadDriverPhotosZipToFile({
+    required String savePath,
+    String category = 'all',
+    String? dateFrom,
+    String? dateTo,
+    String? plateNumber,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+    void Function(http.Client client)? onClientCreated,
+    bool Function()? isCancelled,
+  }) async {
+    final client = http.Client();
+    onClientCreated?.call(client);
+    IOSink? sink;
+    final outFile = File(savePath);
+    try {
+      final token = await AuthService.getToken();
+      final uri = _driverPhotosExportUri(
+        '/driver-photos/export/download',
+        category: category,
+        dateFrom: dateFrom,
+        dateTo: dateTo,
+        plateNumber: plateNumber,
+      );
+      final req = http.Request('GET', uri);
+      req.headers['Accept'] = 'application/zip, application/json';
+      if (token != null && token.isNotEmpty) {
+        req.headers['Authorization'] = 'Bearer $token';
+      }
+
+      final streamed = await client
+          .send(req)
+          .timeout(const Duration(seconds: 180));
+
+      if (streamed.statusCode == 401) {
+        await AuthService.handleUnauthorizedResponse();
+        return {
+          'ok': false,
+          'status': 401,
+          'message': 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
+        };
+      }
+
+      if (streamed.statusCode != 200) {
+        final errBytes = await streamed.stream.toBytes();
+        String msg = 'Không tải được hình ảnh (${streamed.statusCode})';
+        if (errBytes.isNotEmpty) {
+          try {
+            final decoded = jsonDecode(utf8.decode(errBytes));
+            if (decoded is Map && decoded['detail'] != null) {
+              msg = decoded['detail'].toString();
+            }
+          } catch (_) {}
+        }
+        return {'ok': false, 'status': streamed.statusCode, 'message': msg};
+      }
+
+      final totalBytes = streamed.contentLength ?? 0;
+      final photoCount =
+          int.tryParse(streamed.headers['x-photo-count'] ?? '') ?? 0;
+      await outFile.parent.create(recursive: true);
+      final activeSink = outFile.openWrite();
+      sink = activeSink;
+      int received = 0;
+
+      await for (final chunk in streamed.stream) {
+        if (isCancelled != null && isCancelled()) {
+          await activeSink.close();
+          sink = null;
+          if (await outFile.exists()) {
+            await outFile.delete();
+          }
+          return {'ok': false, 'cancelled': true, 'message': 'Đã hủy tải.'};
+        }
+        activeSink.add(chunk);
+        received += chunk.length;
+        onProgress?.call(received, totalBytes);
+      }
+
+      await activeSink.flush();
+      await activeSink.close();
+      sink = null;
+
+      return {
+        'ok': true,
+        'status': 200,
+        'saved_path': savePath,
+        'received_bytes': received,
+        'total_bytes': totalBytes > 0 ? totalBytes : received,
+        'photo_count': photoCount,
+      };
+    } catch (e) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        if (await outFile.exists()) {
+          await outFile.delete();
+        }
+      } catch (_) {}
+      if (isCancelled != null && isCancelled()) {
+        return {'ok': false, 'cancelled': true, 'message': 'Đã hủy tải.'};
+      }
+      return {
+        'ok': false,
+        'status': 0,
+        'message': 'Lỗi kết nối khi tải gói hình ảnh: $e',
+      };
+    } finally {
+      client.close();
     }
   }
 }

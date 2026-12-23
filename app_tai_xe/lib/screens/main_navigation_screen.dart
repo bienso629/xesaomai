@@ -129,6 +129,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     "Điểm Nhận / Giao Hàng",
     "Cấu Hình Kết Nối Zalo OA",
     "Lịch Sử ODO & Định Mức Vận Hành",
+    "Download Hình ảnh",
   ];
 
   String _getAppTitle() {
@@ -275,7 +276,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     if (tabIndex == 2 && !canViewFleet) {
       return;
     }
-    if (const [3, 4, 5].contains(tabIndex) && !canManageUsers) {
+    if (const [3, 4, 5, 13].contains(tabIndex) && !canManageUsers) {
       return;
     }
     setState(() {
@@ -1384,7 +1385,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
         (_activeManagementTab == 7 ||
             _activeManagementTab == 6 ||
             _activeManagementTab == 8 ||
-            _activeManagementTab == 11);
+            _activeManagementTab == 11 ||
+            _activeManagementTab == 13);
     final lowerRoles = state.userRoles.map((r) => r.toLowerCase()).toSet();
     final bool isAdmin =
         (state.currentUsername ?? '').trim().toLowerCase() == 'admin' ||
@@ -1489,6 +1491,16 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       title: "Cấu hình Proxy AI",
                       subtitle: "OpenAI Proxy, Vision, Voice",
                       onTap: () => _onSelectManagementTab(8),
+                    ),
+                  if (isManagerOrAdmin)
+                    _buildSubConfigItem(
+                      isSelected:
+                          _currentRoot == 2 && _activeManagementTab == 13,
+                      icon: Icons.download_for_offline_outlined,
+                      activeIcon: Icons.download_for_offline,
+                      title: "Download Hình ảnh",
+                      subtitle: "Tải ảnh tài xế về máy local",
+                      onTap: () => _onSelectManagementTab(13),
                     ),
                 ],
               ),

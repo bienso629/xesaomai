@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, HTTPException
 
 from zalo_order_requests_module import (
+    auto_create_waiting_orders_for_request,
     parse_zalo_customer_order_text,
     record_created_order_for_zalo_request,
     register_zalo_order_requests_routes,
@@ -360,6 +361,182 @@ class ZaloOrderRequestApiTests(unittest.TestCase):
         rp = self.client.request("PATCH", "/api/v1/zalo-oa/order-requests/1", json_body={"status": "ordered"})
         self.assertEqual(rp.status_code, 200)
         self.assertEqual(self.store["reqs"][1]["status"], "ordered")
+
+
+class _FakeAutoCreateCursor:
+    def __init__(self, store):
+        self.store = store
+        self._one = None
+
+    def execute(self, sql, params=None):
+        s = " ".join(sql.split()).lower()
+        params = params or ()
+        if "from zalo_oa_order_requests where id = %s for update" in s:
+            self._one = dict(self.store["reqs"][params[0]]) if params[0] in self.store["reqs"] else None
+        elif "from customers where code = %s" in s:
+            self._one = self.store["customers"].get(params[0])
+        elif "from locations where" in s:
+            name_q = (params[0] or "").lower()
+            self._one = self.store["locations"].get(name_q)
+        elif s.startswith("insert into orders"):
+            order_code = params[0]
+            if order_code in self.store["orders_by_code"]:
+                self._one = None
+            else:
+                oid = len(self.store["orders_by_code"]) + 1000
+                row = {
+                    "id": oid,
+                    "order_code": order_code,
+                    "customer_code": params[1],
+                    "factory_code": params[2],
+                    "product_id": params[3],
+                    "product_detail": params[4],
+                    "transport_type": params[5],
+                    "customer_group_id": params[6],
+                    "pickup_address": params[7],
+                    "pickup_lat": params[8],
+                    "pickup_lng": params[9],
+                    "pickup_radius_m": params[10],
+                    "delivery_address": params[11],
+                    "delivery_lat": params[12],
+                    "delivery_lng": params[13],
+                    "delivery_radius_m": params[14],
+                    "receiver_name": params[15],
+                    "receiver_phone": params[16],
+                    "delivery_hours": params[17],
+                    "assigned_vehicle_plate": None,
+                    "assigned_driver_id": None,
+                    "cargo_weight_tons": params[18],
+                    "status": "waiting",
+                }
+                self.store["orders_by_code"][order_code] = row
+                self._one = row
+        elif s.startswith("update zalo_oa_order_requests set created_order_ids"):
+            created_json, note_txt, rid = params
+            r = self.store["reqs"][rid]
+            r["created_order_ids"] = json.loads(created_json)
+            r["status"] = "ordered"
+            r["handled_by_name"] = "Hệ thống tự động (Zalo OA)"
+            r["handled_note"] = note_txt
+            self._one = dict(r)
+        else:
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    def fetchone(self):
+        return self._one
+
+
+class ZaloOrderAutoCreateTests(unittest.TestCase):
+    def _make_store(self):
+        return {
+            "reqs": {
+                10: {
+                    "id": 10,
+                    "group_id": "grp_1",
+                    "group_name": "Nhóm KH A",
+                    "customer_code": "KH_A",
+                    "vehicle_count": 3,
+                    "tonnage_per_vehicle": 40.0,
+                    "total_tonnage": 120.0,
+                    "product_hint": "Xi măng PCB40 Insee",
+                    "brand_hint": "Insee",
+                    "matched_product_id": 2,
+                    "transport_type_hint": "INTERNAL",
+                    "delivery_date_hint": date(2026, 12, 22),
+                    "schedule_note": "Khung giờ: 7h",
+                    "status": "pending",
+                    "created_order_ids": [],
+                    "message_sent_at": datetime(2026, 12, 21, 13, 16, tzinfo=VN_TZ),
+                }
+            },
+            "customers": {
+                "KH_A": {
+                    "code": "KH_A",
+                    "pickup_location_name": "In_Thị Vải",
+                    "delivery_location_name": "Trạm A",
+                    "product_code": "Easy Flow",
+                    "contact_person": "Anh Hùng",
+                    "phone": "0909123456",
+                }
+            },
+            "locations": {
+                "in_thị vải": {
+                    "name": "In_Thị Vải",
+                    "address": "Thị Vải",
+                    "latitude": 10.55,
+                    "longitude": 107.01,
+                    "radius_m": 500,
+                    "delivery_hours": "06:00 – 22:00",
+                    "contact_person": None,
+                    "phone": None,
+                    "mobile": None,
+                },
+                "trạm a": {
+                    "name": "Trạm A",
+                    "address": "Bình Dương",
+                    "latitude": 10.90,
+                    "longitude": 106.70,
+                    "radius_m": 300,
+                    "delivery_hours": "07:00 – 21:00",
+                    "contact_person": "Chị Lan",
+                    "phone": "0912345678",
+                    "mobile": None,
+                },
+            },
+            "orders_by_code": {},
+        }
+
+    def test_auto_creates_waiting_orders_unassigned_and_idempotent(self):
+        store = self._make_store()
+        cur = _FakeAutoCreateCursor(store)
+        created = auto_create_waiting_orders_for_request(cur, 10)
+        self.assertEqual(len(created), 3)
+        for idx, ord_row in enumerate(created, start=1):
+            self.assertEqual(ord_row["order_code"], f"ZLO-2112-R10-0{idx}")
+            self.assertEqual(ord_row["status"], "waiting")
+            self.assertIsNone(ord_row["assigned_vehicle_plate"])
+            self.assertIsNone(ord_row["assigned_driver_id"])
+            self.assertEqual(ord_row["cargo_weight_tons"], 40.0)
+            self.assertEqual(ord_row["pickup_lat"], 10.55)
+            self.assertEqual(ord_row["delivery_lat"], 10.90)
+            self.assertEqual(ord_row["receiver_name"], "Chị Lan")
+            self.assertEqual(ord_row["delivery_hours"], "07:00 – 21:00")
+        self.assertEqual(store["reqs"][10]["status"], "ordered")
+        self.assertEqual(len(store["reqs"][10]["created_order_ids"]), 3)
+
+        # Gọi lại lần 2 -> chống trùng, không tạo thêm đơn
+        created_again = auto_create_waiting_orders_for_request(cur, 10)
+        self.assertEqual(created_again, [])
+        self.assertEqual(len(store["orders_by_code"]), 3)
+
+    def test_auto_create_fallback_and_safety_cap(self):
+        store = self._make_store()
+        store["reqs"][20] = {
+            "id": 20,
+            "group_id": "grp_new",
+            "group_name": "Nhóm Chưa Khớp",
+            "customer_code": None,
+            "vehicle_count": 35,
+            "tonnage_per_vehicle": None,
+            "total_tonnage": None,
+            "product_hint": None,
+            "brand_hint": None,
+            "matched_product_id": None,
+            "transport_type_hint": "INVALID_TYPE",
+            "delivery_date_hint": None,
+            "schedule_note": None,
+            "status": "pending",
+            "created_order_ids": [],
+            "message_sent_at": datetime(2026, 12, 21, 14, 0, tzinfo=VN_TZ),
+        }
+        cur = _FakeAutoCreateCursor(store)
+        created = auto_create_waiting_orders_for_request(cur, 20, max_vehicles=20)
+        self.assertEqual(len(created), 20)
+        self.assertEqual(created[0]["pickup_address"], "Chờ cập nhật điểm nhận")
+        self.assertEqual(created[0]["delivery_address"], "Nhóm Chưa Khớp")
+        self.assertEqual(created[0]["transport_type"], "INTERNAL")
+        self.assertIsNone(created[0]["cargo_weight_tons"])
+        self.assertIn("Giới hạn an toàn 20/35 xe", store["reqs"][20]["handled_note"])
 
 
 if __name__ == "__main__":

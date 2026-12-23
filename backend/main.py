@@ -58,6 +58,18 @@ from zalo_order_requests_module import (
     record_created_order_for_zalo_request,
     register_zalo_order_requests_routes,
 )
+from driver_photos_export_module import (
+    register_driver_photos_export_routes,
+)
+from slip_reconciliation_module import (
+    apply_slip_ocr_to_order,
+    normalize_tonnage_to_tons,
+)
+from slip_watermark_module import (
+    resolve_delivery_slip_tonnage_tons,
+    resolve_local_upload_file,
+    watermark_delivery_slip_image,
+)
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY", "super-secret-taxi-logistics-key-2026")
 ALGORITHM = "HS256"
@@ -1220,7 +1232,6 @@ FUEL_REQUESTS_DDL = [
     )
     """,
     "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS fuel_tank_photo_url TEXT",
-    "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS qr_expires_at TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS cancel_reason TEXT",
     "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE fuel_requests ADD COLUMN IF NOT EXISTS cancelled_by_name VARCHAR(150)",
@@ -1340,6 +1351,81 @@ main_loop = None
 REST_SCHEDULER_INTERVAL_SECONDS = 300
 _rest_scheduler_thread_started = False
 
+
+
+WAITING_ORDERS_CHECK_INTERVAL_SECONDS = 120
+_waiting_orders_scheduler_thread_started = False
+_notified_waiting_orders = {}  # order_id: last_alert_tier (1: 60m, 2: 120m)
+
+
+def _ensure_waiting_orders_scheduler_started():
+    global _waiting_orders_scheduler_thread_started
+    if _waiting_orders_scheduler_thread_started:
+        return
+    _waiting_orders_scheduler_thread_started = True
+    threading.Thread(
+        target=_waiting_orders_scheduler_loop,
+        name="waiting-orders-scheduler",
+        daemon=True,
+    ).start()
+
+
+def _waiting_orders_scheduler_loop():
+    while True:
+        try:
+            _check_overdue_waiting_orders_tick()
+        except Exception:
+            pass
+        time.sleep(WAITING_ORDERS_CHECK_INTERVAL_SECONDS)
+
+
+def _check_overdue_waiting_orders_tick():
+    global _notified_waiting_orders
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT o.id, o.order_code, o.assigned_vehicle_plate, o.driver_name,
+                   o.delivery_address, o.arrival_photo_time, o.waiting_reason,
+                   o.waiting_recorded_at, u.phone AS driver_phone,
+                   COALESCE(NULLIF(o.receiver_phone, ''), NULLIF(l.phone, ''), NULLIF(l.mobile, '')) AS receiver_phone,
+                   COALESCE(NULLIF(o.receiver_name, ''), NULLIF(l.contact_person, '')) AS receiver_name,
+                   ROUND(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - o.arrival_photo_time)) / 60) AS waiting_minutes
+            FROM orders o
+            LEFT JOIN users u ON o.assigned_driver_id = u.id
+            LEFT JOIN locations l ON (o.delivery_address = l.name OR o.delivery_address = l.address)
+            WHERE o.arrival_photo_time IS NOT NULL
+              AND o.delivery_slip_time IS NULL
+              AND o.status NOT IN ('completed', 'delivered', 'cancelled')
+              AND EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - o.arrival_photo_time)) >= 3600
+        """)
+        rows = cur.fetchall()
+        for r in rows:
+            order_id = r.get("id")
+            minutes = int(r.get("waiting_minutes") or 0)
+            reason = (r.get("waiting_reason") or "").strip()
+            tier = 2 if minutes >= 120 else 1
+
+            if _notified_waiting_orders.get(order_id) != tier:
+                _notified_waiting_orders[order_id] = tier
+                alert_payload = {
+                    "order_id": order_id,
+                    "order_code": r.get("order_code"),
+                    "plate": r.get("assigned_vehicle_plate"),
+                    "driver_name": r.get("driver_name"),
+                    "driver_phone": r.get("driver_phone"),
+                    "delivery_address": r.get("delivery_address"),
+                    "receiver_name": r.get("receiver_name"),
+                    "receiver_phone": r.get("receiver_phone"),
+                    "waiting_minutes": minutes,
+                    "waiting_reason": reason if reason else "Tài xế chưa báo lý do",
+                    "tier": tier,
+                    "title": f"Cảnh báo xe chờ quá {2 if tier == 2 else 1} giờ" if tier == 2 else "Xe chờ lâu tại điểm giao (> 1 giờ)",
+                }
+                _emit_event("order_waiting_alert", alert_payload)
+    finally:
+        cur.close()
+        conn.close()
 
 def _ensure_rest_scheduler_started():
     """Khởi động (một lần duy nhất) luồng nền tự bật/tắt Báo nghỉ theo ngày hiệu lực."""
@@ -1524,6 +1610,7 @@ async def startup_event():
     global main_loop
     main_loop = asyncio.get_running_loop()
     _ensure_rest_scheduler_started()
+    _ensure_waiting_orders_scheduler_started()
 
 def _emit_event(event, data, target_user_id=None):
     payload = {"event": event, "data": data, "sent_at": datetime.now(timezone.utc).isoformat()}
@@ -3649,10 +3736,10 @@ def _zalo_status_payload():
         try:
             cur.execute("SELECT COUNT(*) AS cnt FROM zalo_oa_group_messages")
             total_group_messages = int((cur.fetchone() or {}).get("cnt") or 0)
-            if (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip():
+            if (ZALO_OA_TEST_GROUP_ID or "").strip():
                 cur.execute(
                     "SELECT COUNT(*) AS cnt FROM zalo_oa_group_messages WHERE group_id = %s",
-                    ((ZALO_OA_ORDER_TEST_GROUP_ID or "").strip(),),
+                    ((ZALO_OA_TEST_GROUP_ID or "").strip(),),
                 )
                 test_group_message_count = int((cur.fetchone() or {}).get("cnt") or 0)
         except Exception:
@@ -4468,7 +4555,23 @@ def _save_zalo_group_message(
         and (text_content or "").strip()
     ):
         try:
-            ingest_zalo_message_for_order_request(get_db, saved_id)
+            def _notify_auto_orders(created_list):
+                for created_ord in created_list:
+                    _emit_event(
+                        "order_created",
+                        {
+                            "id": created_ord.get("id"),
+                            "order_code": created_ord.get("order_code"),
+                            "status": created_ord.get("status") or "waiting",
+                            "source": "zalo_oa_auto",
+                        },
+                    )
+            ingest_zalo_message_for_order_request(
+                get_db,
+                saved_id,
+                auto_create_orders=True,
+                on_orders_created=_notify_auto_orders,
+            )
         except Exception as e:
             print(f"[zalo_oa_monitor] Bóc tách yêu cầu đặt hàng bỏ qua (#{saved_id}): {e}")
     return saved_id
@@ -4698,7 +4801,7 @@ def _zalo_query_saved_chat_groups(cur) -> list:
     except Exception:
         pass
 
-    test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
+    test_gid = (ZALO_OA_TEST_GROUP_ID or "").strip()
     groups = []
     for r in rows:
         gid = r["group_id"]
@@ -4762,8 +4865,8 @@ def zalo_oa_chat_groups(current_user: dict = Depends(require_dispatch_staff)):
         return {
             "connected": bool(tok_row),
             "oa_id": tok_row["oa_id"] if tok_row else None,
-            "test_group_id": (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip() or None,
-            "test_group_name": (ZALO_OA_ORDER_TEST_GROUP_NAME or "").strip() or None,
+            "test_group_id": (ZALO_OA_TEST_GROUP_ID or "").strip() or None,
+            "test_group_name": (ZALO_OA_TEST_GROUP_NAME or "").strip() or None,
             "total_messages": total_messages,
             "groups": groups,
         }
@@ -4881,7 +4984,7 @@ def zalo_oa_chat_group_messages(
 
         messages = [_serialize_zalo_group_message_row(r) for r in raw_rows]
         attach_order_requests_to_messages(cur, messages)
-        test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
+        test_gid = (ZALO_OA_TEST_GROUP_ID or "").strip()
         group_info = {
             "group_id": gid,
             "name": ((g_row or {}).get("name") or "").strip(),
@@ -5608,10 +5711,17 @@ def _find_matching_order_for_zalo_slip(
                    FROM orders
                    WHERE LOWER(TRIM(order_code)) = LOWER(TRIM(%s))
                       OR REGEXP_REPLACE(UPPER(order_code), '[^A-Z0-9]', '', 'g') = %s
-                   ORDER BY CASE WHEN status NOT IN ('completed', 'delivered', 'cancelled') THEN 0 ELSE 1 END ASC,
+                      OR (COALESCE(TRIM(weigh_slip_code), '') <> ''
+                          AND LOWER(TRIM(weigh_slip_code)) = LOWER(TRIM(%s)))
+                   ORDER BY CASE
+                                WHEN LOWER(TRIM(order_code)) = LOWER(TRIM(%s)) THEN 0
+                                WHEN REGEXP_REPLACE(UPPER(order_code), '[^A-Z0-9]', '', 'g') = %s THEN 1
+                                ELSE 2
+                            END ASC,
+                            CASE WHEN status NOT IN ('completed', 'delivered', 'cancelled') THEN 0 ELSE 1 END ASC,
                             id DESC
                    LIMIT 5""",
-                (cand, norm_cand),
+                (cand, norm_cand, cand, cand, norm_cand),
             )
         else:
             cur.execute(
@@ -5695,8 +5805,15 @@ def _find_matching_order_for_zalo_slip(
             if _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate"))
         ]
 
-        test_gid = (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip()
-        if plate_matches and group_id and group_id != test_gid:
+        test_gids = {
+            g
+            for g in (
+                (ZALO_OA_TEST_GROUP_ID or "").strip(),
+                (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip(),
+            )
+            if g
+        }
+        if plate_matches and group_id and group_id not in test_gids:
             group_matches = [
                 r for r in plate_matches
                 if (r.get("customer_group_id") or "").strip() == group_id
@@ -6045,9 +6162,7 @@ def _verify_and_complete_order_from_zalo_message(
             }
 
         saved_photo_url = _save_zalo_slip_image_to_uploads(ord_id, doc_kind or "delivery_slip", image_bytes, content_type)
-        ocr_json_str = json.dumps(extracted, ensure_ascii=False)
         ocr_summary_txt = str(ocr_res.get("summary") or "").strip()[:500] or None
-        ai_slip_code = str(extracted.get("slip_number") or extracted.get("delivery_order_no") or "").strip()[:100] or None
         auto_note = (
             f"Tự động xác thực từ {doc_label_vi} trên nhóm Zalo OA \"{gname}\" "
             f"(người gửi: {sender_name}{weight_txt})"
@@ -6055,19 +6170,41 @@ def _verify_and_complete_order_from_zalo_message(
         slip_ts = msg_sent_at or datetime.now(VN_TIMEZONE)
 
         if ord_status_cur in ("completed", "delivered"):
-            # Đơn đã Hoàn thành trước đó -> chỉ bổ sung ảnh/OCR nếu đang trống, giữ nguyên trạng thái
-            cur2.execute(
-                """UPDATE orders
-                   SET delivery_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_photo_url, '')), ''), %s),
-                       delivery_slip_time = COALESCE(delivery_slip_time, %s),
-                       delivery_slip_ocr_json = COALESCE(delivery_slip_ocr_json, %s::jsonb),
-                       delivery_slip_ocr_summary = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_ocr_summary, '')), ''), %s),
-                       weigh_slip_tonnage = COALESCE(NULLIF(weigh_slip_tonnage, 0), %s),
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = %s""",
-                (saved_photo_url, slip_ts, ocr_json_str, ocr_summary_txt, net_tons, ord_id),
+            # Đơn đã Hoàn thành trước đó -> rà soát & bổ sung đầy đủ các trường đang thiếu / chuẩn hóa kg->tấn, giữ nguyên trạng thái
+            reconcile_res = apply_slip_ocr_to_order(
+                cur2,
+                matched_ord,
+                extracted,
+                doc_kind=doc_kind or "delivery_slip",
+                ocr_summary=ocr_summary_txt,
+                photo_url=saved_photo_url,
+                fallback_time=slip_ts,
+                base_note=None,
+                set_completed=False,
+                force_overwrite_ocr=False,
+                find_vehicle_fn=_find_vehicle,
             )
-            summary_txt = f"{doc_label_vi} hợp lệ khớp đơn {ord_code} (xe {ord_plate or '--'}{weight_txt}) — đơn đã ở trạng thái Hoàn thành."
+            reconcile_note = reconcile_res.get("reconcile_summary") or ""
+            summary_txt = (
+                f"{doc_label_vi} hợp lệ khớp đơn {ord_code} (xe {ord_plate or extracted.get('plate_number') or '--'}{weight_txt}) "
+                f"— đơn đã ở trạng thái Hoàn thành."
+            )
+            if reconcile_note:
+                summary_txt = f"{summary_txt} {reconcile_note}"
+            if reconcile_res.get("updated_fields") or reconcile_res.get("warnings"):
+                try:
+                    log_driver_activity(
+                        cur2,
+                        user_id=None,
+                        username="zalo_oa_auto",
+                        full_name=actor,
+                        role_code="system",
+                        action="ORDER_ZALO_SLIP_RECONCILE",
+                        action_detail=f"{summary_txt} (Nhóm Zalo: {gname}, người gửi: {sender_name})",
+                        plate=ord_plate or (extracted.get("plate_number") or ""),
+                    )
+                except Exception:
+                    pass
             _persist_zalo_message_slip_check(
                 cur2,
                 message_id=message_id,
@@ -6080,10 +6217,29 @@ def _verify_and_complete_order_from_zalo_message(
                     "saved_photo_url": saved_photo_url,
                     "doc_kind": doc_kind,
                     "match_method": match_res.get("match_method"),
+                    "reconciled_fields": reconcile_res.get("updated_fields") or [],
+                    "reconcile_warnings": reconcile_res.get("warnings") or [],
                     "extracted": extracted,
                 },
             )
             c2.commit()
+            if reconcile_res.get("updated_fields"):
+                try:
+                    _emit_event(
+                        "order_updated",
+                        {
+                            "order_id": ord_id,
+                            "order_code": ord_code,
+                            "plate_number": ord_plate or (extracted.get("plate_number") or ""),
+                            "status": ord_status_cur,
+                            "source": "zalo_oa_group_slip_reconcile",
+                            "updated_fields": reconcile_res.get("updated_fields") or [],
+                            "group_id": gid,
+                            "message_id": message_id,
+                        },
+                    )
+                except Exception:
+                    pass
             return {
                 "success": True,
                 "message_id": message_id,
@@ -6092,71 +6248,38 @@ def _verify_and_complete_order_from_zalo_message(
                 "order_code": ord_code,
                 "order_status": ord_status_cur,
                 "summary": summary_txt,
+                "reconciled_fields": reconcile_res.get("updated_fields") or [],
+                "reconcile_warnings": reconcile_res.get("warnings") or [],
                 "extracted": extracted,
             }
 
-        # Chuyển trạng thái đơn hàng -> Hoàn thành ('completed') và gắn chứng từ + dữ liệu AI OCR
-        if doc_kind == "weigh_slip":
-            cur2.execute(
-                """UPDATE orders
-                   SET weigh_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(weigh_slip_photo_url, '')), ''), %s),
-                       weigh_slip_time = COALESCE(weigh_slip_time, %s),
-                       weigh_slip_code = COALESCE(NULLIF(TRIM(COALESCE(weigh_slip_code, '')), ''), %s),
-                       weigh_slip_tonnage = COALESCE(NULLIF(weigh_slip_tonnage, 0), %s),
-                       weigh_slip_ocr_json = %s::jsonb,
-                       weigh_slip_ocr_summary = %s,
-                       delivery_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_photo_url, '')), ''), %s),
-                       delivery_slip_time = COALESCE(delivery_slip_time, %s),
-                       delivery_slip_note = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_note, '')), ''), %s),
-                       delivery_slip_ocr_json = COALESCE(delivery_slip_ocr_json, %s::jsonb),
-                       delivery_slip_ocr_summary = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_ocr_summary, '')), ''), %s),
-                       status = 'completed',
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = %s""",
-                (
-                    saved_photo_url,
-                    slip_ts,
-                    ai_slip_code,
-                    net_tons,
-                    ocr_json_str,
-                    ocr_summary_txt,
-                    saved_photo_url,
-                    slip_ts,
-                    auto_note,
-                    ocr_json_str,
-                    ocr_summary_txt,
-                    ord_id,
-                ),
-            )
-        else:
-            cur2.execute(
-                """UPDATE orders
-                   SET delivery_slip_photo_url = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_photo_url, '')), ''), %s),
-                       delivery_slip_time = COALESCE(delivery_slip_time, %s),
-                       delivery_slip_note = COALESCE(NULLIF(TRIM(COALESCE(delivery_slip_note, '')), ''), %s),
-                       delivery_slip_ocr_json = %s::jsonb,
-                       delivery_slip_ocr_summary = %s,
-                       weigh_slip_code = COALESCE(NULLIF(TRIM(COALESCE(weigh_slip_code, '')), ''), %s),
-                       weigh_slip_tonnage = COALESCE(NULLIF(weigh_slip_tonnage, 0), %s),
-                       status = 'completed',
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = %s""",
-                (
-                    saved_photo_url,
-                    slip_ts,
-                    auto_note,
-                    ocr_json_str,
-                    ocr_summary_txt,
-                    ai_slip_code,
-                    net_tons,
-                    ord_id,
-                ),
-            )
-
+        # Chuyển trạng thái đơn hàng -> Hoàn thành ('completed') và rà soát / đồng bộ toàn bộ thông tin phiếu
+        reconcile_res = apply_slip_ocr_to_order(
+            cur2,
+            matched_ord,
+            extracted,
+            doc_kind=doc_kind or "delivery_slip",
+            ocr_summary=ocr_summary_txt,
+            photo_url=saved_photo_url,
+            fallback_time=slip_ts,
+            base_note=auto_note,
+            set_completed=True,
+            force_overwrite_ocr=True,
+            find_vehicle_fn=_find_vehicle,
+        )
+        effective_plate = (
+            reconcile_res.get("changes", {}).get("assigned_vehicle_plate", {}).get("after")
+            or ord_plate
+            or extracted.get("plate_number")
+            or ""
+        )
         summary_txt = (
-            f"Đã xác thực {doc_label_vi} hợp lệ (xe {ord_plate or extracted.get('plate_number') or '--'}{weight_txt}) "
+            f"Đã xác thực {doc_label_vi} hợp lệ (xe {effective_plate or '--'}{weight_txt}) "
             f"-> Chuyển đơn {ord_code} sang Hoàn thành."
         )
+        reconcile_note = reconcile_res.get("reconcile_summary") or ""
+        if reconcile_note:
+            summary_txt = f"{summary_txt} {reconcile_note}"
         _persist_zalo_message_slip_check(
             cur2,
             message_id=message_id,
@@ -6171,6 +6294,8 @@ def _verify_and_complete_order_from_zalo_message(
                 "match_method": match_res.get("match_method"),
                 "previous_status": ord_status_cur,
                 "new_status": "completed",
+                "reconciled_fields": reconcile_res.get("updated_fields") or [],
+                "reconcile_warnings": reconcile_res.get("warnings") or [],
                 "extracted": extracted,
             },
         )
@@ -6183,7 +6308,7 @@ def _verify_and_complete_order_from_zalo_message(
                 role_code="system",
                 action="ORDER_ZALO_SLIP_AUTO_COMPLETE",
                 action_detail=f"{summary_txt} (Nhóm Zalo: {gname}, người gửi: {sender_name})",
-                plate=ord_plate or (extracted.get("plate_number") or ""),
+                plate=effective_plate,
             )
         except Exception:
             pass
@@ -6191,9 +6316,10 @@ def _verify_and_complete_order_from_zalo_message(
         emitted_order_event = {
             "order_id": ord_id,
             "order_code": ord_code,
-            "plate_number": ord_plate,
+            "plate_number": effective_plate,
             "status": "completed",
             "source": "zalo_oa_group_slip",
+            "updated_fields": reconcile_res.get("updated_fields") or [],
             "group_id": gid,
             "message_id": message_id,
         }
@@ -7165,6 +7291,8 @@ def _save_order_slip_ocr_result(
     order_id: int,
     ptype: str,
     ocr_result: dict,
+    *,
+    actor: str = "AI OCR Phiếu giao hàng",
 ) -> None:
     if ptype not in ORDER_SLIP_OCR_STEP_TYPES:
         return
@@ -7174,12 +7302,17 @@ def _save_order_slip_ocr_result(
     summary_txt = str(ocr_result.get("summary") or "").strip()[:500]
     conn = None
     cur = None
+    emitted_event = None
     try:
         conn = get_db()
         cur = conn.cursor()
         if ptype == "weigh_slip":
             ai_slip_code = (extracted.get("slip_number") or "").strip()[:100] or None
-            ai_net_tons = extracted.get("net_weight_tons") if extracted.get("readable") else None
+            ai_net_tons = (
+                normalize_tonnage_to_tons(extracted.get("net_weight_tons"))
+                if extracted.get("readable")
+                else None
+            )
             cur.execute(
                 """UPDATE orders
                    SET weigh_slip_ocr_json = %s::jsonb,
@@ -7197,18 +7330,64 @@ def _save_order_slip_ocr_result(
                 ),
             )
         else:
-            cur.execute(
-                f"""UPDATE orders
-                    SET {ptype}_ocr_json = %s::jsonb,
-                        {ptype}_ocr_summary = %s,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s""",
-                (
-                    json.dumps(extracted, ensure_ascii=False),
-                    summary_txt or None,
-                    order_id,
-                ),
-            )
+            cur.execute("SELECT * FROM orders WHERE id = %s LIMIT 1", (order_id,))
+            ord_row = cur.fetchone()
+            if isinstance(ord_row, dict):
+                reconcile_res = apply_slip_ocr_to_order(
+                    cur,
+                    ord_row,
+                    extracted,
+                    doc_kind="delivery_slip",
+                    ocr_summary=summary_txt or None,
+                    force_overwrite_ocr=True,
+                    find_vehicle_fn=_find_vehicle,
+                )
+                if reconcile_res.get("updated_fields") or reconcile_res.get("warnings"):
+                    ord_code = str(ord_row.get("order_code") or f"#{order_id}")
+                    plate_val = str(
+                        reconcile_res.get("changes", {}).get("assigned_vehicle_plate", {}).get("after")
+                        or ord_row.get("assigned_vehicle_plate")
+                        or ""
+                    )
+                    detail_txt = (
+                        f"Rà soát phiếu giao hàng B4 đơn {ord_code}: "
+                        f"{reconcile_res.get('reconcile_summary') or 'đã đối chiếu'}"
+                    )
+                    try:
+                        log_driver_activity(
+                            cur,
+                            user_id=None,
+                            username="slip_ocr_auto",
+                            full_name=actor,
+                            role_code="system",
+                            action="ORDER_SLIP_OCR_RECONCILE",
+                            action_detail=detail_txt,
+                            plate=plate_val,
+                        )
+                    except Exception:
+                        pass
+                    if reconcile_res.get("updated_fields"):
+                        emitted_event = {
+                            "order_id": order_id,
+                            "order_code": ord_code,
+                            "plate_number": plate_val,
+                            "status": ord_row.get("status"),
+                            "source": "app_step4_slip_ocr",
+                            "updated_fields": reconcile_res.get("updated_fields") or [],
+                        }
+            else:
+                cur.execute(
+                    f"""UPDATE orders
+                        SET {ptype}_ocr_json = %s::jsonb,
+                            {ptype}_ocr_summary = %s,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s""",
+                    (
+                        json.dumps(extracted, ensure_ascii=False),
+                        summary_txt or None,
+                        order_id,
+                    ),
+                )
         conn.commit()
     except Exception as e:
         print(f"[order_slip_ocr] Không lưu được kết quả OCR {ptype} đơn #{order_id}: {e}")
@@ -7222,6 +7401,12 @@ def _save_order_slip_ocr_result(
             cur.close()
         if conn:
             conn.close()
+
+    if emitted_event is not None:
+        try:
+            _emit_event("order_updated", emitted_event)
+        except Exception:
+            pass
 
 
 def _compose_zalo_message_with_ocr(base_message: str, ocr_section: str) -> str:
@@ -7297,6 +7482,137 @@ def _enrich_order_zalo_message_with_slip_ocr(
     return base_message, None
 
 
+def _dispatch_order_slip_ocr_only_background(
+    *,
+    order_id: int,
+    ptype: str,
+    photo_path: str,
+    plate_number: Optional[str] = None,
+    order_code: Optional[str] = None,
+    actor: Optional[str] = None,
+) -> None:
+    """Chạy OCR rà soát phiếu giao hàng B4 ở luồng nền kể cả khi Zalo OA tắt hoặc chưa gắn group_id."""
+    if ptype not in ORDER_SLIP_OCR_STEP_TYPES or not (photo_path or "").strip():
+        return
+
+    def _ocr_worker():
+        try:
+            meta = DELIVERY_STEP_META.get(ptype) or {}
+            step_label = f"{meta.get('title', ptype)} ({meta.get('doc_label', 'Phiếu giao')})"
+            ocr_res = run_order_slip_ocr(
+                get_db=get_db,
+                upload_dir=UPLOAD_DIR,
+                photo_url=photo_path,
+                plate_number=plate_number,
+                order_code=order_code,
+                step_label=step_label,
+                triggered_by=actor or "Hệ thống tự động",
+            )
+            if ocr_res.get("success"):
+                _save_order_slip_ocr_result(order_id, ptype, ocr_res)
+                print(
+                    f"[order_slip_ocr] Đã rà soát OCR độc lập {ptype} đơn #{order_id} "
+                    f"(readable={ocr_res.get('readable')}, summary={ocr_res.get('summary')})"
+                )
+        except Exception as ocr_err:
+            print(f"[order_slip_ocr] Lỗi OCR độc lập {ptype} đơn #{order_id}: {ocr_err}")
+
+    threading.Thread(
+        target=_ocr_worker,
+        name=f"order-slip-ocr-{order_id}",
+        daemon=True,
+    ).start()
+
+
+def _prepare_delivery_slip_zalo_image_url(
+    *,
+    order_id: int,
+    photo_path: Optional[str],
+    fallback_image_url: str,
+    ocr_extracted: Optional[dict] = None,
+    order_row: Optional[dict] = None,
+) -> str:
+    """
+    Tạo bản sao ảnh phiếu giao hàng Bước 4 có đóng dấu watermark (Số tấn, Thời điểm giao, GPS, Địa chỉ)
+    ngay trước khi gửi lên nhóm Zalo OA. Giữ nguyên tệp ảnh gốc để phục vụ OCR lại & lưu trữ.
+    Luôn fallback an toàn về fallback_image_url nếu thiếu tệp hoặc có lỗi xử lý ảnh.
+    """
+    src_file = resolve_local_upload_file(UPLOAD_DIR, photo_path)
+    if not src_file:
+        return fallback_image_url
+
+    row = order_row if isinstance(order_row, dict) else None
+    if row is None:
+        conn = None
+        cur = None
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute(
+                """SELECT delivery_slip_time, delivery_slip_gps_captured_at,
+                          delivery_slip_gps_lat, delivery_slip_gps_lng, delivery_slip_gps_accuracy,
+                          delivery_address, weigh_slip_tonnage, cargo_weight_tons, delivery_slip_ocr_json
+                   FROM orders
+                   WHERE id = %s
+                   LIMIT 1""",
+                (order_id,),
+            )
+            fetched = cur.fetchone()
+            if isinstance(fetched, dict):
+                row = fetched
+        except Exception as db_err:
+            print(f"[slip_watermark] Không đọc được thông tin đơn #{order_id} để watermark: {db_err}")
+        finally:
+            if cur:
+                cur.close()
+            if conn:
+                conn.close()
+
+    eff_ocr = ocr_extracted
+    if not isinstance(eff_ocr, dict) and isinstance((row or {}).get("delivery_slip_ocr_json"), dict):
+        eff_ocr = row["delivery_slip_ocr_json"]
+
+    tonnage_tons = resolve_delivery_slip_tonnage_tons(
+        ocr_extracted=eff_ocr if isinstance(eff_ocr, dict) else None,
+        weigh_slip_tonnage=(row or {}).get("weigh_slip_tonnage"),
+        cargo_weight_tons=(row or {}).get("cargo_weight_tons"),
+    )
+    delivered_at_vn = _coerce_datetime_to_vn(
+        (row or {}).get("delivery_slip_time") or (row or {}).get("delivery_slip_gps_captured_at")
+    )
+    gps_lat = (row or {}).get("delivery_slip_gps_lat")
+    gps_lng = (row or {}).get("delivery_slip_gps_lng")
+    gps_acc = (row or {}).get("delivery_slip_gps_accuracy")
+    delivery_address = (row or {}).get("delivery_address")
+
+    try:
+        wm_info = watermark_delivery_slip_image(
+            src_file,
+            tonnage_tons=tonnage_tons,
+            delivered_at=delivered_at_vn,
+            gps_lat=gps_lat,
+            gps_lng=gps_lng,
+            gps_accuracy=gps_acc,
+            delivery_address=delivery_address,
+            ocr_extracted=eff_ocr if isinstance(eff_ocr, dict) else None,
+        )
+        wm_abs = os.path.realpath(wm_info["output_path"])
+        upload_base = os.path.realpath(UPLOAD_DIR)
+        rel_path = os.path.relpath(wm_abs, upload_base).replace(os.sep, "/")
+        if rel_path.startswith(".."):
+            return fallback_image_url
+        wm_url = f"{_build_public_upload_url(f'/uploads/{rel_path}')}?v={int(time.time())}"
+        print(
+            f"[slip_watermark] Đã đóng dấu ảnh B4 đơn #{order_id}: "
+            f"Số tấn={wm_info['tonnage_label']} | TG={wm_info['delivered_at_label']} | "
+            f"GPS={wm_info['gps_label']} | Địa chỉ={wm_info['address_label']} -> {rel_path}"
+        )
+        return wm_url
+    except Exception as wm_err:
+        print(f"[slip_watermark] Lỗi watermark ảnh B4 đơn #{order_id}: {wm_err}")
+        return fallback_image_url
+
+
 def _dispatch_order_step_zalo_background(
     *,
     order_id: int,
@@ -7317,13 +7633,23 @@ def _dispatch_order_step_zalo_background(
             "skipped_disabled",
             error_msg="Tính năng kết nối Zalo OA đang tắt, không thể gửi tin nhắn lên nhóm Zalo OA.",
         )
+        if ptype == "delivery_slip" and (photo_path or "").strip():
+            _dispatch_order_slip_ocr_only_background(
+                order_id=order_id,
+                ptype=ptype,
+                photo_path=photo_path,
+                plate_number=plate_number,
+                order_code=order_code,
+                actor=actor,
+            )
         return
 
     def _worker():
         try:
             final_message_text = message_text
+            ocr_extracted = None
             if ptype in ORDER_SLIP_OCR_STEP_TYPES and (photo_path or "").strip():
-                final_message_text, _ = _enrich_order_zalo_message_with_slip_ocr(
+                final_message_text, ocr_extracted = _enrich_order_zalo_message_with_slip_ocr(
                     order_id=order_id,
                     ptype=ptype,
                     base_message=message_text,
@@ -7332,7 +7658,15 @@ def _dispatch_order_step_zalo_background(
                     order_code=order_code,
                     actor=actor,
                 )
-            result = _zalo_send_group_photo_message(group_id, final_message_text, image_url=image_url)
+            target_image_url = image_url
+            if ptype == "delivery_slip" and (photo_path or "").strip():
+                target_image_url = _prepare_delivery_slip_zalo_image_url(
+                    order_id=order_id,
+                    photo_path=photo_path,
+                    fallback_image_url=image_url,
+                    ocr_extracted=ocr_extracted,
+                )
+            result = _zalo_send_group_photo_message(group_id, final_message_text, image_url=target_image_url)
             if result.get("ok"):
                 _update_order_zalo_push_result(
                     order_id,
@@ -7489,13 +7823,23 @@ class OrderZaloResendRequest(BaseModel):
 
 # Bật tính năng gửi chứng từ bước cuối (B4. Giao hàng xong / Phiếu giao) lên nhóm Zalo OA.
 # Các bước B1, B2, B3 chỉ lưu chứng từ nội bộ, KHÔNG tự động gửi lên nhóm Zalo OA.
-# Chế độ TEST: khi ZALO_OA_ORDER_TEST_GROUP_ID khác rỗng, bước B4 luôn định tuyến về
-# nhóm test "TEST GỬI ẢNH" (KHÔNG gửi sang nhóm khách hàng thực tế).
+# ZALO_OA_TEST_GROUP_ID chỉ dùng để ghim nhóm test nội bộ trong Hội thoại Zalo OA & thống kê,
+# KHÔNG dùng để ép chuyển hướng ảnh đơn hàng.
+# Mặc định ZALO_OA_ORDER_TEST_GROUP_ID để rỗng để gửi thẳng vào đúng nhóm Zalo OA của khách hàng;
+# chỉ khi cấu hình tường minh biến môi trường này mới chuyển hướng sang nhóm test.
 ZALO_OA_ORDER_PUSH_ENABLED = True
 ZALO_OA_AUTO_PUSH_STEP_TYPES = ("delivery_slip",)
+ZALO_OA_TEST_GROUP_ID = os.getenv(
+    "ZALO_OA_TEST_GROUP_ID",
+    "614a90dc56b3bfede6a2",
+).strip()
+ZALO_OA_TEST_GROUP_NAME = os.getenv(
+    "ZALO_OA_TEST_GROUP_NAME",
+    "TEST GỬI ẢNH",
+).strip()
 ZALO_OA_ORDER_TEST_GROUP_ID = os.getenv(
     "ZALO_OA_ORDER_TEST_GROUP_ID",
-    "614a90dc56b3bfede6a2",
+    "",
 ).strip()
 ZALO_OA_ORDER_TEST_GROUP_NAME = os.getenv(
     "ZALO_OA_ORDER_TEST_GROUP_NAME",
@@ -7588,8 +7932,18 @@ def resend_order_step_to_zalo(
             existing_ocr_json=existing_ocr_json if isinstance(existing_ocr_json, dict) else None,
         )
 
+    target_img_url = public_img
+    if ptype == "delivery_slip":
+        target_img_url = _prepare_delivery_slip_zalo_image_url(
+            order_id=order_id,
+            photo_path=photo_url,
+            fallback_image_url=public_img,
+            ocr_extracted=ocr_extracted,
+            order_row=ord_row,
+        )
+
     try:
-        res = _zalo_send_group_photo_message(group_id, msg_text, image_url=public_img)
+        res = _zalo_send_group_photo_message(group_id, msg_text, image_url=target_img_url)
     except ZaloAuthRequired as e:
         _update_order_zalo_push_result(order_id, ptype, "skipped_no_auth", error_msg=str(e)[:500])
         raise HTTPException(status_code=409, detail=str(e))
@@ -10952,20 +11306,6 @@ def _format_fuel_request_row(row: dict, include_qr_for_manager: bool = False) ->
     return item
 
 
-def _auto_expire_stale_fuel_requests(cur):
-    try:
-        cur.execute(
-            """UPDATE fuel_requests
-               SET status = 'expired',
-                   updated_at = CURRENT_TIMESTAMP
-               WHERE status = 'approved'
-                 AND qr_expires_at IS NOT NULL
-                 AND qr_expires_at < CURRENT_TIMESTAMP"""
-        )
-    except Exception as e:
-        pass
-
-
 def _fetch_fuel_requests(
     cur,
     request_id: Optional[int] = None,
@@ -10979,7 +11319,6 @@ def _fetch_fuel_requests(
     limit: int = 100,
     include_qr_for_manager: bool = False,
 ):
-    _auto_expire_stale_fuel_requests(cur)
     sql = """
         SELECT fr.*,
                COALESCE(gs.name, fr.gas_station_name) AS resolved_gas_station_name,
@@ -11483,7 +11822,6 @@ def review_fuel_request(
                    approved_by_name = %s,
                    approved_note = %s,
                    approved_at = CURRENT_TIMESTAMP,
-                   qr_expires_at = CURRENT_TIMESTAMP + INTERVAL '45 minutes',
                    updated_at = CURRENT_TIMESTAMP
                WHERE id = %s""",
             (
@@ -11807,7 +12145,7 @@ def cancel_fuel_request(
         conn.close()
 
 
-VALID_FUEL_REQUEST_STATUSES = ("pending", "approved", "completed", "rejected", "expired", "cancelled")
+VALID_FUEL_REQUEST_STATUSES = ("pending", "approved", "completed", "rejected", "cancelled")
 
 
 @app.put("/api/v1/fuel-requests/{request_id}")
@@ -12119,6 +12457,13 @@ register_zalo_order_requests_routes(
     require_dispatch_staff=require_dispatch_staff,
 )
 
+register_driver_photos_export_routes(
+    app,
+    get_db=get_db,
+    get_current_user=get_current_user,
+    upload_dir=UPLOAD_DIR,
+)
+
 @app.get("/api/v1/reports/summary")
 def get_reports_summary(current_user: dict = Depends(get_current_user)):
     sync_fleet_vehicles()
@@ -12316,10 +12661,21 @@ def get_orders(current_user: dict = Depends(get_current_user)):
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
-        SELECT o.*, p.name as product_name, u.full_name as driver_name
+        SELECT o.*, p.name as product_name, u.full_name as driver_name,
+               COALESCE(NULLIF(o.receiver_name, ''), NULLIF(l.contact_person, ''), NULLIF(c.contact_person, '')) as resolved_receiver_name,
+               COALESCE(NULLIF(o.receiver_phone, ''), NULLIF(l.phone, ''), NULLIF(l.mobile, ''), NULLIF(c.phone, '')) as resolved_receiver_phone,
+               COALESCE(NULLIF(o.delivery_hours, ''), NULLIF(l.delivery_hours, ''), '06:00 – 22:00') as resolved_delivery_hours,
+               u.phone as driver_phone,
+               CASE 
+                 WHEN o.arrival_photo_time IS NOT NULL AND o.delivery_slip_time IS NULL AND o.status NOT IN ('completed', 'delivered', 'cancelled')
+                 THEN ROUND(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - o.arrival_photo_time)) / 60)
+                 ELSE NULL
+               END as waiting_minutes
         FROM orders o
         LEFT JOIN products p ON o.product_id = p.id
         LEFT JOIN users u ON o.assigned_driver_id = u.id
+        LEFT JOIN customers c ON o.customer_code = c.code
+        LEFT JOIN locations l ON (o.delivery_address = l.name OR o.delivery_address = l.address)
         ORDER BY o.id DESC
     """)
     orders = cur.fetchall()
@@ -12972,17 +13328,23 @@ def update_order(order_id: int, o: OrderUpdate, current_user: dict = Depends(get
         # Giữ nguyên xe thì giữ nguyên tài xế đang có của đơn; assigned_driver_id gửi lên bị bỏ qua.
         if o.assigned_vehicle_plate is not None:
             new_plate = o.assigned_vehicle_plate.strip()
-            v_info = _find_vehicle(cur, new_plate)
-            resolved_plate = v_info["plate_number"] if v_info else new_plate
-            if resolved_plate != (existing.get("assigned_vehicle_plate") or "").strip():
-                # Xe đang "Tạm ngừng hoạt động" (Báo nghỉ) thì không thể gán đơn hàng cho xe đó
-                # (chỉ áp dụng với xe có trong Đội xe; xe nhập tự do sẽ không tra thấy xe)
-                if _vehicle_is_resting(cur, resolved_plate):
-                    raise HTTPException(status_code=409, detail=_vehicle_resting_reason(resolved_plate, cur))
-                fields.append("assigned_vehicle_plate = %s")
-                values.append(resolved_plate)
-                fields.append("assigned_driver_id = %s")
-                values.append(v_info.get("default_driver_id") if v_info else None)
+            existing_plate = (existing.get("assigned_vehicle_plate") or "").strip()
+            if new_plate:
+                v_info = _find_vehicle(cur, new_plate)
+                resolved_plate = v_info["plate_number"] if v_info else new_plate
+                if resolved_plate != existing_plate:
+                    # Xe đang "Tạm ngừng hoạt động" (Báo nghỉ) thì không thể gán đơn hàng cho xe đó
+                    # (chỉ áp dụng với xe có trong Đội xe; xe nhập tự do sẽ không tra thấy xe)
+                    if _vehicle_is_resting(cur, resolved_plate):
+                        raise HTTPException(status_code=409, detail=_vehicle_resting_reason(resolved_plate, cur))
+                    fields.append("assigned_vehicle_plate = %s")
+                    values.append(resolved_plate)
+                    fields.append("assigned_driver_id = %s")
+                    values.append(v_info.get("default_driver_id") if v_info else None)
+                    # Đơn tự tạo từ Zalo OA ('waiting') khi Điều phối gắn xe sẽ tự chuyển 'assigned'
+                    if (existing.get("status") or "").strip().lower() == "waiting" and norm_status is None:
+                        fields.append("status = %s")
+                        values.append("assigned")
         if o.cargo_weight_tons is not None:
             fields.append("cargo_weight_tons = %s")
             values.append(o.cargo_weight_tons)
@@ -13845,6 +14207,7 @@ def submit_order_attachment(
                 (saved_path, actor, payload.note, manual_odo_km, *gps_params, order_id),
             )
         elif ptype == "weigh_slip":
+            normalized_tonnage = normalize_tonnage_to_tons(payload.tonnage) if payload.tonnage is not None else None
             cur.execute(
                 f"""
                 UPDATE orders
@@ -13860,7 +14223,7 @@ def submit_order_attachment(
                 WHERE id = %s
                 RETURNING *
                 """,
-                (saved_path, payload.tonnage, payload.slip_code, *gps_params, order_id),
+                (saved_path, normalized_tonnage, payload.slip_code, *gps_params, order_id),
             )
         elif ptype == "arrival_photo":
             cur.execute(
@@ -14069,6 +14432,16 @@ def submit_order_attachment(
         # Đẩy thông báo + ảnh chứng từ 4 bước giao hàng sang nhóm Zalo OA trên luồng nền sau khi commit
         if zalo_push_job is not None:
             _dispatch_order_step_zalo_background(**zalo_push_job)
+        elif ptype == "delivery_slip":
+            # Kể cả khi chưa gắn nhóm Zalo OA hoặc tắt push Zalo, vẫn chạy OCR nền để rà soát & cập nhật đơn hàng
+            _dispatch_order_slip_ocr_only_background(
+                order_id=order_id,
+                ptype=ptype,
+                photo_path=saved_path,
+                plate_number=veh_plate,
+                order_code=ord_code,
+                actor=actor,
+            )
 
         # Nếu là B1/B3 chụp Taplo mà tài xế chưa nhập tay số km -> chạy OCR nền bổ sung
         if ptype in ("pump_slip_before", "arrival_photo") and manual_odo_km is None and veh_plate:

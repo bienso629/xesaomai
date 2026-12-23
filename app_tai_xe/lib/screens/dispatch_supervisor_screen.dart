@@ -3,9 +3,11 @@ import 'locations_screen.dart';
 import 'fuel_request_history_screen.dart';
 import 'zalo_oa_config_screen.dart';
 import 'odo_history_screen.dart';
+import 'driver_photos_download_screen.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -798,6 +800,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           return _buildOverviewTab(state);
         }
         return OdoHistoryScreen(onCountChanged: widget.onOdoCountChanged);
+      case 13:
+        if (!DriverPhotosDownloadScreen.canAccess(state)) {
+          return _buildOverviewTab(state);
+        }
+        return const DriverPhotosDownloadScreen();
       default:
         return _buildOverviewTab(state);
     }
@@ -18821,7 +18828,28 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       photoGeoLabel: _geoSummary(o, 'delivery_slip'),
     );
 
-    final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
+        final rawWaitMins = o['waiting_minutes'];
+    int waitMins = 0;
+    if (rawWaitMins != null) {
+      waitMins = int.tryParse(rawWaitMins.toString()) ?? 0;
+    } else if (arrivalUrl.isNotEmpty && delivUrl.isEmpty) {
+      final arrTimeStr = (o['arrival_photo_time'] ?? '').toString();
+      if (arrTimeStr.isNotEmpty) {
+        try {
+          final dt = DateTime.parse(arrTimeStr);
+          waitMins = DateTime.now().difference(dt).inMinutes;
+        } catch (_) {}
+      }
+    }
+    final orderStatus = (o['status'] ?? '').toString().toLowerCase();
+    final bool isWaitingOverdue = waitMins >= 60 && delivUrl.isEmpty && orderStatus != 'completed' && orderStatus != 'cancelled';
+    final rawWaitReason = (o['waiting_reason'] ?? '').toString().trim();
+    final bool hasReportedReason = rawWaitReason.isNotEmpty;
+    final int waitHours = waitMins ~/ 60;
+    final int waitRemainM = waitMins % 60;
+    final String waitTimeStr = waitHours >= 1 ? '${waitHours}h' + (waitRemainM > 0 ? '${waitRemainM}p' : '') : '${waitMins}p';
+
+final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -18842,6 +18870,48 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
             Expanded(child: b4Badge),
           ],
         ),
+        if (isWaitingOverdue) ...[
+          const SizedBox(height: 4),
+          InkWell(
+            onTap: () => _showOrderAttachmentsDialog(o),
+            borderRadius: BorderRadius.circular(4),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3.5),
+              decoration: BoxDecoration(
+                color: waitMins >= 120 ? Colors.red.shade50 : Colors.amber.shade50,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: waitMins >= 120 ? Colors.red.shade300 : Colors.amber.shade400,
+                  width: 1,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    waitMins >= 120 ? Icons.warning_amber_rounded : Icons.hourglass_top_rounded,
+                    size: 13,
+                    color: waitMins >= 120 ? Colors.red.shade800 : Colors.amber.shade900,
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      waitMins >= 120
+                          ? 'CẢNH BÁO: Chờ > 2h ($waitTimeStr)' + (hasReportedReason ? ' • $rawWaitReason' : ' • Chưa báo lý do')
+                          : 'Xe chờ $waitTimeStr' + (hasReportedReason ? ' • $rawWaitReason' : ' • Chưa báo lý do'),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                        color: waitMins >= 120 ? Colors.red.shade900 : Colors.amber.shade900,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (hasExtraIncident) ...[
           const SizedBox(height: 3),
           Row(
@@ -19096,56 +19166,114 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                 ),
                               ],
                             ),
-                            if ((o["waiting_reason"] ?? "").toString().trim().isNotEmpty) ...[
-                              const Divider(height: 12, thickness: 0.5),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                                decoration: BoxDecoration(
-                                  color: Colors.amber.shade50,
-                                  borderRadius: BorderRadius.circular(4),
-                                  border: Border.all(color: Colors.amber.shade300),
-                                ),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
+                            // Cảnh báo xe chờ quá giờ hoặc lý do xe chờ
+                            Builder(
+                              builder: (context) {
+                                final rawWaitMins = o['waiting_minutes'];
+                                int waitM = 0;
+                                if (rawWaitMins != null) {
+                                  waitM = int.tryParse(rawWaitMins.toString()) ?? 0;
+                                } else {
+                                  final arrTimeStr = (o['arrival_photo_time'] ?? '').toString();
+                                  final delivTimeStr = (o['delivery_slip_photo_url'] ?? '').toString();
+                                  if (arrTimeStr.isNotEmpty && delivTimeStr.isEmpty) {
+                                    try {
+                                      waitM = DateTime.now().difference(DateTime.parse(arrTimeStr)).inMinutes;
+                                    } catch (_) {}
+                                  }
+                                }
+                                final hasWaitReason = (o['waiting_reason'] ?? '').toString().trim().isNotEmpty;
+                                final isOverdue = waitM >= 60;
+                                if (!hasWaitReason && !isOverdue) return const SizedBox.shrink();
+
+                                final isCrit = waitM >= 120;
+                                final waitH = waitM ~/ 60;
+                                final waitRem = waitM % 60;
+                                final waitDur = waitH >= 1 ? "${waitH}h${waitRem > 0 ? '${waitRem}p' : ''}" : '${waitM}p';
+
+                                return Column(
                                   children: [
-                                    Icon(
-                                      Icons.hourglass_top_rounded,
-                                      size: 14,
-                                      color: Colors.amber.shade900,
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Expanded(
-                                      child: RichText(
-                                        text: TextSpan(
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            color: Colors.amber.shade900,
-                                          ),
-                                          children: [
-                                            const TextSpan(
-                                              text: "Lý do xe chờ: ",
-                                              style: TextStyle(fontWeight: FontWeight.bold),
-                                            ),
-                                            TextSpan(
-                                              text: "${o["waiting_reason"]}",
-                                              style: const TextStyle(fontWeight: FontWeight.w600),
-                                            ),
-                                            if ((o["waiting_recorded_at"] ?? "").toString().isNotEmpty)
-                                              TextSpan(
-                                                text: " (báo lúc ${formatDt(o["waiting_recorded_at"])})",
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  color: Colors.grey.shade700,
+                                    const Divider(height: 12, thickness: 0.5),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                      decoration: BoxDecoration(
+                                        color: isCrit ? Colors.red.shade50 : (isOverdue ? Colors.amber.shade50 : Colors.blue.shade50),
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(
+                                          color: isCrit ? Colors.red.shade300 : (isOverdue ? Colors.amber.shade400 : Colors.blue.shade200),
+                                        ),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Icon(
+                                                isCrit ? Icons.warning_rounded : Icons.hourglass_top_rounded,
+                                                size: 15,
+                                                color: isCrit ? Colors.red.shade900 : Colors.amber.shade900,
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Expanded(
+                                                child: Text(
+                                                  isCrit
+                                                      ? 'CẢNH BÁO NGHẼN HÀNG: Xe đang chờ ${waitDur}!'
+                                                      : (isOverdue ? 'Xe đang chờ giao hàng (${waitDur})' : 'Tài xế đã báo lý do chờ'),
+                                                  style: TextStyle(
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.bold,
+                                                    color: isCrit ? Colors.red.shade900 : Colors.amber.shade900,
+                                                  ),
                                                 ),
                                               ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            hasWaitReason
+                                                ? 'Lý do: ${o["waiting_reason"]}' + ((o["waiting_recorded_at"] ?? "").toString().isNotEmpty ? ' (báo lúc ${formatDt(o["waiting_recorded_at"])})' : '')
+                                                : 'Tài xế chưa báo lý do trên app (Hệ thống tự động đếm giờ từ lúc vào vùng)',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              color: isCrit ? Colors.red.shade900 : Colors.black87,
+                                              fontWeight: hasWaitReason ? FontWeight.w600 : FontWeight.normal,
+                                            ),
+                                          ),
+                                          if (isOverdue) ...[
+                                            const SizedBox(height: 8),
+                                            Wrap(
+                                              spacing: 8,
+                                              runSpacing: 6,
+                                              children: [
+                                                if (receiverPhone != 'Đang cập nhật' && receiverPhone.isNotEmpty)
+                                                  OutlinedButton.icon(
+                                                    onPressed: () async {
+                                                      final cleanPhone = receiverPhone.replaceAll(RegExp(r'[^0-9+]'), '');
+                                                      final uri = Uri(scheme: 'tel', path: cleanPhone);
+                                                      if (await canLaunchUrl(uri)) {
+                                                        await launchUrl(uri);
+                                                      }
+                                                    },
+                                                    style: OutlinedButton.styleFrom(
+                                                      foregroundColor: Colors.teal.shade800,
+                                                      side: BorderSide(color: Colors.teal.shade400),
+                                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                                      minimumSize: Size.zero,
+                                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                                    ),
+                                                    icon: const Icon(Icons.phone_in_talk, size: 13),
+                                                    label: Text('Gọi Người nhận (${receiverName}: ${receiverPhone})', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                                  ),
+                                              ],
+                                            ),
                                           ],
-                                        ),
+                                        ],
                                       ),
                                     ),
                                   ],
-                                ),
-                              ),
-                            ],
+                                );
+                              },
+                            ),
                           ],
                         ),
                       ),

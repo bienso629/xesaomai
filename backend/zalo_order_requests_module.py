@@ -783,17 +783,277 @@ def _ingest_msg_row_with_cursor(
     return int(row["id"]) if row and row.get("id") is not None else None
 
 
+def _lookup_location_details(cur, loc_name: Optional[str], kind_hint: str) -> Dict[str, Any]:
+    name_clean = (loc_name or "").strip()
+    if not name_clean:
+        return {}
+    try:
+        cur.execute(
+            """SELECT name, address, latitude, longitude, radius_m,
+                      delivery_hours, contact_person, phone, mobile
+               FROM locations
+               WHERE LOWER(TRIM(COALESCE(name, ''))) = LOWER(%s)
+                  OR LOWER(TRIM(COALESCE(address, ''))) = LOWER(%s)
+               ORDER BY CASE WHEN UPPER(COALESCE(kind, '')) = %s THEN 0 ELSE 1 END, id ASC
+               LIMIT 1""",
+            (name_clean, name_clean, kind_hint.upper()),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else {}
+    except Exception:
+        return {}
+
+
+def auto_create_waiting_orders_for_request(
+    cur,
+    request_id: int,
+    *,
+    max_vehicles: int = 20,
+) -> List[Dict[str, Any]]:
+    """Tự động tạo các đơn hàng ở trạng thái 'waiting' (chưa gắn xe & tài xế) từ yêu cầu Zalo OA.
+
+    Đảm bảo idempotent: khóa dòng FOR UPDATE và bỏ qua nếu yêu cầu đã có đơn trong created_order_ids
+    hoặc không còn ở trạng thái 'pending'.
+    """
+    cur.execute(
+        "SELECT * FROM zalo_oa_order_requests WHERE id = %s FOR UPDATE",
+        (request_id,),
+    )
+    req_row = cur.fetchone()
+    if not req_row:
+        return []
+    req = dict(req_row)
+
+    cur_status = (req.get("status") or "pending").strip().lower()
+    if cur_status != "pending":
+        return []
+
+    existing = req.get("created_order_ids")
+    if isinstance(existing, str):
+        try:
+            existing = json.loads(existing)
+        except Exception:
+            existing = []
+    if isinstance(existing, list) and len(existing) > 0:
+        return []
+
+    raw_veh_count = req.get("vehicle_count")
+    try:
+        desired_count = int(raw_veh_count) if raw_veh_count is not None else 1
+    except Exception:
+        desired_count = 1
+    if desired_count < 1:
+        desired_count = 1
+    capped_count = min(desired_count, max(1, int(max_vehicles)))
+
+    ton_per_v = req.get("tonnage_per_vehicle")
+    tot_ton = req.get("total_tonnage")
+    try:
+        cargo_weight: Optional[float] = float(ton_per_v) if ton_per_v is not None else None
+    except Exception:
+        cargo_weight = None
+    if cargo_weight is None and tot_ton is not None:
+        try:
+            cargo_weight = round(float(tot_ton) / float(desired_count), 2)
+        except Exception:
+            cargo_weight = None
+    if cargo_weight is not None and cargo_weight <= 0:
+        cargo_weight = None
+
+    cust_code = (req.get("customer_code") or "").strip() or None
+    cust_pickup_name = None
+    cust_delivery_name = None
+    cust_product_code = None
+    cust_contact_person = None
+    cust_phone = None
+    if cust_code:
+        try:
+            cur.execute(
+                """SELECT code, pickup_location_name, delivery_location_name, product_code,
+                          contact_person, phone
+                   FROM customers
+                   WHERE code = %s
+                   LIMIT 1""",
+                (cust_code,),
+            )
+            crow = cur.fetchone()
+            if crow:
+                cust_pickup_name = (crow.get("pickup_location_name") or "").strip() or None
+                cust_delivery_name = (crow.get("delivery_location_name") or "").strip() or None
+                cust_product_code = (crow.get("product_code") or "").strip() or None
+                cust_contact_person = (crow.get("contact_person") or "").strip() or None
+                cust_phone = (crow.get("phone") or "").strip() or None
+        except Exception:
+            pass
+
+    brand_hint = (req.get("brand_hint") or "").strip() or None
+    group_name = (req.get("group_name") or "").strip() or None
+    group_id = (req.get("group_id") or "").strip()[:100] or None
+
+    pickup_address = (
+        cust_pickup_name
+        or (f"Nhà máy {brand_hint}" if brand_hint else None)
+        or "Chờ cập nhật điểm nhận"
+    )
+    delivery_address = (
+        cust_delivery_name
+        or group_name
+        or "Chờ cập nhật điểm giao"
+    )
+
+    pickup_loc = _lookup_location_details(cur, cust_pickup_name, "PICKUP")
+    delivery_loc = _lookup_location_details(cur, cust_delivery_name, "DELIVERY")
+
+    factory_code = (cust_code or brand_hint or group_name or "ZALO_OA")[:50]
+    transport_type = (req.get("transport_type_hint") or "INTERNAL").strip().upper()
+    if transport_type not in ("INTERNAL", "RENTAL", "CUSTOMER_SELF"):
+        transport_type = "INTERNAL"
+
+    prod_base = (req.get("product_hint") or cust_product_code or "").strip()
+    sched_note = (req.get("schedule_note") or "").strip()
+    deliv_date = req.get("delivery_date_hint")
+    detail_parts: List[str] = []
+    if prod_base:
+        detail_parts.append(prod_base)
+    if deliv_date:
+        try:
+            detail_parts.append(f"Giao {deliv_date.strftime('%d/%m/%Y')}")
+        except Exception:
+            pass
+    if sched_note:
+        detail_parts.append(sched_note)
+    product_detail = " | ".join(detail_parts)[:255] or None
+
+    receiver_name = (
+        (delivery_loc.get("contact_person") or "").strip()
+        or cust_contact_person
+        or None
+    )
+    if receiver_name:
+        receiver_name = receiver_name[:150]
+    receiver_phone = (
+        (delivery_loc.get("phone") or delivery_loc.get("mobile") or "").strip()
+        or cust_phone
+        or None
+    )
+    if receiver_phone:
+        receiver_phone = receiver_phone[:50]
+    delivery_hours = (delivery_loc.get("delivery_hours") or "").strip()[:100] or None
+
+    ref_dt = _coerce_vn_dt(req.get("message_sent_at") or req.get("created_at")) or datetime.now(VN_TZ)
+    day_tag = ref_dt.strftime("%d%m")
+
+    created_orders: List[Dict[str, Any]] = []
+    order_entries: List[Dict[str, Any]] = []
+
+    for idx in range(1, capped_count + 1):
+        suffix = f"-{idx:02d}" if capped_count > 1 else ""
+        order_code = f"ZLO-{day_tag}-R{request_id}{suffix}"[:50]
+        cur.execute(
+            """INSERT INTO orders (
+                   order_code, customer_code, factory_code, product_id, product_detail,
+                   transport_type, customer_group_id,
+                   pickup_address, pickup_lat, pickup_lng, pickup_radius_m,
+                   delivery_address, delivery_lat, delivery_lng, delivery_radius_m,
+                   receiver_name, receiver_phone, delivery_hours,
+                   assigned_vehicle_plate, assigned_driver_id,
+                   cargo_weight_tons, status
+               )
+               VALUES (
+                   %s, %s, %s, %s, %s,
+                   %s, %s,
+                   %s, %s, %s, %s,
+                   %s, %s, %s, %s,
+                   %s, %s, %s,
+                   NULL, NULL,
+                   %s, 'waiting'
+               )
+               ON CONFLICT (order_code) DO NOTHING
+               RETURNING *""",
+            (
+                order_code,
+                cust_code,
+                factory_code,
+                req.get("matched_product_id"),
+                product_detail,
+                transport_type,
+                group_id,
+                pickup_address,
+                pickup_loc.get("latitude"),
+                pickup_loc.get("longitude"),
+                pickup_loc.get("radius_m"),
+                delivery_address,
+                delivery_loc.get("latitude"),
+                delivery_loc.get("longitude"),
+                delivery_loc.get("radius_m"),
+                receiver_name,
+                receiver_phone,
+                delivery_hours,
+                cargo_weight,
+            ),
+        )
+        created_row = cur.fetchone()
+        if not created_row:
+            continue
+        created_dict = dict(created_row)
+        created_orders.append(created_dict)
+        order_entries.append(
+            {
+                "id": created_dict.get("id"),
+                "order_code": created_dict.get("order_code") or order_code,
+                "vehicle_plate": "",
+                "cargo_weight_tons": created_dict.get("cargo_weight_tons"),
+                "created_at": datetime.now(VN_TZ).isoformat(),
+                "auto_created": True,
+            }
+        )
+
+    if order_entries:
+        note_parts = [
+            f"Tự động tạo {len(order_entries)} đơn chờ Điều phối gắn xe và tài xế."
+        ]
+        if desired_count > capped_count:
+            note_parts.append(
+                f"Giới hạn an toàn {capped_count}/{desired_count} xe, vui lòng kiểm tra lại."
+            )
+        if not cust_code:
+            note_parts.append("Chưa khớp mã khách hàng, cần kiểm tra điểm nhận/giao.")
+        if cargo_weight is None:
+            note_parts.append("Chưa rõ số tấn/xe.")
+        cur.execute(
+            """UPDATE zalo_oa_order_requests
+               SET created_order_ids = %s::jsonb,
+                   status = 'ordered',
+                   handled_by_name = 'Hệ thống tự động (Zalo OA)',
+                   handled_note = %s,
+                   handled_at = CURRENT_TIMESTAMP,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = %s""",
+            (
+                json.dumps(order_entries, ensure_ascii=False),
+                " ".join(note_parts),
+                request_id,
+            ),
+        )
+
+    return created_orders
+
+
 def ingest_zalo_message_for_order_request(
     get_db: Callable[[], Any],
     message_id: int,
     *,
     force_reparse: bool = False,
+    auto_create_orders: bool = True,
+    on_orders_created: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
 ) -> Optional[int]:
-    """Phân tích 1 bản ghi trong zalo_oa_group_messages và upsert vào zalo_oa_order_requests nếu là tin đặt hàng."""
+    """Phân tích 1 bản ghi trong zalo_oa_group_messages, upsert vào zalo_oa_order_requests
+    và tự động tạo đơn 'waiting' (chưa gắn xe & tài xế) nếu bật auto_create_orders."""
     if not message_id:
         return None
     conn = get_db()
     cur = conn.cursor()
+    created_orders: List[Dict[str, Any]] = []
     try:
         cur.execute(
             """SELECT m.id, m.group_id, m.direction, m.sender_id, m.sender_name,
@@ -814,8 +1074,9 @@ def ingest_zalo_message_for_order_request(
         req_id = _ingest_msg_row_with_cursor(
             cur, dict(msg), staff_names, force_reparse=force_reparse
         )
+        if req_id and auto_create_orders:
+            created_orders = auto_create_waiting_orders_for_request(cur, req_id)
         conn.commit()
-        return req_id
     except Exception as e:
         try:
             conn.rollback()
@@ -827,16 +1088,30 @@ def ingest_zalo_message_for_order_request(
         cur.close()
         conn.close()
 
+    if created_orders:
+        print(
+            f"[zalo_order_requests] Đã tự động tạo {len(created_orders)} đơn waiting từ yêu cầu #{req_id}."
+        )
+        if on_orders_created:
+            try:
+                on_orders_created(created_orders)
+            except Exception:
+                pass
+    return req_id
+
 
 def scan_recent_zalo_messages_for_orders(
     get_db: Callable[[], Any],
     *,
     days: int = 30,
     reparse_existing: bool = False,
+    auto_create_orders: bool = False,
+    on_orders_created: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
 ) -> Dict[str, int]:
     """Quét hàng loạt tin nhắn nhóm Zalo OA trên 1 kết nối CSDL duy nhất (tốc độ cao)."""
     conn = get_db()
     cur = conn.cursor()
+    all_created_orders: List[Dict[str, Any]] = []
     try:
         cutoff = datetime.now(VN_TZ) - timedelta(days=max(1, min(days, 365)))
         staff_names = _load_internal_staff_names(cur)
@@ -882,15 +1157,28 @@ def scan_recent_zalo_messages_for_orders(
             )
             if req_id:
                 detected += 1
+                if auto_create_orders:
+                    all_created_orders.extend(
+                        auto_create_waiting_orders_for_request(cur, req_id)
+                    )
         conn.commit()
-        return {"scanned_messages": len(msg_rows), "detected_requests": detected}
+        if all_created_orders and on_orders_created:
+            try:
+                on_orders_created(all_created_orders)
+            except Exception:
+                pass
+        return {
+            "scanned_messages": len(msg_rows),
+            "detected_requests": detected,
+            "auto_created_orders": len(all_created_orders),
+        }
     except Exception as e:
         try:
             conn.rollback()
         except Exception:
             pass
         print(f"[zalo_order_requests] Lỗi quét hàng loạt: {e}")
-        return {"scanned_messages": 0, "detected_requests": 0}
+        return {"scanned_messages": 0, "detected_requests": 0, "auto_created_orders": 0}
     finally:
         cur.close()
         conn.close()
@@ -1041,6 +1329,7 @@ def record_created_order_for_zalo_request(
 class ZaloOrderRequestScanIn(BaseModel):
     days: int = 30
     reparse_existing: bool = False
+    auto_create_orders: bool = False
 
 
 class ZaloOrderRequestUpdateIn(BaseModel):
@@ -1278,6 +1567,7 @@ def register_zalo_order_requests_routes(
             get_db,
             days=req.days,
             reparse_existing=req.reparse_existing,
+            auto_create_orders=req.auto_create_orders,
         )
         conn = get_db()
         cur = conn.cursor()
@@ -1287,12 +1577,18 @@ def register_zalo_order_requests_routes(
         finally:
             cur.close()
             conn.close()
+        extra = (
+            f" Tự động tạo {stats['auto_created_orders']} đơn chờ gắn xe và tài xế."
+            if stats.get("auto_created_orders", 0) > 0
+            else ""
+        )
         return {
             "success": True,
             "scanned_messages": stats["scanned_messages"],
             "detected_requests": stats["detected_requests"],
+            "auto_created_orders": stats.get("auto_created_orders", 0),
             "pending_count": pending_cnt,
-            "message": f"Đã quét {stats['scanned_messages']} tin nhắn, phát hiện {stats['detected_requests']} yêu cầu đặt chuyến mới.",
+            "message": f"Đã quét {stats['scanned_messages']} tin nhắn, phát hiện {stats['detected_requests']} yêu cầu đặt chuyến mới.{extra}",
         }
 
     @app.patch("/api/v1/zalo-oa/order-requests/{request_id}")
