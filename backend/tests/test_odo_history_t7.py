@@ -129,6 +129,16 @@ class OdoHistoryAndNormsTest(unittest.TestCase):
         items_by_uid = {it["uid"]: it for it in res["items"]}
         self.assertEqual(len(res["items"]), 5)
 
+        # Kiểm tra chuỗi Km (ODO) trước và sau theo từng xe
+        self.assertIsNone(items_by_uid["hist:1"]["prev_odo_km"])
+        self.assertEqual(items_by_uid["hist:1"]["next_odo_km"], 10700.0)
+        self.assertEqual(items_by_uid["hist:2"]["prev_odo_km"], 5112.0)
+        self.assertEqual(items_by_uid["hist:2"]["next_odo_km"], 10680.0)
+        self.assertEqual(items_by_uid["hist:3"]["prev_odo_km"], 10700.0)
+        self.assertEqual(items_by_uid["hist:3"]["next_odo_km"], 11200.0)
+        self.assertEqual(items_by_uid["hist:4"]["prev_odo_km"], 10680.0)
+        self.assertIsNone(items_by_uid["hist:4"]["next_odo_km"])
+
         # Kiểm tra phát hiện lệch OCR > 20 km
         self.assertTrue(items_by_uid["hist:2"]["anomaly_flag"])
         self.assertEqual(items_by_uid["hist:2"]["km_diff_ocr"], 50.0)

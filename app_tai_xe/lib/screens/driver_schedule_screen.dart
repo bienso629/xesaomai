@@ -17,6 +17,7 @@ import 'driver_arrived_zone_screen.dart';
 import 'driver_community_screen.dart';
 import 'driver_fuel_screen.dart';
 import 'driver_income_screen.dart';
+import 'driver_orders_screen.dart';
 import 'driver_waiting_delivery_screen.dart';
 import 'driver_weigh_slip_confirm_screen.dart';
 import 'slip_capture_screen.dart';
@@ -191,6 +192,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
           }
           return false;
         }).toList();
+        driverOrders.sort(DriverOrdersScreen.compareOrdersForDriver);
       }
 
       // Đếm số chuyến hoàn thành hôm nay của tài xế/xe để hiện trên thẻ Đơn hàng

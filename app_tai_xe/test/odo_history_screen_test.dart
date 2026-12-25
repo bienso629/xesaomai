@@ -23,6 +23,7 @@ Map<String, dynamic> _sampleOdoPayload({bool onlyAnomaly = false}) {
       'km_ocr': 11200,
       'km_diff_ocr': 0,
       'prev_odo_km': 10680,
+      'next_odo_km': null,
       'delta_km': 520,
       'liters_filled': 2500,
       'photo_url': '',
@@ -46,6 +47,7 @@ Map<String, dynamic> _sampleOdoPayload({bool onlyAnomaly = false}) {
       'km_ocr': 10750,
       'km_diff_ocr': -70,
       'prev_odo_km': 10700,
+      'next_odo_km': 11200,
       'delta_km': -20,
       'liters_filled': null,
       'photo_url': '',
@@ -227,7 +229,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 1. Xác nhận hiển thị chuỗi ODO trên Tab 1
+      // 1. Xác nhận hiển thị chuỗi ODO trên Tab 1 (chỉ còn Km (ODO) trước = prev_odo_km và Km (ODO) sau = odo_km)
+      expect(find.text('Km AI OCR'), findsNothing);
+      expect(find.text('Chỉ số Km (ODO)'), findsNothing);
+      expect(find.text('Km (ODO) trước'), findsOneWidget);
+      expect(find.text('Km (ODO) sau'), findsOneWidget);
+      expect(find.text('10.700 km'), findsOneWidget);
+      expect(find.text('11.200 km'), findsOneWidget);
+      expect(find.text('10.680 km'), findsNWidgets(2));
       expect(find.text('50H-449.66'), findsWidgets);
       expect(find.text('Đổ dầu - Sau khi đổ'), findsOneWidget);
       expect(find.text('Giao hàng - B1. Vào nhà máy'), findsOneWidget);

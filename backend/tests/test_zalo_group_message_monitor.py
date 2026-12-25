@@ -127,6 +127,7 @@ class ZaloGroupMessageMonitorTests(unittest.TestCase):
         self.assertEqual(save_kwargs["sender_name"], "Kieu Oanh")
         self.assertEqual(save_kwargs["text_content"], "Xe 50H đã tới cổng")
         self.assertEqual(save_kwargs["zalo_msg_id"], "m_991")
+        self.assertTrue(save_kwargs["allow_auto_order"])
 
     def test_query_saved_chat_groups_pins_test_group_first_and_sorts_latest_messages(self):
         tz_vn = timezone(timedelta(hours=7))
@@ -438,6 +439,7 @@ class ZaloGroupMessageMonitorTests(unittest.TestCase):
         self.assertEqual(out["total"], 5)
         up_mem.assert_called_once()
         save_msg.assert_called_once()
+        self.assertFalse(save_msg.call_args.kwargs["allow_auto_order"])
 
         # 3. Sync-all dừng ngay tại nhóm đầu tiên khi gặp -212 (không gọi phí quota các nhóm còn lại)
         cur_all = MagicMock()
@@ -758,6 +760,61 @@ class ZaloGroupMessageMonitorTests(unittest.TestCase):
         self.assertTrue(res["received"])
         self.assertTrue(res["slip_verify_dispatched"])
         bg_mock.assert_called_once_with(909)
+
+    def test_save_zalo_group_message_blocks_history_sync_and_previous_days(self):
+        tz_vn = timezone(timedelta(hours=7))
+        now_vn = datetime.now(tz_vn)
+        yesterday_vn = now_vn - timedelta(days=1)
+
+        def _make_conn():
+            cur = MagicMock()
+            cur.fetchone.return_value = {"id": 888}
+            conn = MagicMock()
+            conn.cursor.return_value = cur
+            return conn
+
+        # 1. allow_auto_order=False (mặc định khi sync lịch sử) -> không gọi ingest dù là tin hôm nay
+        with patch.object(backend_main, "get_db", side_effect=_make_conn), \
+             patch.object(backend_main, "ingest_zalo_message_for_order_request") as ing_mock:
+            backend_main._save_zalo_group_message(
+                group_id="g1",
+                zalo_msg_id="m_sync_1",
+                event_name="group_history_sync",
+                direction="incoming",
+                text_content="Cho 2 xe xi măng 30 tấn",
+                sent_at=now_vn,
+            )
+        ing_mock.assert_not_called()
+
+        # 2. allow_auto_order=True nhưng tin ngày trước -> không gọi ingest
+        with patch.object(backend_main, "get_db", side_effect=_make_conn), \
+             patch.object(backend_main, "ingest_zalo_message_for_order_request") as ing_mock:
+            backend_main._save_zalo_group_message(
+                group_id="g1",
+                zalo_msg_id="m_old_1",
+                event_name="user_send_group_text",
+                direction="incoming",
+                text_content="Cho 2 xe xi măng 30 tấn",
+                sent_at=yesterday_vn,
+                allow_auto_order=True,
+            )
+        ing_mock.assert_not_called()
+
+        # 3. allow_auto_order=True và tin đúng hôm nay -> gọi ingest với today_vn=now_vn.date()
+        with patch.object(backend_main, "get_db", side_effect=_make_conn), \
+             patch.object(backend_main, "ingest_zalo_message_for_order_request") as ing_mock:
+            backend_main._save_zalo_group_message(
+                group_id="g1",
+                zalo_msg_id="m_today_1",
+                event_name="user_send_group_text",
+                direction="incoming",
+                text_content="Cho 2 xe xi măng 30 tấn",
+                sent_at=now_vn,
+                allow_auto_order=True,
+            )
+        ing_mock.assert_called_once()
+        self.assertTrue(ing_mock.call_args.kwargs["auto_create_orders"])
+        self.assertEqual(ing_mock.call_args.kwargs["today_vn"], now_vn.date())
 
 
 if __name__ == "__main__":

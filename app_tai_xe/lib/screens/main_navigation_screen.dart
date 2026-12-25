@@ -4,6 +4,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/app_state.dart';
 import '../config/api_config.dart';
 import '../services/auth_service.dart';
@@ -21,8 +22,27 @@ import 'driver_orders_screen.dart';
 import 'driver_fuel_history_screen.dart';
 import 'profile_screen.dart';
 
+enum DesktopSidebarMode { iconOnly, expanded, hidden }
+
 class MainNavigationScreen extends StatefulWidget {
   const MainNavigationScreen({super.key});
+
+  static const List<String> sidebarBreakpoints = ['wide', 'medium', 'compact'];
+
+  static String sidebarBreakpointForWidth(double width) {
+    if (width >= 1440) return 'wide';
+    if (width >= 1024) return 'medium';
+    return 'compact';
+  }
+
+  static DesktopSidebarMode defaultSidebarModeForWidth(double width) {
+    if (width >= 1440) return DesktopSidebarMode.expanded;
+    if (width >= 1024) return DesktopSidebarMode.iconOnly;
+    return DesktopSidebarMode.hidden;
+  }
+
+  static String sidebarPrefKeyForBreakpoint(String breakpoint) =>
+      'desktop_sidebar_mode_$breakpoint';
 
   @override
   State<MainNavigationScreen> createState() => _MainNavigationScreenState();
@@ -34,7 +54,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   int _currentRoot =
       2; // 0: GPS (Dispatcher/Manager), 1: Inspection Review, 2: Management, 3: Driver Photo History, 4: Driver Schedule
   int _activeManagementTab = 0;
-  bool _isDesktopSidebarVisible = true;
+  DesktopSidebarMode _desktopSidebarMode = DesktopSidebarMode.iconOnly;
+  String? _activeSidebarBreakpoint;
+  final Map<String, DesktopSidebarMode> _savedSidebarModes = {};
+  final Set<String> _userOverrodeBreakpoints = {};
   int _vehicleFilteredCount = 0;
   int _vehicleTotalCount = 0;
   int _orderFilteredCount = 0;
@@ -48,6 +71,8 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   int _locationTotalCount = 0;
   int _odoFilteredCount = 0;
   int _odoTotalCount = 0;
+  int _carrierFilteredCount = 0;
+  int _carrierTotalCount = 0;
   int _userTotalCount = 0;
   // Đồng bộ trạng thái duyệt của Điều phối định kỳ: xe chỉ "Đủ điều kiện chạy" khi server trả approved
   Timer? _approvalSyncTimer;
@@ -67,9 +92,102 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncSidebarModeWithWidth(MediaQuery.sizeOf(context).width);
+  }
+
+  DesktopSidebarMode? _parseSidebarMode(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    for (final mode in DesktopSidebarMode.values) {
+      if (mode.name == raw) return mode;
+    }
+    return null;
+  }
+
+  void _syncSidebarModeWithWidth(double width) {
+    if (width < 768) {
+      return;
+    }
+    final breakpoint = MainNavigationScreen.sidebarBreakpointForWidth(width);
+    if (_activeSidebarBreakpoint == breakpoint) {
+      return;
+    }
+    _activeSidebarBreakpoint = breakpoint;
+    _desktopSidebarMode =
+        _savedSidebarModes[breakpoint] ??
+        MainNavigationScreen.defaultSidebarModeForWidth(width);
+  }
+
+  Future<void> _loadSavedSidebarModes() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final loaded = <String, DesktopSidebarMode>{};
+      for (final bp in MainNavigationScreen.sidebarBreakpoints) {
+        final mode = _parseSidebarMode(
+          prefs.getString(MainNavigationScreen.sidebarPrefKeyForBreakpoint(bp)),
+        );
+        if (mode != null) {
+          loaded[bp] = mode;
+        }
+      }
+      if (!mounted || loaded.isEmpty) return;
+
+      for (final entry in loaded.entries) {
+        if (!_userOverrodeBreakpoints.contains(entry.key)) {
+          _savedSidebarModes[entry.key] = entry.value;
+        }
+      }
+
+      final activeBp = _activeSidebarBreakpoint;
+      if (activeBp != null &&
+          !_userOverrodeBreakpoints.contains(activeBp) &&
+          _savedSidebarModes.containsKey(activeBp)) {
+        final savedMode = _savedSidebarModes[activeBp]!;
+        if (_desktopSidebarMode != savedMode) {
+          setState(() {
+            _desktopSidebarMode = savedMode;
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistSidebarMode(
+    String breakpoint,
+    DesktopSidebarMode mode,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        MainNavigationScreen.sidebarPrefKeyForBreakpoint(breakpoint),
+        mode.name,
+      );
+    } catch (_) {}
+  }
+
+  void _setDesktopSidebarMode(DesktopSidebarMode mode) {
+    final breakpoint =
+        _activeSidebarBreakpoint ??
+        MainNavigationScreen.sidebarBreakpointForWidth(
+          MediaQuery.sizeOf(context).width,
+        );
+    _activeSidebarBreakpoint = breakpoint;
+    _userOverrodeBreakpoints.add(breakpoint);
+    _savedSidebarModes[breakpoint] = mode;
+    if (_desktopSidebarMode != mode) {
+      setState(() {
+        _desktopSidebarMode = mode;
+      });
+    }
+    unawaited(_persistSidebarMode(breakpoint, mode));
+  }
+
+  @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(_loadSavedSidebarModes());
     final state = context.read<AppState>();
     final isDriver =
         state.userRoles.any((r) => r.toLowerCase() == 'driver') &&
@@ -130,6 +248,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     "Cấu Hình Kết Nối Zalo OA",
     "Lịch Sử ODO & Định Mức Vận Hành",
     "Download Hình ảnh",
+    "Quản Lý Đơn Vị Vận Chuyển",
   ];
 
   String _getAppTitle() {
@@ -155,6 +274,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     final isCustomersTab = _currentRoot == 2 && _activeManagementTab == 9;
     final isLocationsTab = _currentRoot == 2 && _activeManagementTab == 10;
     final isOdoTab = _currentRoot == 2 && _activeManagementTab == 12;
+    final isCarriersTab = _currentRoot == 2 && _activeManagementTab == 14;
 
     String? countLabel;
     if (isOrdersTab && _orderTotalCount > 0) {
@@ -185,6 +305,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
       countLabel = _odoFilteredCount == _odoTotalCount
           ? "$_odoTotalCount mốc ODO"
           : "$_odoFilteredCount/$_odoTotalCount mốc ODO";
+    } else if (isCarriersTab && _carrierTotalCount > 0) {
+      countLabel = _carrierFilteredCount == _carrierTotalCount
+          ? "$_carrierTotalCount đơn vị"
+          : "$_carrierFilteredCount/$_carrierTotalCount đơn vị";
     }
 
     if (countLabel == null) {
@@ -305,17 +429,26 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     // Mobile: màn hình hẹp (< 768px), Tablet/iPad/Desktop: >= 768px luôn ưu tiên ghim sidebar cố định
     final isMobile = width < 768;
 
-    final sidebarContent = _buildSidebarContent(state, isMobile: isMobile);
+    final bool isSidebarHidden =
+        _desktopSidebarMode == DesktopSidebarMode.hidden;
+    final bool isSidebarCompact =
+        !isMobile && _desktopSidebarMode == DesktopSidebarMode.iconOnly;
+
+    final sidebarContent = _buildSidebarContent(
+      state,
+      isMobile: isMobile,
+      isCompact: isSidebarCompact,
+    );
 
     if (!isMobile) {
-      // Bố cục Desktop / iPad / Tablet: Sidebar có thể toggle ẩn/hiện linh hoạt
+      // Bố cục Desktop / iPad / Tablet: Sidebar hỗ trợ 3 chế độ (chỉ icon, đầy đủ, ẩn)
       return Scaffold(
         key: _scaffoldKey,
         body: Row(
           children: [
-            if (_isDesktopSidebarVisible)
+            if (!isSidebarHidden)
               SizedBox(
-                width: width >= 1200 ? 300 : 270,
+                width: isSidebarCompact ? 68 : (width >= 1200 ? 300 : 270),
                 child: Container(
                   decoration: const BoxDecoration(
                     color: Color(
@@ -338,18 +471,11 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                     : AppBar(
                         elevation: 0,
                         scrolledUnderElevation: 0,
-                        leading: !_isDesktopSidebarVisible
-                            ? IconButton(
-                                icon: Icon(
-                                  Icons.menu,
-                                  color: Colors.blueGrey.shade900,
+                        leading: isSidebarHidden
+                            ? Center(
+                                child: _buildSidebarModeMenuButton(
+                                  isDark: false,
                                 ),
-                                tooltip: "Mở rộng thanh điều hướng",
-                                onPressed: () {
-                                  setState(() {
-                                    _isDesktopSidebarVisible = true;
-                                  });
-                                },
                               )
                             : null,
                         title: _buildAppBarTitle(),
@@ -486,7 +612,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
   }
 
   // Xây dựng avatar tài khoản trong sidebar, kèm nút Edit nhỏ chồng góc dưới-phải
-  Widget _buildSidebarAvatar(AppState state) {
+  Widget _buildSidebarAvatar(AppState state, {double size = 44}) {
     final url = (state.currentAvatarUrl ?? '').trim();
     final hasUrl = url.isNotEmpty;
     final fullUrl = hasUrl
@@ -501,50 +627,51 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
         : parts.length == 1
             ? parts.first.substring(0, 1).toUpperCase()
             : (parts.first.substring(0, 1) + parts.last.substring(0, 1)).toUpperCase();
+    final innerSize = size - 2;
     return Stack(
       clipBehavior: Clip.none,
       children: [
         Container(
-          width: 44,
-          height: 44,
+          width: size,
+          height: size,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             border: Border.all(color: Colors.white24, width: 1.5),
           ),
           child: CircleAvatar(
-            radius: 21,
+            radius: innerSize / 2,
             backgroundColor: Colors.blue.shade700,
             child: ClipOval(
               child: hasUrl
                   ? Image.network(
                       fullUrl,
-                      width: 42,
-                      height: 42,
+                      width: innerSize,
+                      height: innerSize,
                       fit: BoxFit.cover,
                       errorBuilder: (_, _, _) => Container(
-                        width: 42,
-                        height: 42,
+                        width: innerSize,
+                        height: innerSize,
                         color: Colors.blue.shade700,
                         alignment: Alignment.center,
                         child: Text(
                           initials,
-                          style: const TextStyle(
+                          style: TextStyle(
                             color: Colors.white,
-                            fontSize: 15,
+                            fontSize: size >= 42 ? 15 : 13,
                             fontWeight: FontWeight.bold,
                           ),
                         ),
                       ),
                     )
                   : Container(
-                      width: 42,
-                      height: 42,
+                      width: innerSize,
+                      height: innerSize,
                       alignment: Alignment.center,
                       child: Text(
                         initials,
-                        style: const TextStyle(
+                        style: TextStyle(
                           color: Colors.white,
-                          fontSize: 15,
+                          fontSize: size >= 42 ? 15 : 13,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
@@ -577,7 +704,111 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     );
   }
 
-  Widget _buildSidebarContent(AppState state, {bool isMobile = false}) {
+  Widget _buildSidebarModeMenuButton({required bool isDark}) {
+    final IconData triggerIcon =
+        _desktopSidebarMode == DesktopSidebarMode.expanded
+        ? Icons.menu_open
+        : (_desktopSidebarMode == DesktopSidebarMode.iconOnly
+              ? Icons.view_sidebar_outlined
+              : Icons.menu);
+    final Color fgColor = isDark ? Colors.white70 : Colors.blueGrey.shade900;
+    final Color popupBg = isDark ? const Color(0xFF1E293B) : Colors.white;
+    final Color borderColor = isDark
+        ? const Color(0xFF334155)
+        : Colors.grey.shade300;
+    final Color textColor = isDark ? Colors.white : Colors.blueGrey.shade900;
+    final Color mutedColor = isDark ? Colors.white54 : Colors.blueGrey.shade500;
+    final Color activeColor = isDark ? Colors.amber : Colors.blue.shade800;
+
+    PopupMenuItem<DesktopSidebarMode> buildModeItem({
+      required DesktopSidebarMode mode,
+      required IconData icon,
+      required String label,
+    }) {
+      final bool isActive = _desktopSidebarMode == mode;
+      return PopupMenuItem<DesktopSidebarMode>(
+        value: mode,
+        height: 38,
+        child: Row(
+          children: [
+            Icon(icon, size: 18, color: isActive ? activeColor : mutedColor),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: isActive ? FontWeight.bold : FontWeight.w500,
+                  color: isActive ? activeColor : textColor,
+                ),
+              ),
+            ),
+            if (isActive) Icon(Icons.check, size: 16, color: activeColor),
+          ],
+        ),
+      );
+    }
+
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(4),
+      child: PopupMenuButton<DesktopSidebarMode>(
+        tooltip: "Chế độ hiển thị thanh điều hướng",
+        padding: EdgeInsets.zero,
+        color: popupBg,
+        elevation: 6,
+        offset: isDark ? const Offset(44, 0) : const Offset(0, 40),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(4),
+          side: BorderSide(color: borderColor, width: 1),
+        ),
+        constraints: const BoxConstraints(minWidth: 168),
+        onSelected: (mode) {
+          _setDesktopSidebarMode(mode);
+        },
+        itemBuilder: (context) => [
+          buildModeItem(
+            mode: DesktopSidebarMode.iconOnly,
+            icon: Icons.view_sidebar_outlined,
+            label: "Chỉ icon",
+          ),
+          buildModeItem(
+            mode: DesktopSidebarMode.expanded,
+            icon: Icons.menu_open,
+            label: "Đầy đủ",
+          ),
+          buildModeItem(
+            mode: DesktopSidebarMode.hidden,
+            icon: Icons.visibility_off_outlined,
+            label: "Ẩn",
+          ),
+        ],
+        child: SizedBox(
+          width: 36,
+          height: 36,
+          child: Center(child: Icon(triggerIcon, color: fgColor, size: 22)),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSidebarContent(
+    AppState state, {
+    bool isMobile = false,
+    bool isCompact = false,
+  }) {
+    final avatarWidget = GestureDetector(
+      onTap: () {
+        Navigator.of(context).push(
+          MaterialPageRoute(builder: (_) => const ProfileScreen()),
+        );
+      },
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: _buildSidebarAvatar(state, size: isCompact ? 38 : 44),
+      ),
+    );
+
     return Container(
       color: const Color(
         0xFF0F172A,
@@ -589,7 +820,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
           children: [
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.fromLTRB(16, 20, 12, 16),
+              padding: isCompact
+                  ? const EdgeInsets.fromLTRB(8, 16, 8, 12)
+                  : const EdgeInsets.fromLTRB(16, 20, 12, 16),
               decoration: const BoxDecoration(
                 color: Color(0xFF0F172A),
                 border: Border(
@@ -599,72 +832,56 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                   ), // Đường kẻ tối tiệp màu, không viền trắng
                 ),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      // Avatar tài khoản + nút Edit nhỏ bên dưới, bấm mở Hồ sơ cá nhân
-                      GestureDetector(
-                        onTap: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute(builder: (_) => const ProfileScreen()),
-                          );
-                        },
-                        child: _buildSidebarAvatar(state),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              state.currentFullName ?? "Người dùng",
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              "@${state.currentUsername ?? 'admin'}",
-                              style: const TextStyle(
-                                color: Colors.white54,
-                                fontSize: 12,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ],
+              child: isCompact
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Tooltip(
+                          message:
+                              "${state.currentFullName ?? 'Người dùng'} (@${state.currentUsername ?? 'admin'})",
+                          child: avatarWidget,
                         ),
-                      ),
-                      if (!isMobile)
-                        IconButton(
-                          icon: const Icon(
-                            Icons.menu_open,
-                            color: Colors.white70,
-                            size: 22,
+                        const SizedBox(height: 10),
+                        _buildSidebarModeMenuButton(isDark: true),
+                      ],
+                    )
+                  : Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        // Avatar tài khoản + nút Edit nhỏ bên dưới, bấm mở Hồ sơ cá nhân
+                        avatarWidget,
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                state.currentFullName ?? "Người dùng",
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                "@${state.currentUsername ?? 'admin'}",
+                                style: const TextStyle(
+                                  color: Colors.white54,
+                                  fontSize: 12,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
                           ),
-                          tooltip: "Thu gọn thanh điều hướng",
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 36,
-                            minHeight: 36,
-                          ),
-                          onPressed: () {
-                            setState(() {
-                              _isDesktopSidebarVisible = false;
-                            });
-                          },
                         ),
-                    ],
-                  ),
-                ],
-              ),
+                        if (!isMobile)
+                          _buildSidebarModeMenuButton(isDark: true),
+                      ],
+                    ),
             ),
             Expanded(
               child: ListView(
@@ -678,13 +895,17 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                           'dispatcher',
                         ].contains(r.toLowerCase()),
                       )) ...[
-                    _buildSectionHeader("ĐIỀU HÀNH & TÀI XẾ"),
+                    _buildSectionHeader(
+                      "ĐIỀU HÀNH & TÀI XẾ",
+                      isCompact: isCompact,
+                    ),
                     _buildDrawerItem(
                       isSelected: _currentRoot == 0,
                       icon: Icons.map_outlined,
                       activeIcon: Icons.map,
                       title: "Bản đồ Giám sát GPS",
                       subtitle: "Theo dõi vị trí xe thời gian thực",
+                      isCompact: isCompact,
                       onTap: () => _onSelectRoot(0),
                     ),
                     _buildDrawerItem(
@@ -693,6 +914,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.checklist_rtl,
                       title: "Kiểm tra xe",
                       subtitle: "Kiểm tra chất lượng xe qua ảnh giao ca",
+                      isCompact: isCompact,
                       onTap: () => _onSelectRoot(1),
                     ),
                     _buildDrawerItem(
@@ -701,6 +923,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.assignment,
                       title: "Đơn hàng vận tải",
                       subtitle: "Danh sách đơn, tuyến đường giao",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(1),
                     ),
                     _buildDrawerItem(
@@ -710,14 +933,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.speed,
                       title: "Lịch sử ODO & Định mức",
                       subtitle: "Chuỗi Km OCR, ảnh taplo & định mức",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(12),
                     ),
-                    const Padding(
+                    Padding(
                       padding: EdgeInsets.symmetric(
-                        horizontal: 16.0,
+                        horizontal: isCompact ? 12.0 : 16.0,
                         vertical: 6.0,
                       ),
-                      child: Divider(color: Color(0xFF1E293B), height: 1),
+                      child: const Divider(color: Color(0xFF1E293B), height: 1),
                     ),
                   ],
                   if (state.currentUsername != 'admin' &&
@@ -728,13 +952,17 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                           'dispatcher',
                         ].contains(r.toLowerCase()),
                       )) ...[
-                    _buildSectionHeader("CHỨC NĂNG TÀI XẾ"),
+                    _buildSectionHeader(
+                      "CHỨC NĂNG TÀI XẾ",
+                      isCompact: isCompact,
+                    ),
                     _buildDrawerItem(
                       isSelected: _currentRoot == 4,
                       icon: Icons.home_outlined,
                       activeIcon: Icons.home,
                       title: "Trang chính (Lịch trình)",
                       subtitle: "Theo dõi chuyến đi & mốc giờ xe",
+                      isCompact: isCompact,
                       onTap: () => _onSelectRoot(4),
                     ),
                     _buildDrawerItem(
@@ -743,6 +971,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.local_shipping,
                       title: "Đơn hàng vận tải",
                       subtitle: "Danh sách đơn & chứng từ 4 bước",
+                      isCompact: isCompact,
                       onTap: () => _onSelectRoot(5),
                     ),
                     _buildDrawerItem(
@@ -751,6 +980,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.local_gas_station,
                       title: "Lịch sử đổ dầu",
                       subtitle: "Các lần đề xuất và nghiệm thu đổ dầu",
+                      isCompact: isCompact,
                       onTap: () => _onSelectRoot(6),
                     ),
                     _buildDrawerItem(
@@ -759,6 +989,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.photo_library,
                       title: "Hình chụp xe (Rà soát)",
                       subtitle: "Xem lại ảnh rà soát xe định kỳ",
+                      isCompact: isCompact,
                       onTap: () => _onSelectRoot(3),
                     ),
                     _buildDrawerItem(
@@ -767,6 +998,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.credit_card,
                       title: "Thu nhập & Phiếu lương",
                       subtitle: "Tạm tính tháng này & phiếu lương",
+                      isCompact: isCompact,
                       onTap: () {
                         if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
                           Navigator.of(context).pop();
@@ -784,6 +1016,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.favorite_rounded,
                       title: "Góc anh em",
                       subtitle: "Tâm sự góp ý, phúc lợi & tin tức",
+                      isCompact: isCompact,
                       onTap: () {
                         if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
                           Navigator.of(context).pop();
@@ -795,20 +1028,24 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                         );
                       },
                     ),
-                    const Padding(
+                    Padding(
                       padding: EdgeInsets.symmetric(
-                        horizontal: 16.0,
+                        horizontal: isCompact ? 12.0 : 16.0,
                         vertical: 6.0,
                       ),
-                      child: Divider(color: Color(0xFF1E293B), height: 1),
+                      child: const Divider(color: Color(0xFF1E293B), height: 1),
                     ),
-                    _buildSectionHeader("NGHIỆP VỤ & SỰ CỐ"),
+                    _buildSectionHeader(
+                      "NGHIỆP VỤ & SỰ CỐ",
+                      isCompact: isCompact,
+                    ),
                     _buildDrawerItem(
                       isSelected: false,
                       icon: Icons.warning_amber_rounded,
                       activeIcon: Icons.warning_rounded,
                       title: "Báo hỏng xe đột xuất",
                       subtitle: "Gửi báo hỏng sự cố & chụp hiện trường",
+                      isCompact: isCompact,
                       onTap: () {
                         if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
                           Navigator.of(context).pop();
@@ -826,6 +1063,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.event_busy,
                       title: "Yêu cầu Báo nghỉ",
                       subtitle: "Gửi đề xuất xin nghỉ hoặc cập nhật lịch nghỉ",
+                      isCompact: isCompact,
                       onTap: () {
                         if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
                           Navigator.of(context).pop();
@@ -833,12 +1071,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                         _onSelectRoot(4);
                       },
                     ),
-                    const Padding(
+                    Padding(
                       padding: EdgeInsets.symmetric(
-                        horizontal: 16.0,
+                        horizontal: isCompact ? 12.0 : 16.0,
                         vertical: 6.0,
                       ),
-                      child: Divider(color: Color(0xFF1E293B), height: 1),
+                      child: const Divider(color: Color(0xFF1E293B), height: 1),
                     ),
                   ],
                   if (state.currentUsername == 'admin' ||
@@ -849,13 +1087,17 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                           'dispatcher',
                         ].contains(r.toLowerCase()),
                       )) ...[
-                    _buildSectionHeader("HỆ THỐNG QUẢN TRỊ DỰ ÁN"),
+                    _buildSectionHeader(
+                      "HỆ THỐNG QUẢN TRỊ DỰ ÁN",
+                      isCompact: isCompact,
+                    ),
                     _buildDrawerItem(
                       isSelected: _currentRoot == 2 && _activeManagementTab == 0,
                       icon: Icons.dashboard_outlined,
                       activeIcon: Icons.dashboard,
                       title: "Tổng quan & Báo cáo",
                       subtitle: "Chỉ số vận hành, tỷ lệ tuân thủ",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(0),
                     ),
                     // Khách hàng: Điều phối, Quản lý / Giám đốc, Admin
@@ -865,6 +1107,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.groups,
                       title: "Khách hàng",
                       subtitle: "Danh sách khách hàng, liên hệ",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(9),
                     ),
                     // Điểm nhận / giao: Điều phối, Quản lý / Giám đốc, Admin
@@ -874,6 +1117,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.place,
                       title: "Điểm nhận / giao",
                       subtitle: "Kho, cảng, danh mục điểm VietMap",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(10),
                     ),
                   ],
@@ -891,7 +1135,17 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.directions_car,
                       title: "Đội xe & Tài xế",
                       subtitle: "Xe nội bộ, xe thuê ngoài, phân bổ",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(2),
+                    ),
+                    _buildDrawerItem(
+                      isSelected: _currentRoot == 2 && _activeManagementTab == 14,
+                      icon: Icons.local_shipping_outlined,
+                      activeIcon: Icons.local_shipping,
+                      title: "Đơn vị vận chuyển",
+                      subtitle: "Đối tác thuê ngoài & nhóm Zalo OA",
+                      isCompact: isCompact,
+                      onTap: () => _onSelectManagementTab(14),
                     ),
                   ],
                   // Chỉ Admin và Quản lý / Giám đốc (manager) được thấy các mục dưới
@@ -905,6 +1159,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.ev_station,
                       title: "Cây dầu & Đối soát",
                       subtitle: "Định mức tiêu hao, công nợ cấp phát",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(4),
                     ),
                     _buildDrawerItem(
@@ -913,6 +1168,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.inventory_2,
                       title: "Sản phẩm & Vật liệu",
                       subtitle: "Xi măng rời, xi măng bao, phụ gia",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(5),
                     ),
                     _buildDrawerItem(
@@ -922,6 +1178,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                       activeIcon: Icons.people,
                       title: "Quản lý Tài khoản",
                       subtitle: "Danh sách nhân viên, thông tin tài xế",
+                      isCompact: isCompact,
                       onTap: () => _onSelectManagementTab(3),
                     ),
                   ],
@@ -933,72 +1190,106 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
                           'dispatcher',
                         ].contains(r.toLowerCase()),
                       )) ...[
-                    _buildConfigExpansionGroup(state),
+                    _buildConfigExpansionGroup(state, isCompact: isCompact),
                   ],
                 ],
               ),
             ),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              width: double.infinity,
+              padding: isCompact
+                  ? const EdgeInsets.symmetric(horizontal: 10, vertical: 12)
+                  : const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               decoration: const BoxDecoration(
                 border: Border(
                   top: BorderSide(color: Color(0xFF1E293B), width: 1),
                 ),
               ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(top: 2, bottom: 2),
-                    child: Text(
-                      "Công ty CP TM Xi Măng Sao Mai",
-                      style: TextStyle(
-                        color: Colors.amber.shade300,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0.2,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                  const Padding(
-                    padding: EdgeInsets.only(bottom: 12),
-                    child: Text(
-                      "Phiên bản hệ thống: v2.15.0",
-                      style: TextStyle(fontSize: 11, color: Colors.white38),
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 42,
-                    child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.red.shade300,
-                        side: BorderSide(
-                          color: Colors.red.shade400.withOpacity(0.5),
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 0,
-                          horizontal: 12,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(4),
+              child: isCompact
+                  ? Center(
+                      child: Tooltip(
+                        message: "Đăng xuất tài khoản",
+                        child: SizedBox(
+                          width: 44,
+                          height: 42,
+                          child: OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.red.shade300,
+                              side: BorderSide(
+                                color: Colors.red.shade400.withValues(
+                                  alpha: 0.5,
+                                ),
+                              ),
+                              padding: EdgeInsets.zero,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            onPressed: _onLogout,
+                            child: const Icon(Icons.exit_to_app, size: 20),
+                          ),
                         ),
                       ),
-                      icon: const Icon(Icons.exit_to_app, size: 20),
-                      label: const Text(
-                        "Đăng xuất tài khoản",
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13,
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2, bottom: 2),
+                          child: Text(
+                            "Công ty CP TM Xi Măng Sao Mai",
+                            style: TextStyle(
+                              color: Colors.amber.shade300,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.2,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
                         ),
-                      ),
-                      onPressed: _onLogout,
+                        const Padding(
+                          padding: EdgeInsets.only(bottom: 12),
+                          child: Text(
+                            "Phiên bản hệ thống: v2.15.0",
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Colors.white38,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 42,
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.red.shade300,
+                              side: BorderSide(
+                                color: Colors.red.shade400.withValues(
+                                  alpha: 0.5,
+                                ),
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 0,
+                                horizontal: 12,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            icon: const Icon(Icons.exit_to_app, size: 20),
+                            label: const Text(
+                              "Đăng xuất tài khoản",
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13,
+                              ),
+                            ),
+                            onPressed: _onLogout,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
-              ),
             ),
           ],
         ),
@@ -1067,12 +1358,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
             : null,
         onToggleDesktopSidebar: !isMobile
             ? () {
-                setState(() {
-                  _isDesktopSidebarVisible = !_isDesktopSidebarVisible;
-                });
+                _setDesktopSidebarMode(
+                  _desktopSidebarMode == DesktopSidebarMode.hidden
+                      ? DesktopSidebarMode.iconOnly
+                      : DesktopSidebarMode.hidden,
+                );
               }
             : null,
-        isDesktopSidebarCollapsed: !_isDesktopSidebarVisible,
+        isDesktopSidebarCollapsed:
+            _desktopSidebarMode == DesktopSidebarMode.hidden,
       );
     } else if (_currentRoot == 1) {
       final state = context.watch<AppState>();
@@ -1184,8 +1478,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
       return DriverScheduleScreen(
         embeddedInHomeHeader: isMobile,
         onOpenOrders: () => _onSelectRoot(5),
-        onTapHeaderLogo: (!isMobile && !_isDesktopSidebarVisible)
-            ? () => setState(() => _isDesktopSidebarVisible = true)
+        onTapHeaderLogo:
+            (!isMobile && _desktopSidebarMode == DesktopSidebarMode.hidden)
+            ? () => _setDesktopSidebarMode(DesktopSidebarMode.iconOnly)
             : null,
         headerTrailingBell: !isMobile
             ? const RealtimeHeaderNotificationBell(onDarkHeader: true)
@@ -1279,6 +1574,15 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
             });
           }
         },
+        onCarrierCountChanged: (filtered, total) {
+          if (_carrierFilteredCount != filtered ||
+              _carrierTotalCount != total) {
+            setState(() {
+              _carrierFilteredCount = filtered;
+              _carrierTotalCount = total;
+            });
+          }
+        },
         onVehicleCountChanged: (filtered, total) {
           if (_vehicleFilteredCount != filtered ||
               _vehicleTotalCount != total) {
@@ -1317,7 +1621,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     }
   }
 
-  Widget _buildSectionHeader(String title) {
+  Widget _buildSectionHeader(String title, {bool isCompact = false}) {
+    if (isCompact) {
+      return const SizedBox(height: 2);
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       child: Text(
@@ -1339,7 +1646,53 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     required String title,
     required String subtitle,
     required VoidCallback onTap,
+    bool isCompact = false,
   }) {
+    if (isCompact) {
+      return Semantics(
+        label: title,
+        button: true,
+        selected: isSelected,
+        child: Tooltip(
+          message: title,
+          waitDuration: const Duration(milliseconds: 250),
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+            decoration: BoxDecoration(
+              color: isSelected ? const Color(0xFF1E293B) : Colors.transparent,
+              borderRadius: BorderRadius.circular(4),
+              border: isSelected
+                  ? Border.all(
+                      color: Colors.amber.withValues(alpha: 0.35),
+                      width: 1,
+                    )
+                  : null,
+            ),
+            child: Material(
+              color: Colors.transparent,
+              borderRadius: BorderRadius.circular(4),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(4),
+                onTap: onTap,
+                child: SizedBox(
+                  height: 42,
+                  child: Center(
+                    child: Icon(
+                      isSelected ? activeIcon : icon,
+                      color: isSelected
+                          ? Colors.amber
+                          : Colors.blueGrey.shade400,
+                      size: 22,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
       decoration: BoxDecoration(
@@ -1379,7 +1732,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     );
   }
 
-  Widget _buildConfigExpansionGroup(AppState state) {
+  Widget _buildConfigExpansionGroup(AppState state, {bool isCompact = false}) {
     final bool isChildSelected =
         _currentRoot == 2 &&
         (_activeManagementTab == 7 ||
@@ -1395,13 +1748,135 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
     final bool canManageZaloOa =
         isManagerOrAdmin || lowerRoles.contains('dispatcher');
 
+    if (isCompact) {
+      PopupMenuItem<int> buildSubMenuPopupItem({
+        required int tabIndex,
+        required IconData icon,
+        required IconData activeIcon,
+        required String title,
+      }) {
+        final bool isSelected =
+            _currentRoot == 2 && _activeManagementTab == tabIndex;
+        return PopupMenuItem<int>(
+          value: tabIndex,
+          height: 40,
+          child: Row(
+            children: [
+              Icon(
+                isSelected ? activeIcon : icon,
+                size: 18,
+                color: isSelected ? Colors.amber : Colors.blueGrey.shade300,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                    color: isSelected ? Colors.amber : Colors.white,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+
+      return Semantics(
+        label: "Cấu hình",
+        button: true,
+        selected: isChildSelected,
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+          decoration: BoxDecoration(
+            color: isChildSelected
+                ? const Color(0xFF162032)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(4),
+            border: isChildSelected
+                ? Border.all(
+                    color: Colors.amber.withValues(alpha: 0.35),
+                    width: 1,
+                  )
+                : null,
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(4),
+            child: PopupMenuButton<int>(
+              tooltip: "Cấu hình",
+              padding: EdgeInsets.zero,
+              color: const Color(0xFF172338),
+              elevation: 6,
+              offset: const Offset(56, 0),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+                side: const BorderSide(color: Color(0xFF23324D), width: 1),
+              ),
+              constraints: const BoxConstraints(minWidth: 230),
+              onSelected: _onSelectManagementTab,
+              itemBuilder: (context) => [
+                buildSubMenuPopupItem(
+                  tabIndex: 7,
+                  icon: Icons.notifications_active_outlined,
+                  activeIcon: Icons.notifications_active,
+                  title: "Cấu hình Nhắc nhở nền",
+                ),
+                if (canManageZaloOa)
+                  buildSubMenuPopupItem(
+                    tabIndex: 11,
+                    icon: Icons.forum_outlined,
+                    activeIcon: Icons.forum,
+                    title: "Cấu hình Zalo OA",
+                  ),
+                if (isAdmin)
+                  buildSubMenuPopupItem(
+                    tabIndex: 6,
+                    icon: Icons.verified_user_outlined,
+                    activeIcon: Icons.verified_user,
+                    title: "Cấu hình Vai trò & Quyền",
+                  ),
+                if (isManagerOrAdmin)
+                  buildSubMenuPopupItem(
+                    tabIndex: 8,
+                    icon: Icons.psychology_outlined,
+                    activeIcon: Icons.psychology,
+                    title: "Cấu hình Proxy AI",
+                  ),
+                if (isManagerOrAdmin)
+                  buildSubMenuPopupItem(
+                    tabIndex: 13,
+                    icon: Icons.download_for_offline_outlined,
+                    activeIcon: Icons.download_for_offline,
+                    title: "Download Hình ảnh",
+                  ),
+              ],
+              child: SizedBox(
+                height: 42,
+                child: Center(
+                  child: Icon(
+                    isChildSelected ? Icons.settings : Icons.settings_outlined,
+                    color: isChildSelected
+                        ? Colors.amber
+                        : Colors.blueGrey.shade400,
+                    size: 22,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 1.5),
       decoration: BoxDecoration(
         color: isChildSelected ? const Color(0xFF162032) : Colors.transparent,
         borderRadius: BorderRadius.circular(4),
         border: isChildSelected
-            ? Border.all(color: Colors.amber.withOpacity(0.3), width: 1)
+            ? Border.all(color: Colors.amber.withValues(alpha: 0.3), width: 1)
             : null,
       ),
       child: Theme(

@@ -427,8 +427,10 @@ class _CustomersScreenState extends State<CustomersScreen> {
         // Bảng danh sách khách hàng
         Expanded(
           child: CenterLoadingOverlay(
-            isLoading: _loading,
-            message: 'Đang tải danh sách khách hàng...',
+            isLoading: _loading || _importBusy,
+            message: _importBusy
+                ? 'Đang import danh sách khách hàng từ Excel...'
+                : 'Đang tải danh sách khách hàng...',
             child: _loading
                 ? const SizedBox.expand()
                 : RefreshIndicator(
@@ -1367,10 +1369,14 @@ class _CustomersScreenState extends State<CustomersScreen> {
         ],
       ),
     );
-    if (ok != true) return;
+    if (ok != true || !mounted) return;
     final id = int.tryParse('${c['id']}');
     if (id == null) return;
-    final done = await AdminService.deleteCustomer(id);
+    final done = await runWithLoadingDialog(
+      context,
+      () => AdminService.deleteCustomer(id),
+      message: 'Đang xóa khách hàng...',
+    );
     if (!mounted) return;
     if (done) {
       _toast("Đã xóa khách hàng");

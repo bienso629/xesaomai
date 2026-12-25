@@ -804,14 +804,35 @@ def _lookup_location_details(cur, loc_name: Optional[str], kind_hint: str) -> Di
         return {}
 
 
+def _start_of_vn_day(target_date: date) -> datetime:
+    return datetime(
+        target_date.year,
+        target_date.month,
+        target_date.day,
+        0,
+        0,
+        0,
+        tzinfo=VN_TZ,
+    )
+
+
+def _vn_day_bounds(target_date: Optional[date] = None) -> Tuple[datetime, datetime]:
+    day = target_date or datetime.now(VN_TZ).date()
+    start = _start_of_vn_day(day)
+    return start, start + timedelta(days=1)
+
+
 def auto_create_waiting_orders_for_request(
     cur,
     request_id: int,
     *,
     max_vehicles: int = 20,
+    today_vn: Optional[date] = None,
 ) -> List[Dict[str, Any]]:
     """Tự động tạo các đơn hàng ở trạng thái 'waiting' (chưa gắn xe & tài xế) từ yêu cầu Zalo OA.
 
+    Chỉ tạo đơn cho tin nhắn phát sinh trong ĐÚNG ngày hiện tại (UTC+7); tuyệt đối không
+    tạo bù hoặc tạo lại cho tin nhắn của ngày trước hiện tại.
     Đảm bảo idempotent: khóa dòng FOR UPDATE và bỏ qua nếu yêu cầu đã có đơn trong created_order_ids
     hoặc không còn ở trạng thái 'pending'.
     """
@@ -823,6 +844,11 @@ def auto_create_waiting_orders_for_request(
     if not req_row:
         return []
     req = dict(req_row)
+
+    target_today = today_vn or datetime.now(VN_TZ).date()
+    msg_dt = _coerce_vn_dt(req.get("message_sent_at") or req.get("created_at"))
+    if msg_dt is None or msg_dt.date() != target_today:
+        return []
 
     cur_status = (req.get("status") or "pending").strip().lower()
     if cur_status != "pending":
@@ -908,6 +934,7 @@ def auto_create_waiting_orders_for_request(
     transport_type = (req.get("transport_type_hint") or "INTERNAL").strip().upper()
     if transport_type not in ("INTERNAL", "RENTAL", "CUSTOMER_SELF"):
         transport_type = "INTERNAL"
+    initial_status = "completed" if transport_type == "CUSTOMER_SELF" else "waiting"
 
     prod_base = (req.get("product_hint") or cust_product_code or "").strip()
     sched_note = (req.get("schedule_note") or "").strip()
@@ -966,7 +993,7 @@ def auto_create_waiting_orders_for_request(
                    %s, %s, %s, %s,
                    %s, %s, %s,
                    NULL, NULL,
-                   %s, 'waiting'
+                   %s, %s
                )
                ON CONFLICT (order_code) DO NOTHING
                RETURNING *""",
@@ -990,6 +1017,7 @@ def auto_create_waiting_orders_for_request(
                 receiver_phone,
                 delivery_hours,
                 cargo_weight,
+                initial_status,
             ),
         )
         created_row = cur.fetchone()
@@ -1009,9 +1037,14 @@ def auto_create_waiting_orders_for_request(
         )
 
     if order_entries:
-        note_parts = [
-            f"Tự động tạo {len(order_entries)} đơn chờ Điều phối gắn xe và tài xế."
-        ]
+        if transport_type == "CUSTOMER_SELF":
+            note_parts = [
+                f"Tự động tạo {len(order_entries)} đơn Khách tự lấy (tự động Hoàn thành)."
+            ]
+        else:
+            note_parts = [
+                f"Tự động tạo {len(order_entries)} đơn chờ Điều phối gắn xe và tài xế."
+            ]
         if desired_count > capped_count:
             note_parts.append(
                 f"Giới hạn an toàn {capped_count}/{desired_count} xe, vui lòng kiểm tra lại."
@@ -1046,11 +1079,17 @@ def ingest_zalo_message_for_order_request(
     force_reparse: bool = False,
     auto_create_orders: bool = True,
     on_orders_created: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+    today_vn: Optional[date] = None,
 ) -> Optional[int]:
     """Phân tích 1 bản ghi trong zalo_oa_group_messages, upsert vào zalo_oa_order_requests
-    và tự động tạo đơn 'waiting' (chưa gắn xe & tài xế) nếu bật auto_create_orders."""
+    và tự động tạo đơn 'waiting' (chưa gắn xe & tài xế) nếu bật auto_create_orders.
+
+    Chỉ xử lý tin nhắn của ĐÚNG ngày hiện tại (UTC+7), không quét lại hoặc tạo lại
+    đơn hàng cho các tin nhắn ở thời điểm ngày trước hiện tại.
+    """
     if not message_id:
         return None
+    target_today = today_vn or datetime.now(VN_TZ).date()
     conn = get_db()
     cur = conn.cursor()
     created_orders: List[Dict[str, Any]] = []
@@ -1070,12 +1109,19 @@ def ingest_zalo_message_for_order_request(
         msg = cur.fetchone()
         if not msg:
             return None
+        msg_dict = dict(msg)
+        msg_dt = _coerce_vn_dt(msg_dict.get("sent_at") or msg_dict.get("received_at"))
+        is_today = msg_dt is not None and msg_dt.date() == target_today
+        if not is_today and not force_reparse:
+            return None
         staff_names = _load_internal_staff_names(cur)
         req_id = _ingest_msg_row_with_cursor(
-            cur, dict(msg), staff_names, force_reparse=force_reparse
+            cur, msg_dict, staff_names, force_reparse=force_reparse
         )
-        if req_id and auto_create_orders:
-            created_orders = auto_create_waiting_orders_for_request(cur, req_id)
+        if req_id and auto_create_orders and is_today:
+            created_orders = auto_create_waiting_orders_for_request(
+                cur, req_id, today_vn=target_today
+            )
         conn.commit()
     except Exception as e:
         try:
@@ -1103,17 +1149,27 @@ def ingest_zalo_message_for_order_request(
 def scan_recent_zalo_messages_for_orders(
     get_db: Callable[[], Any],
     *,
-    days: int = 30,
+    days: int = 1,
     reparse_existing: bool = False,
     auto_create_orders: bool = False,
     on_orders_created: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+    only_today: bool = True,
+    today_vn: Optional[date] = None,
 ) -> Dict[str, int]:
-    """Quét hàng loạt tin nhắn nhóm Zalo OA trên 1 kết nối CSDL duy nhất (tốc độ cao)."""
+    """Quét hàng loạt tin nhắn nhóm Zalo OA trên 1 kết nối CSDL duy nhất.
+
+    Mặc định chỉ quét trong đúng ngày hiện tại (UTC+7, từ 00:00:00 hôm nay đến hiện tại),
+    không quét lại hoặc tạo lại đơn hàng cho thời điểm ngày trước hiện tại.
+    """
     conn = get_db()
     cur = conn.cursor()
     all_created_orders: List[Dict[str, Any]] = []
     try:
-        cutoff = datetime.now(VN_TZ) - timedelta(days=max(1, min(days, 365)))
+        target_today = today_vn or datetime.now(VN_TZ).date()
+        if only_today:
+            cutoff = _start_of_vn_day(target_today)
+        else:
+            cutoff = datetime.now(VN_TZ) - timedelta(days=max(1, min(days, 365)))
         staff_names = _load_internal_staff_names(cur)
         if reparse_existing:
             cur.execute(
@@ -1150,6 +1206,13 @@ def scan_recent_zalo_messages_for_orders(
                 (cutoff,),
             )
         msg_rows = [dict(r) for r in cur.fetchall()]
+        if only_today:
+            msg_rows = [
+                m
+                for m in msg_rows
+                if (_coerce_vn_dt(m.get("sent_at") or m.get("received_at")) or datetime.min.replace(tzinfo=VN_TZ)).date()
+                == target_today
+            ]
         detected = 0
         for msg in msg_rows:
             req_id = _ingest_msg_row_with_cursor(
@@ -1159,7 +1222,9 @@ def scan_recent_zalo_messages_for_orders(
                 detected += 1
                 if auto_create_orders:
                     all_created_orders.extend(
-                        auto_create_waiting_orders_for_request(cur, req_id)
+                        auto_create_waiting_orders_for_request(
+                            cur, req_id, today_vn=target_today
+                        )
                     )
         conn.commit()
         if all_created_orders and on_orders_created:
@@ -1203,10 +1268,16 @@ def ensure_zalo_order_requests_tables(get_db: Callable[[], Any]) -> None:
         conn.close()
 
     try:
-        res = scan_recent_zalo_messages_for_orders(get_db, days=30, reparse_existing=False)
+        res = scan_recent_zalo_messages_for_orders(
+            get_db,
+            days=1,
+            reparse_existing=False,
+            auto_create_orders=False,
+            only_today=True,
+        )
         if res["detected_requests"] > 0:
             print(
-                f"[zalo_order_requests] Đã tự động bóc tách {res['detected_requests']} yêu cầu đặt chuyến từ tin nhắn Zalo OA."
+                f"[zalo_order_requests] Đã tự động bóc tách {res['detected_requests']} yêu cầu đặt chuyến trong ngày hôm nay từ tin nhắn Zalo OA."
             )
     except Exception as e:
         print(f"[zalo_order_requests] Quét khởi động bỏ qua: {e}")
@@ -1327,7 +1398,7 @@ def record_created_order_for_zalo_request(
 # ---------------------------------------------------------------------------
 
 class ZaloOrderRequestScanIn(BaseModel):
-    days: int = 30
+    days: int = 1
     reparse_existing: bool = False
     auto_create_orders: bool = False
 
@@ -1412,6 +1483,7 @@ def register_zalo_order_requests_routes(
         conn = get_db()
         cur = conn.cursor()
         try:
+            day_start, day_end = _vn_day_bounds()
             cur.execute(
                 """SELECT
                        COUNT(*) FILTER (WHERE status = 'pending') AS pending_count,
@@ -1419,7 +1491,10 @@ def register_zalo_order_requests_routes(
                        COUNT(*) FILTER (WHERE status = 'ignored') AS ignored_count,
                        COALESCE(SUM(COALESCE(vehicle_count, 1)) FILTER (WHERE status = 'pending'), 0) AS pending_vehicles,
                        COALESCE(SUM(COALESCE(total_tonnage, tonnage_per_vehicle, 0)) FILTER (WHERE status = 'pending'), 0) AS pending_tonnage
-                   FROM zalo_oa_order_requests"""
+                   FROM zalo_oa_order_requests
+                   WHERE COALESCE(message_sent_at, created_at) >= %s
+                     AND COALESCE(message_sent_at, created_at) < %s""",
+                (day_start, day_end),
             )
             r = cur.fetchone() or {}
             return {
@@ -1525,12 +1600,18 @@ def register_zalo_order_requests_routes(
                         }
                     )
 
+            day_start, day_end = _vn_day_bounds()
             cur.execute(
                 """SELECT
-                       COUNT(*) FILTER (WHERE status = 'pending') AS pending_count,
+                       COUNT(*) FILTER (
+                           WHERE status = 'pending'
+                             AND COALESCE(message_sent_at, created_at) >= %s
+                             AND COALESCE(message_sent_at, created_at) < %s
+                       ) AS pending_count,
                        COUNT(*) FILTER (WHERE status = 'ordered') AS ordered_count,
                        COUNT(*) FILTER (WHERE status = 'ignored') AS ignored_count
-                   FROM zalo_oa_order_requests"""
+                   FROM zalo_oa_order_requests""",
+                (day_start, day_end),
             )
             counts = cur.fetchone() or {}
 
@@ -1565,14 +1646,23 @@ def register_zalo_order_requests_routes(
         req = body if isinstance(body, ZaloOrderRequestScanIn) else ZaloOrderRequestScanIn()
         stats = scan_recent_zalo_messages_for_orders(
             get_db,
-            days=req.days,
+            days=1,
             reparse_existing=req.reparse_existing,
             auto_create_orders=req.auto_create_orders,
+            only_today=True,
         )
         conn = get_db()
         cur = conn.cursor()
         try:
-            cur.execute("SELECT COUNT(*) AS cnt FROM zalo_oa_order_requests WHERE status = 'pending'")
+            day_start, day_end = _vn_day_bounds()
+            cur.execute(
+                """SELECT COUNT(*) AS cnt
+                   FROM zalo_oa_order_requests
+                   WHERE status = 'pending'
+                     AND COALESCE(message_sent_at, created_at) >= %s
+                     AND COALESCE(message_sent_at, created_at) < %s""",
+                (day_start, day_end),
+            )
             pending_cnt = int((cur.fetchone() or {}).get("cnt") or 0)
         finally:
             cur.close()
@@ -1588,7 +1678,7 @@ def register_zalo_order_requests_routes(
             "detected_requests": stats["detected_requests"],
             "auto_created_orders": stats.get("auto_created_orders", 0),
             "pending_count": pending_cnt,
-            "message": f"Đã quét {stats['scanned_messages']} tin nhắn, phát hiện {stats['detected_requests']} yêu cầu đặt chuyến mới.{extra}",
+            "message": f"Đã quét {stats['scanned_messages']} tin nhắn hôm nay, phát hiện {stats['detected_requests']} yêu cầu đặt chuyến mới.{extra}",
         }
 
     @app.patch("/api/v1/zalo-oa/order-requests/{request_id}")

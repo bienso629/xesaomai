@@ -79,8 +79,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
         imageQuality: 70,
         maxWidth: 1024,
       );
-      if (picked == null) return;
-      final res = await AdminService.uploadImage(picked.path);
+      if (picked == null || !mounted) return;
+      final res = await runWithLoadingDialog(
+        context,
+        () => AdminService.uploadImage(picked.path),
+        message: 'Đang tải ảnh đại diện...',
+      );
       if (!mounted) return;
       if (res['success'] == true && (res['url'] ?? '').toString().isNotEmpty) {
         setState(() {

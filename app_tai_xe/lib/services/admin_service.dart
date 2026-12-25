@@ -58,9 +58,9 @@ class AdminService {
 
   /// Lấy danh sách đơn hàng thực tế; trả về `null` nếu lỗi mạng/timeout/non-200
   /// để màn hình phân biệt rõ lỗi tải với trạng thái thật sự không có đơn hàng.
-  static Future<List<dynamic>?> fetchOrdersOrNull() {
+  static Future<List<dynamic>?> fetchOrdersOrNull({bool forceRefresh = false}) {
     final existing = _inFlightOrdersRequest;
-    if (existing != null) return existing;
+    if (!forceRefresh && existing != null) return existing;
 
     final future = () async {
       try {
@@ -137,9 +137,12 @@ class AdminService {
 
       await _checkUnauthorized(res);
       if (res.statusCode == 200) {
-        return {'success': true, 'data': jsonDecode(res.body)};
+        return {
+          'success': true,
+          'data': jsonDecode(utf8.decode(res.bodyBytes)),
+        };
       } else {
-        final err = jsonDecode(res.body);
+        final err = jsonDecode(utf8.decode(res.bodyBytes));
         return {
           'success': false,
           'message': err['detail'] ?? 'Lỗi cập nhật đơn hàng',
@@ -734,9 +737,9 @@ class AdminService {
     return _zaloCall('GET', 'order-requests?$qs');
   }
 
-  /// Quét tin nhắn nhóm Zalo OA để bóc tách các yêu cầu đặt chuyến mới
+  /// Quét tin nhắn nhóm Zalo OA trong ngày hôm nay để bóc tách các yêu cầu đặt chuyến mới
   static Future<Map<String, dynamic>> scanZaloOaOrderRequests({
-    int days = 30,
+    int days = 1,
     bool reparseExisting = false,
   }) =>
       _zaloCall(
@@ -2814,6 +2817,12 @@ class AdminService {
         if (odo != null) prevOdo = odo;
         enrichedAll.add(item);
       }
+      double? nextOdo;
+      for (final item in list.reversed) {
+        final odo = toNum(item['odo_km']);
+        item['next_odo_km'] = odo != null ? nextOdo : null;
+        if (odo != null) nextOdo = odo;
+      }
     });
 
     final plateQ =
@@ -3545,6 +3554,115 @@ class AdminService {
       };
     } finally {
       client.close();
+    }
+  }
+
+  /// Lấy danh sách Đơn vị vận chuyển kèm các nhóm Zalo OA liên kết
+  static Future<List<dynamic>> fetchCarriers({
+    bool includeInactive = true,
+    String? search,
+  }) async {
+    try {
+      final params = <String, String>{
+        'include_inactive': includeInactive ? 'true' : 'false',
+        if (search != null && search.trim().isNotEmpty) 'search': search.trim(),
+      };
+      final uri = Uri.parse('$baseUrl/carriers').replace(queryParameters: params);
+      final res = await http
+          .get(uri, headers: await _headers())
+          .timeout(const Duration(seconds: 20));
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        if (decoded is List) return decoded;
+      }
+      return [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Lấy danh sách nhóm Zalo OA hiện có để gắn cho Đơn vị vận chuyển
+  static Future<List<dynamic>> fetchCarrierZaloGroups({String? search}) async {
+    try {
+      final params = <String, String>{
+        if (search != null && search.trim().isNotEmpty) 'search': search.trim(),
+      };
+      final uri = Uri.parse('$baseUrl/carriers/zalo-groups').replace(
+        queryParameters: params.isEmpty ? null : params,
+      );
+      final res = await http
+          .get(uri, headers: await _headers())
+          .timeout(const Duration(seconds: 20));
+      await _checkUnauthorized(res);
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        if (decoded is List) return decoded;
+      }
+      return [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Tạo mới hoặc cập nhật Đơn vị vận chuyển kèm danh sách nhóm Zalo OA
+  static Future<Map<String, dynamic>> saveCarrier({
+    int? id,
+    required Map<String, dynamic> data,
+  }) async {
+    try {
+      final uri = id == null
+          ? Uri.parse('$baseUrl/carriers')
+          : Uri.parse('$baseUrl/carriers/$id');
+      final headers = await _headers();
+      final body = jsonEncode(data);
+      final res = await (id == null
+              ? http.post(uri, headers: headers, body: body)
+              : http.put(uri, headers: headers, body: body))
+          .timeout(const Duration(seconds: 20));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        return {'success': true, 'data': decoded};
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message': detail?.toString() ?? 'Không lưu được đơn vị vận chuyển',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối: $e'};
+    }
+  }
+
+  /// Xóa Đơn vị vận chuyển (chỉ Admin và Quản lý)
+  static Future<Map<String, dynamic>> deleteCarrier(int id) async {
+    try {
+      final res = await http
+          .delete(
+            Uri.parse('$baseUrl/carriers/$id'),
+            headers: await _headers(),
+          )
+          .timeout(const Duration(seconds: 20));
+      await _checkUnauthorized(res);
+      final decoded = res.bodyBytes.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(res.bodyBytes));
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        return {
+          'success': true,
+          'message': decoded is Map ? decoded['message'] : 'Đã xóa đơn vị vận chuyển',
+        };
+      }
+      final detail = decoded is Map ? decoded['detail'] : null;
+      return {
+        'success': false,
+        'message': detail?.toString() ?? 'Không xóa được đơn vị vận chuyển',
+      };
+    } catch (e) {
+      return {'success': false, 'message': 'Lỗi kết nối: $e'};
     }
   }
 }

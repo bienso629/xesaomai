@@ -8,9 +8,11 @@ from fastapi import Depends, FastAPI, HTTPException
 
 from zalo_order_requests_module import (
     auto_create_waiting_orders_for_request,
+    ingest_zalo_message_for_order_request,
     parse_zalo_customer_order_text,
     record_created_order_for_zalo_request,
     register_zalo_order_requests_routes,
+    scan_recent_zalo_messages_for_orders,
 )
 
 VN_TZ = timezone(timedelta(hours=7))
@@ -188,6 +190,14 @@ class _FakeReqCursor:
         params = params or ()
         if "count(*) filter" in s and "pending_vehicles" in s:
             items = list(self.store["reqs"].values())
+            if len(params) == 2:
+                day_start, day_end = params
+                items = [
+                    x
+                    for x in items
+                    if (x.get("message_sent_at") or x.get("created_at")) is not None
+                    and day_start <= (x.get("message_sent_at") or x.get("created_at")) < day_end
+                ]
             pending = [x for x in items if x["status"] == "pending"]
             self._rows = [{
                 "pending_count": len(pending),
@@ -196,6 +206,17 @@ class _FakeReqCursor:
                 "pending_vehicles": sum(x.get("vehicle_count") or 1 for x in pending),
                 "pending_tonnage": sum(x.get("total_tonnage") or 0 for x in pending),
             }]
+        elif "select count(*) as cnt from zalo_oa_order_requests where status = 'pending'" in s:
+            items = [x for x in self.store["reqs"].values() if x["status"] == "pending"]
+            if len(params) == 2:
+                day_start, day_end = params
+                items = [
+                    x
+                    for x in items
+                    if (x.get("message_sent_at") or x.get("created_at")) is not None
+                    and day_start <= (x.get("message_sent_at") or x.get("created_at")) < day_end
+                ]
+            self._rows = [{"cnt": len(items)}]
         elif "select count(*) as cnt from zalo_oa_order_requests r" in s:
             items = self._filter_reqs(s, params)
             self._rows = [{"cnt": len(items)}]
@@ -206,8 +227,17 @@ class _FakeReqCursor:
             self._rows = [{"id": 10, "code": "KH_TH", "name": "Thành Huy", "product_code": "PCB40", "zalo_group_id": "g1"}]
         elif "count(*) filter" in s:
             items = list(self.store["reqs"].values())
+            pending_items = [x for x in items if x["status"] == "pending"]
+            if len(params) == 2:
+                day_start, day_end = params
+                pending_items = [
+                    x
+                    for x in pending_items
+                    if (x.get("message_sent_at") or x.get("created_at")) is not None
+                    and day_start <= (x.get("message_sent_at") or x.get("created_at")) < day_end
+                ]
             self._rows = [{
-                "pending_count": sum(1 for x in items if x["status"] == "pending"),
+                "pending_count": len(pending_items),
                 "ordered_count": sum(1 for x in items if x["status"] == "ordered"),
                 "ignored_count": sum(1 for x in items if x["status"] == "ignored"),
             }]
@@ -298,7 +328,7 @@ class ZaloOrderRequestApiTests(unittest.TestCase):
                     "confidence": "high",
                     "status": "pending",
                     "created_order_ids": [],
-                    "message_sent_at": datetime(2026, 12, 13, 13, 3, tzinfo=VN_TZ),
+                    "message_sent_at": datetime.now(VN_TZ),
                 }
             }
         }
@@ -333,6 +363,45 @@ class ZaloOrderRequestApiTests(unittest.TestCase):
         self.assertEqual(rl.status_code, 200)
         self.assertEqual(rl.json()["total"], 1)
         self.assertEqual(rl.json()["items"][0]["vehicle_count"], 2)
+
+    def test_badge_pending_count_only_counts_today(self):
+        from unittest.mock import patch
+
+        # Thêm 1 yêu cầu pending từ ngày hôm qua và 1 yêu cầu ordered từ hôm qua
+        self.store["reqs"][2] = {
+            **self.store["reqs"][1],
+            "id": 2,
+            "vehicle_count": 5,
+            "total_tonnage": 150.0,
+            "status": "pending",
+            "message_sent_at": datetime.now(VN_TZ) - timedelta(days=1),
+        }
+        self.store["reqs"][3] = {
+            **self.store["reqs"][1],
+            "id": 3,
+            "status": "ordered",
+            "message_sent_at": datetime.now(VN_TZ) - timedelta(days=2),
+        }
+
+        rs = self.client.request("GET", "/api/v1/zalo-oa/order-requests/summary")
+        self.assertEqual(rs.status_code, 200)
+        self.assertEqual(rs.json()["pending_count"], 1)
+        self.assertEqual(rs.json()["pending_vehicles"], 2)
+        self.assertEqual(rs.json()["pending_tonnage"], 80.0)
+        self.assertEqual(rs.json()["ordered_count"], 0)
+
+        rl = self.client.request("GET", "/api/v1/zalo-oa/order-requests?status=pending")
+        self.assertEqual(rl.status_code, 200)
+        self.assertEqual(rl.json()["pending_count"], 1)
+        self.assertEqual(rl.json()["ordered_count"], 1)
+
+        with patch(
+            "zalo_order_requests_module.scan_recent_zalo_messages_for_orders",
+            return_value={"scanned_messages": 1, "detected_requests": 0, "auto_created_orders": 0},
+        ):
+            rscan = self.client.request("POST", "/api/v1/zalo-oa/order-requests/scan", json_body={"days": 30})
+        self.assertEqual(rscan.status_code, 200)
+        self.assertEqual(rscan.json()["pending_count"], 1)
 
     def test_linking_orders_keeps_pending_until_dispatcher_marks_ordered(self):
         cur = _FakeReqCursor(self.store)
@@ -407,7 +476,7 @@ class _FakeAutoCreateCursor:
                     "assigned_vehicle_plate": None,
                     "assigned_driver_id": None,
                     "cargo_weight_tons": params[18],
-                    "status": "waiting",
+                    "status": params[19],
                 }
                 self.store["orders_by_code"][order_code] = row
                 self._one = row
@@ -489,7 +558,9 @@ class ZaloOrderAutoCreateTests(unittest.TestCase):
     def test_auto_creates_waiting_orders_unassigned_and_idempotent(self):
         store = self._make_store()
         cur = _FakeAutoCreateCursor(store)
-        created = auto_create_waiting_orders_for_request(cur, 10)
+        created = auto_create_waiting_orders_for_request(
+            cur, 10, today_vn=date(2026, 12, 21)
+        )
         self.assertEqual(len(created), 3)
         for idx, ord_row in enumerate(created, start=1):
             self.assertEqual(ord_row["order_code"], f"ZLO-2112-R10-0{idx}")
@@ -505,7 +576,9 @@ class ZaloOrderAutoCreateTests(unittest.TestCase):
         self.assertEqual(len(store["reqs"][10]["created_order_ids"]), 3)
 
         # Gọi lại lần 2 -> chống trùng, không tạo thêm đơn
-        created_again = auto_create_waiting_orders_for_request(cur, 10)
+        created_again = auto_create_waiting_orders_for_request(
+            cur, 10, today_vn=date(2026, 12, 21)
+        )
         self.assertEqual(created_again, [])
         self.assertEqual(len(store["orders_by_code"]), 3)
 
@@ -530,13 +603,199 @@ class ZaloOrderAutoCreateTests(unittest.TestCase):
             "message_sent_at": datetime(2026, 12, 21, 14, 0, tzinfo=VN_TZ),
         }
         cur = _FakeAutoCreateCursor(store)
-        created = auto_create_waiting_orders_for_request(cur, 20, max_vehicles=20)
+        created = auto_create_waiting_orders_for_request(
+            cur, 20, max_vehicles=20, today_vn=date(2026, 12, 21)
+        )
         self.assertEqual(len(created), 20)
         self.assertEqual(created[0]["pickup_address"], "Chờ cập nhật điểm nhận")
         self.assertEqual(created[0]["delivery_address"], "Nhóm Chưa Khớp")
         self.assertEqual(created[0]["transport_type"], "INTERNAL")
         self.assertIsNone(created[0]["cargo_weight_tons"])
         self.assertIn("Giới hạn an toàn 20/35 xe", store["reqs"][20]["handled_note"])
+
+    def test_auto_create_customer_self_sets_completed(self):
+        store = self._make_store()
+        store["reqs"][10]["transport_type_hint"] = "CUSTOMER_SELF"
+        cur = _FakeAutoCreateCursor(store)
+        created = auto_create_waiting_orders_for_request(
+            cur, 10, today_vn=date(2026, 12, 21)
+        )
+        self.assertEqual(len(created), 3)
+        for ord_row in created:
+            self.assertEqual(ord_row["transport_type"], "CUSTOMER_SELF")
+            self.assertEqual(ord_row["status"], "completed")
+        self.assertIn("tự động Hoàn thành", store["reqs"][10]["handled_note"])
+
+    def test_auto_create_blocks_previous_day_and_missing_timestamp(self):
+        store = self._make_store()
+        cur = _FakeAutoCreateCursor(store)
+        # Tin nhắn ngày 2026-12-21 khi ngày hiện tại là 2026-12-24 -> chặn tuyệt đối
+        created = auto_create_waiting_orders_for_request(
+            cur, 10, today_vn=date(2026, 12, 24)
+        )
+        self.assertEqual(created, [])
+        self.assertEqual(store["reqs"][10]["status"], "pending")
+        self.assertEqual(store["orders_by_code"], {})
+
+        # Thiếu cả message_sent_at lẫn created_at -> chặn tuyệt đối
+        store["reqs"][10]["message_sent_at"] = None
+        store["reqs"][10]["created_at"] = None
+        created_missing = auto_create_waiting_orders_for_request(
+            cur, 10, today_vn=date(2026, 12, 24)
+        )
+        self.assertEqual(created_missing, [])
+        self.assertEqual(store["orders_by_code"], {})
+
+    def test_ingest_and_scan_strictly_limit_to_today(self):
+        from unittest.mock import patch
+
+        msg_past = {
+            "id": 9001,
+            "group_id": "g1",
+            "direction": "incoming",
+            "sender_id": "u1",
+            "sender_name": "Kiều Anh",
+            "msg_type": "text",
+            "text_content": "Ngày 23/12/2026 cho 2 xe xi măng 30 tấn",
+            "sent_at": datetime(2026, 12, 23, 23, 55, tzinfo=VN_TZ),
+            "received_at": datetime(2026, 12, 23, 23, 55, tzinfo=VN_TZ),
+            "group_name": "Nhóm KH A",
+            "member_display_name": "Kiều Anh",
+        }
+        msg_today = {
+            **msg_past,
+            "id": 9002,
+            "text_content": "Ngày 24/12/2026 cho 2 xe xi măng 30 tấn",
+            "sent_at": datetime(2026, 12, 24, 8, 10, tzinfo=VN_TZ),
+            "received_at": datetime(2026, 12, 24, 8, 10, tzinfo=VN_TZ),
+        }
+
+        class _IngestCur:
+            def __init__(self, row, rows_list=None):
+                self.row = row
+                self.rows_list = rows_list or []
+                self.executed = []
+
+            def execute(self, sql, params=None):
+                self.executed.append((sql, params))
+
+            def fetchone(self):
+                return self.row
+
+            def fetchall(self):
+                return list(self.rows_list)
+
+            def close(self):
+                pass
+
+        class _IngestConn:
+            def __init__(self, cur):
+                self._cur = cur
+
+            def cursor(self):
+                return self._cur
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        # 1. ingest bỏ qua tin hôm qua khi không force_reparse
+        cur_past = _IngestCur(msg_past)
+        with patch("zalo_order_requests_module._ingest_msg_row_with_cursor") as ing_mock, \
+             patch("zalo_order_requests_module.auto_create_waiting_orders_for_request") as auto_mock:
+            out = ingest_zalo_message_for_order_request(
+                lambda: _IngestConn(cur_past),
+                9001,
+                auto_create_orders=True,
+                today_vn=date(2026, 12, 24),
+            )
+        self.assertIsNone(out)
+        ing_mock.assert_not_called()
+        auto_mock.assert_not_called()
+
+        # 2. ingest force_reparse tin hôm qua vẫn không được auto tạo đơn
+        cur_past_force = _IngestCur(msg_past)
+        with patch("zalo_order_requests_module._load_internal_staff_names", return_value=set()), \
+             patch("zalo_order_requests_module._ingest_msg_row_with_cursor", return_value=55) as ing_mock, \
+             patch("zalo_order_requests_module.auto_create_waiting_orders_for_request") as auto_mock:
+            out_f = ingest_zalo_message_for_order_request(
+                lambda: _IngestConn(cur_past_force),
+                9001,
+                force_reparse=True,
+                auto_create_orders=True,
+                today_vn=date(2026, 12, 24),
+            )
+        self.assertEqual(out_f, 55)
+        ing_mock.assert_called_once()
+        auto_mock.assert_not_called()
+
+        # 3. ingest tin đúng hôm nay -> tạo đơn với today_vn chuẩn
+        cur_today = _IngestCur(msg_today)
+        with patch("zalo_order_requests_module._load_internal_staff_names", return_value=set()), \
+             patch("zalo_order_requests_module._ingest_msg_row_with_cursor", return_value=56), \
+             patch("zalo_order_requests_module.auto_create_waiting_orders_for_request", return_value=[{"id": 1}]) as auto_mock:
+            out_t = ingest_zalo_message_for_order_request(
+                lambda: _IngestConn(cur_today),
+                9002,
+                auto_create_orders=True,
+                today_vn=date(2026, 12, 24),
+            )
+        self.assertEqual(out_t, 56)
+        auto_mock.assert_called_once_with(cur_today, 56, today_vn=date(2026, 12, 24))
+
+        # 4. scan với days=30, only_today=True -> SQL cutoff là 00:00:00 hôm nay và lọc bỏ tin hôm qua
+        cur_scan = _IngestCur(None, rows_list=[msg_past, msg_today])
+        with patch("zalo_order_requests_module._load_internal_staff_names", return_value=set()), \
+             patch("zalo_order_requests_module._ingest_msg_row_with_cursor", return_value=57) as ing_scan, \
+             patch("zalo_order_requests_module.auto_create_waiting_orders_for_request", return_value=[{"id": 2}]) as auto_scan:
+            stats = scan_recent_zalo_messages_for_orders(
+                lambda: _IngestConn(cur_scan),
+                days=30,
+                auto_create_orders=True,
+                only_today=True,
+                today_vn=date(2026, 12, 24),
+            )
+        self.assertEqual(cur_scan.executed[0][1][0], datetime(2026, 12, 24, 0, 0, 0, tzinfo=VN_TZ))
+        self.assertEqual(stats["scanned_messages"], 1)
+        self.assertEqual(stats["detected_requests"], 1)
+        self.assertEqual(stats["auto_created_orders"], 1)
+        self.assertEqual(ing_scan.call_args.args[1]["id"], 9002)
+        auto_scan.assert_called_once_with(cur_scan, 57, today_vn=date(2026, 12, 24))
+
+    def test_scan_endpoint_forces_only_today_even_when_client_sends_days_30(self):
+        from unittest.mock import patch
+
+        app = FastAPI()
+
+        def fake_dispatch():
+            return {"id": 1, "username": "admin", "full_name": "Admin", "roles": ["admin"]}
+
+        register_zalo_order_requests_routes(
+            app,
+            get_db=lambda: _FakeReqConn({"reqs": {}}),
+            require_dispatch_staff=fake_dispatch,
+        )
+        client = _MiniAsgiClient(app)
+
+        with patch(
+            "zalo_order_requests_module.scan_recent_zalo_messages_for_orders",
+            return_value={"scanned_messages": 2, "detected_requests": 1, "auto_created_orders": 0},
+        ) as scan_mock:
+            resp = client.request(
+                "POST",
+                "/api/v1/zalo-oa/order-requests/scan",
+                json_body={"days": 30, "reparse_existing": False, "auto_create_orders": False},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.json()["success"])
+        self.assertIn("hôm nay", resp.json()["message"])
+        self.assertEqual(scan_mock.call_args.kwargs["days"], 1)
+        self.assertTrue(scan_mock.call_args.kwargs["only_today"])
 
 
 if __name__ == "__main__":

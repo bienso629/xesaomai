@@ -4,6 +4,7 @@ import 'fuel_request_history_screen.dart';
 import 'zalo_oa_config_screen.dart';
 import 'odo_history_screen.dart';
 import 'driver_photos_download_screen.dart';
+import 'carriers_screen.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -27,6 +28,7 @@ import '../widgets/order_attachments_section.dart';
 import '../widgets/blinking_fuel_history_button.dart';
 import '../widgets/virtualized_load_more_table.dart';
 import '../widgets/zalo_oa_order_requests_dialog.dart';
+import '../widgets/center_loading_overlay.dart';
 import '../models/reminder_model.dart';
 import '../models/breakdown_model.dart';
 import '../config/api_config.dart';
@@ -48,6 +50,50 @@ class DispatchSupervisorScreen extends StatefulWidget {
   @visibleForTesting
   static List<dynamic>? debugOrdersDataSource;
 
+  /// Điểm neo kiểm thử xóa đơn hàng (null trong production -> gọi AdminService.deleteOrder).
+  @visibleForTesting
+  static Future<Map<String, dynamic>> Function(int orderId)?
+      debugDeleteOrderHandler;
+
+  /// Điểm neo kiểm thử nạp danh mục khách hàng/điểm giao khi mở dialog Sửa đơn hàng.
+  @visibleForTesting
+  static Future<
+      (
+        List<Map<String, dynamic>>,
+        List<Map<String, dynamic>>,
+        List<Map<String, dynamic>>,
+      )> Function()?
+      debugLoadOrderEditCatalogHandler;
+
+  /// Điểm neo kiểm thử lưu cập nhật đơn hàng từ dialog Sửa đơn.
+  @visibleForTesting
+  static Future<Map<String, dynamic>> Function(
+    int orderId,
+    Map<String, dynamic> payload,
+  )?
+      debugUpdateOrderHandler;
+
+  /// Điểm neo kiểm thử nạp dữ liệu khi mở dialog Tạo đơn hàng.
+  @visibleForTesting
+  static Future<
+      (
+        List<Map<String, dynamic>>,
+        List<Map<String, dynamic>>,
+        List<Map<String, dynamic>>,
+        Map<String, QuanLyXeStatus>,
+        List<dynamic>,
+      )> Function()?
+      debugLoadOrderCreateDataHandler;
+
+  /// Chỉ Admin và Quản lý (manager) được phép thấy nút Xóa và xóa đơn hàng vận tải.
+  static bool canDeleteOrders(AppState state) {
+    final username = (state.currentUsername ?? '').trim().toLowerCase();
+    return username == 'admin' ||
+        state.userRoles.any(
+          (r) => const ['admin', 'manager'].contains(r.toLowerCase()),
+        );
+  }
+
   final int activeTab;
   final int usersSubTab;
   final ValueChanged<int>? onTabChanged;
@@ -59,6 +105,7 @@ class DispatchSupervisorScreen extends StatefulWidget {
   final void Function(int filtered, int total)? onCustomerCountChanged;
   final void Function(int filtered, int total)? onLocationCountChanged;
   final void Function(int filtered, int total)? onOdoCountChanged;
+  final void Function(int filtered, int total)? onCarrierCountChanged;
 
   const DispatchSupervisorScreen({
     super.key,
@@ -73,6 +120,7 @@ class DispatchSupervisorScreen extends StatefulWidget {
     this.onCustomerCountChanged,
     this.onLocationCountChanged,
     this.onOdoCountChanged,
+    this.onCarrierCountChanged,
   });
 
   static Future<void> showShiftHistoryDialog(
@@ -90,11 +138,14 @@ class DispatchSupervisorScreen extends StatefulWidget {
 
 class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   bool _isLoading = false;
+  bool _isOpeningEditOrderDialog = false;
+  bool _isOpeningCreateOrderDialog = false;
   bool _ordersLoadFailed = false;
   int _zaloPendingOrderRequestsCount = 0;
   Map<String, dynamic> _summary = {};
   List<dynamic> _orders = [];
   List<dynamic> _vehicles = [];
+  List<dynamic> _carriers = [];
   bool _isSyncingFleet = false;
   String _vehicleStatusBusy = '';
 
@@ -471,7 +522,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     );
   }
 
-  Future<void> _loadAllManagementData() async {
+  Future<void> _loadAllManagementData({bool forceFreshOrders = false}) async {
     final debugOrders = DispatchSupervisorScreen.debugOrdersDataSource;
     if (debugOrders != null) {
       setState(() {
@@ -486,7 +537,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     });
     final results = await Future.wait([
       AdminService.fetchSummary(),
-      AdminService.fetchOrdersOrNull(),
+      AdminService.fetchOrdersOrNull(forceRefresh: forceFreshOrders),
       AdminService.fetchVehicles(includeInactive: true),
       AdminService.fetchProducts(),
       AdminService.fetchGasStations(),
@@ -500,6 +551,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       AdminService.fetchBreakdowns(limit: 80),
       AdminService.fetchRestRequests(limit: 80),
       AdminService.fetchZaloOaOrderRequestsSummary(),
+      AdminService.fetchCarriers(includeInactive: false),
     ]);
 
     if (mounted) {
@@ -534,6 +586,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         _fuelRequests = results[11] as List<dynamic>;
         _breakdowns = results[12] as List<dynamic>;
         _restRequests = results[13] as List<dynamic>;
+        _carriers = results[15] as List<dynamic>;
         _isLoading = false;
       });
     }
@@ -597,14 +650,32 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     'Nhật Khang',
     'Phương Mai',
     'Long An',
+    'Đại Sơn',
     'Đại Thành',
     'Hoàng Minh',
   ];
 
+  Future<void> _refreshCarriersSilently() async {
+    try {
+      final list = await AdminService.fetchCarriers(includeInactive: false);
+      if (mounted) {
+        setState(() => _carriers = list);
+      }
+    } catch (_) {}
+  }
+
   List<String> _carrierSuggestions() {
     final set = <String>{};
-    for (final item in _kCarrierSuggestions) {
-      set.add(item);
+    if (_carriers.isNotEmpty) {
+      for (final item in _carriers) {
+        if (item is! Map) continue;
+        final c = (item['name'] ?? '').toString().trim();
+        if (c.isNotEmpty) set.add(c);
+      }
+    } else {
+      for (final item in _kCarrierSuggestions) {
+        set.add(item);
+      }
     }
     for (final o in _orders) {
       if (o is! Map) continue;
@@ -617,16 +688,41 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   }
 
   /// Ô CHỌN ĐƠN VỊ VẬN CHUYỂN (AUTOCOMPLETE + NHẬP TỰ DO)
-  /// Gợi ý từ danh sách đối tác & các đơn vị đã dùng; cho phép nhập tự do.
+  /// Gợi ý từ danh mục Đơn vị vận chuyển & các đơn đã dùng (kèm số nhóm Zalo OA).
   Widget _buildCarrierAutocompleteInput({
     required TextEditingController controller,
     String? hintText,
   }) {
-    final options = _carrierSuggestions()
-        .map<Map<String, dynamic>>(
-          (c) => {'value': c, 'title': c, 'sub': '', 'badge': ''},
-        )
-        .toList();
+    final groupCountByName = <String, int>{};
+    for (final item in _carriers) {
+      if (item is! Map) continue;
+      final name = (item['name'] ?? '').toString().trim().toLowerCase();
+      final groups = item['zalo_groups'];
+      if (name.isNotEmpty && groups is List) {
+        groupCountByName[name] = groups.length;
+      }
+    }
+    final options = _carrierSuggestions().map<Map<String, dynamic>>((c) {
+      final cnt = groupCountByName[c.toLowerCase()];
+      final hasCount = cnt != null;
+      return {
+        'value': c,
+        'title': c,
+        'sub': '',
+        'badge': hasCount
+            ? (cnt > 0 ? '$cnt nhóm Zalo' : 'Chưa gắn Zalo')
+            : '',
+        'badgeBg': hasCount
+            ? (cnt > 0 ? const Color(0xFFEBF5FF) : Colors.orange.shade50)
+            : null,
+        'badgeBorder': hasCount
+            ? (cnt > 0 ? const Color(0xFF93C5FD) : Colors.orange.shade200)
+            : null,
+        'badgeText': hasCount
+            ? (cnt > 0 ? const Color(0xFF1E3A8A) : Colors.orange.shade900)
+            : null,
+      };
+    }).toList();
     return _buildVehicleAutocompleteInput(
       controller: controller,
       labelText: '',
@@ -722,7 +818,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     });
 
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return const CenterLoadingBox(message: 'Đang tải dữ liệu...');
     }
 
     switch (widget.activeTab) {
@@ -805,6 +901,14 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           return _buildOverviewTab(state);
         }
         return const DriverPhotosDownloadScreen();
+      case 14:
+        if (!CarriersScreen.canAccess(state)) {
+          return _buildOverviewTab(state);
+        }
+        return CarriersScreen(
+          onCountChanged: widget.onCarrierCountChanged,
+          onDataChanged: () => _refreshCarriersSilently(),
+        );
       default:
         return _buildOverviewTab(state);
     }
@@ -1024,8 +1128,12 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         return;
       }
 
-      final res = await AdminService.exportOrdersExcel(
-        orderIds: _hasActiveOrderFilters ? orderIds : null,
+      final res = await runWithLoadingDialog(
+        context,
+        () => AdminService.exportOrdersExcel(
+          orderIds: _hasActiveOrderFilters ? orderIds : null,
+        ),
+        message: 'Đang xuất file Excel...',
       );
       if (!mounted) return;
       if (res['ok'] != true || res['bytes'] is! Uint8List) {
@@ -1122,6 +1230,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               (r) =>
                   ['admin', 'manager', 'dispatcher'].contains(r.toLowerCase()),
             );
+        final canDeleteOrders = DispatchSupervisorScreen.canDeleteOrders(state);
         final canAccessZaloOaRequests =
             state.currentUsername == 'admin' ||
             state.userRoles.any(
@@ -2190,6 +2299,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                             SizedBox(
                               height: kControlHeight,
                               child: ElevatedButton.icon(
+                                key: const ValueKey('order_create_button'),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: Colors.blue.shade800,
                                   foregroundColor: Colors.white,
@@ -2772,6 +2882,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                                         ? "Đơn hàng đang Hoàn thành. Đổi trạng thái sang Đang vận chuyển hoặc Đã điều phối nếu cần sửa"
                                                         : "Chỉnh sửa đơn hàng",
                                                     child: OutlinedButton.icon(
+                                                      key: ValueKey(
+                                                        'order_edit_button_${o['id']}',
+                                                      ),
                                                       style: OutlinedButton.styleFrom(
                                                         foregroundColor:
                                                             Colors.blue.shade800,
@@ -2824,64 +2937,69 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                                                 ),
                                                     ),
                                                   ),
-                                                  const SizedBox(width: 6),
-                                                  Tooltip(
-                                                    message: isCompletedOrder
-                                                        ? "Đơn hàng đang Hoàn thành. Đổi trạng thái sang Đang vận chuyển hoặc Đã điều phối nếu cần xóa"
-                                                        : "Xóa đơn hàng",
-                                                    child: OutlinedButton.icon(
-                                                      style: OutlinedButton.styleFrom(
-                                                        foregroundColor:
-                                                            Colors.red.shade700,
-                                                        disabledForegroundColor:
-                                                            Colors.grey.shade400,
-                                                        side: BorderSide(
-                                                          color: isCompletedOrder
-                                                              ? Colors
-                                                                    .grey
-                                                                    .shade300
-                                                              : Colors
-                                                                    .red
-                                                                    .shade300,
+                                                  if (canDeleteOrders) ...[
+                                                    const SizedBox(width: 6),
+                                                    Tooltip(
+                                                      message: isCompletedOrder
+                                                          ? "Đơn hàng đang Hoàn thành. Đổi trạng thái sang Đang vận chuyển hoặc Đã điều phối nếu cần xóa"
+                                                          : "Xóa đơn hàng",
+                                                      child: OutlinedButton.icon(
+                                                        key: ValueKey(
+                                                          'order_delete_button_${o['id']}',
                                                         ),
-                                                        padding:
-                                                            const EdgeInsets.symmetric(
-                                                              horizontal: 8,
-                                                            ),
-                                                        minimumSize: const Size(
-                                                          0,
-                                                          32,
-                                                        ),
-                                                        tapTargetSize:
-                                                            MaterialTapTargetSize
-                                                                .shrinkWrap,
-                                                        shape: RoundedRectangleBorder(
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                4,
+                                                        style: OutlinedButton.styleFrom(
+                                                          foregroundColor:
+                                                              Colors.red.shade700,
+                                                          disabledForegroundColor:
+                                                              Colors.grey.shade400,
+                                                          side: BorderSide(
+                                                            color: isCompletedOrder
+                                                                ? Colors
+                                                                      .grey
+                                                                      .shade300
+                                                                : Colors
+                                                                      .red
+                                                                      .shade300,
+                                                          ),
+                                                          padding:
+                                                              const EdgeInsets.symmetric(
+                                                                horizontal: 8,
                                                               ),
-                                                        ),
-                                                      ),
-                                                      icon: const Icon(
-                                                        Icons.delete_outline,
-                                                        size: 13,
-                                                      ),
-                                                      label: const Text(
-                                                        "Xóa",
-                                                        style: TextStyle(
-                                                          fontSize: 11.5,
-                                                          fontWeight:
-                                                              FontWeight.bold,
-                                                        ),
-                                                      ),
-                                                      onPressed: isCompletedOrder
-                                                          ? null
-                                                          : () =>
-                                                                _confirmDeleteOrder(
-                                                                  o,
+                                                          minimumSize: const Size(
+                                                            0,
+                                                            32,
+                                                          ),
+                                                          tapTargetSize:
+                                                              MaterialTapTargetSize
+                                                                  .shrinkWrap,
+                                                          shape: RoundedRectangleBorder(
+                                                            borderRadius:
+                                                                BorderRadius.circular(
+                                                                  4,
                                                                 ),
+                                                          ),
+                                                        ),
+                                                        icon: const Icon(
+                                                          Icons.delete_outline,
+                                                          size: 13,
+                                                        ),
+                                                        label: const Text(
+                                                          "Xóa",
+                                                          style: TextStyle(
+                                                            fontSize: 11.5,
+                                                            fontWeight:
+                                                                FontWeight.bold,
+                                                          ),
+                                                        ),
+                                                        onPressed: isCompletedOrder
+                                                            ? null
+                                                            : () =>
+                                                                  _confirmDeleteOrder(
+                                                                    o,
+                                                                  ),
+                                                      ),
                                                     ),
-                                                  ),
+                                                  ],
                                                 ],
                                               );
                                             },
@@ -5626,9 +5744,15 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   }
 
   // Tải lại danh sách cây dầu từ API
-  Future<void> _loadGasStations() async {
+  Future<void> _loadGasStations({bool showLoading = true}) async {
     try {
-      final stations = await AdminService.fetchGasStations();
+      final stations = showLoading && mounted
+          ? await runWithLoadingDialog(
+              context,
+              () => AdminService.fetchGasStations(),
+              message: 'Đang tải danh sách cây dầu...',
+            )
+          : await AdminService.fetchGasStations();
       if (!mounted) return;
       setState(() {
         _gasStations = stations;
@@ -7615,7 +7739,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               ),
               onPressed: () async {
                 Navigator.pop(ctx);
-                final ok = await AdminService.deleteGasStationQrCode(qrId);
+                final ok = await runWithLoadingDialog(
+                  context,
+                  () => AdminService.deleteGasStationQrCode(qrId),
+                  message: 'Đang xóa Mã QR...',
+                );
                 if (!mounted) return;
                 if (ok) {
                   await _loadGasStations();
@@ -10508,39 +10636,36 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 final radius = double.tryParse(radiusText) ?? 500;
 
                 final messenger = ScaffoldMessenger.of(context);
-                Navigator.pop(dialogContext);
-                messenger.showSnackBar(
-                  SnackBar(
-                    backgroundColor: Colors.blueGrey.shade800,
-                    content: Text(
-                      isEdit ? "Đang lưu thay đổi..." : "Đang thêm cây dầu...",
-                    ),
-                  ),
+                final result = await runWithLoadingDialog<Map<String, dynamic>?>(
+                  dialogContext,
+                  () {
+                    if (isEdit) {
+                      final id = station['id'];
+                      return AdminService.updateGasStation(
+                        id is int ? id : int.tryParse('$id') ?? 0,
+                        name: name,
+                        address: address,
+                        lat: lat,
+                        lng: lng,
+                        allowedRadiusMeters: radius,
+                      );
+                    }
+                    return AdminService.createGasStation(
+                      name: name,
+                      address: address,
+                      lat: lat,
+                      lng: lng,
+                      allowedRadiusMeters: radius,
+                    );
+                  },
+                  message: isEdit
+                      ? 'Đang lưu thay đổi cây dầu...'
+                      : 'Đang thêm cây dầu mới...',
                 );
-
-                Map<String, dynamic>? result;
-                if (isEdit) {
-                  final id = station['id'];
-                  result = await AdminService.updateGasStation(
-                    id is int ? id : int.tryParse('$id') ?? 0,
-                    name: name,
-                    address: address,
-                    lat: lat,
-                    lng: lng,
-                    allowedRadiusMeters: radius,
-                  );
-                } else {
-                  result = await AdminService.createGasStation(
-                    name: name,
-                    address: address,
-                    lat: lat,
-                    lng: lng,
-                    allowedRadiusMeters: radius,
-                  );
-                }
 
                 if (!mounted) return;
                 if (result != null) {
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
                   messenger.hideCurrentSnackBar();
                   messenger.showSnackBar(
                     SnackBar(
@@ -10623,7 +10748,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               final messenger = ScaffoldMessenger.of(context);
               navigatorPop.pop();
               final stationId = id is int ? id : int.tryParse('$id') ?? 0;
-              final ok = await AdminService.deleteGasStation(stationId);
+              final ok = await runWithLoadingDialog(
+                context,
+                () => AdminService.deleteGasStation(stationId),
+                message: 'Đang xóa cây dầu...',
+              );
               if (!mounted) return;
               if (ok) {
                 messenger.showSnackBar(
@@ -11241,9 +11370,15 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   }
 
   // Tải lại danh sách sản phẩm từ API
-  Future<void> _loadProducts() async {
+  Future<void> _loadProducts({bool showLoading = true}) async {
     try {
-      final products = await AdminService.fetchProducts();
+      final products = showLoading && mounted
+          ? await runWithLoadingDialog(
+              context,
+              () => AdminService.fetchProducts(),
+              message: 'Đang tải danh sách sản phẩm...',
+            )
+          : await AdminService.fetchProducts();
       if (!mounted) return;
       setState(() {
         _products = products;
@@ -11537,31 +11672,36 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 }
 
                 final messenger = ScaffoldMessenger.of(context);
-                Navigator.pop(dialogContext);
-
-                Map<String, dynamic>? result;
-                if (isEdit) {
-                  result = await AdminService.updateProduct(
-                    product['id'] as int,
-                    code: code,
-                    name: name,
-                    category: selectedCategory,
-                    unit: unit,
-                    standardPumpTimeMinutes: pumpMin,
-                    requiresAirPump: requiresPump,
-                  );
-                } else {
-                  result = await AdminService.createProduct(
-                    code: code,
-                    name: name,
-                    category: selectedCategory,
-                    unit: unit,
-                    standardPumpTimeMinutes: pumpMin,
-                    requiresAirPump: requiresPump,
-                  );
-                }
+                final result = await runWithLoadingDialog<Map<String, dynamic>?>(
+                  dialogContext,
+                  () {
+                    if (isEdit) {
+                      return AdminService.updateProduct(
+                        product['id'] as int,
+                        code: code,
+                        name: name,
+                        category: selectedCategory,
+                        unit: unit,
+                        standardPumpTimeMinutes: pumpMin,
+                        requiresAirPump: requiresPump,
+                      );
+                    }
+                    return AdminService.createProduct(
+                      code: code,
+                      name: name,
+                      category: selectedCategory,
+                      unit: unit,
+                      standardPumpTimeMinutes: pumpMin,
+                      requiresAirPump: requiresPump,
+                    );
+                  },
+                  message: isEdit
+                      ? 'Đang lưu thay đổi sản phẩm...'
+                      : 'Đang thêm sản phẩm mới...',
+                );
 
                 if (result != null) {
+                  if (dialogContext.mounted) Navigator.pop(dialogContext);
                   messenger.showSnackBar(
                     SnackBar(
                       backgroundColor: Colors.green,
@@ -11572,6 +11712,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                       ),
                     ),
                   );
+                  await _loadProducts();
                 } else {
                   messenger.showSnackBar(
                     const SnackBar(
@@ -11582,7 +11723,6 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     ),
                   );
                 }
-                await _loadProducts();
               },
             ),
           ],
@@ -11668,7 +11808,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
               final messenger = ScaffoldMessenger.of(context);
               Navigator.pop(dialogContext);
 
-              final ok = await AdminService.deleteProduct(product['id'] as int);
+              final ok = await runWithLoadingDialog(
+                context,
+                () => AdminService.deleteProduct(product['id'] as int),
+                message: 'Đang xóa sản phẩm...',
+              );
               if (ok) {
                 messenger.showSnackBar(
                   SnackBar(
@@ -14554,9 +14698,6 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   return;
                 }
 
-                Navigator.of(dialogCtx).pop();
-                setState(() => _isLoading = true);
-
                 final payload = <String, dynamic>{
                   "username": usernameCtrl.text.trim(),
                   "password": passwordCtrl.text.trim(),
@@ -14593,9 +14734,17 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                       : null;
                 }
 
-                final res = await AdminService.createUser(payload);
+                final res = await runWithLoadingDialog(
+                  dialogCtx,
+                  () => AdminService.createUser(payload),
+                  message: 'Đang tạo tài khoản...',
+                );
 
-                await _loadAllManagementData();
+                if (res['success'] == true) {
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                  if (mounted) setState(() => _isLoading = true);
+                  await _loadAllManagementData();
+                }
 
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -14771,7 +14920,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     );
     if (confirmed != true || !mounted) return;
     setState(() => _vehicleStatusBusy = plate);
-    final res = await AdminService.updateVehicle(plate, {'status': newStatus});
+    final res = await runWithLoadingDialog(
+      context,
+      () => AdminService.updateVehicle(plate, {'status': newStatus}),
+      message: 'Đang cập nhật trạng thái xe $plate...',
+    );
     if (!mounted) return;
     setState(() => _vehicleStatusBusy = '');
     if (res['success'] == true) {
@@ -15023,47 +15176,56 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   return;
                 }
 
-                Navigator.of(dialogCtx).pop();
-                setState(() => _isLoading = true);
-
-                // Neu tai xe moi dang gan voi xe khac thi tu go khoi xe cu truoc
-                if (selectedDriverId != null) {
-                  final otherPlate = driverPlateMap[selectedDriverId];
-                  if (otherPlate != null && otherPlate != plate) {
-                    Map oldVehicle = const {};
-                    for (final ov in _vehicles) {
-                      if (ov is Map &&
-                          (ov['plate_number'] ?? '').toString() ==
-                              otherPlate) {
-                        oldVehicle = ov;
-                        break;
+                final res = await runWithLoadingDialog(
+                  dialogCtx,
+                  () async {
+                    // Neu tai xe moi dang gan voi xe khac thi tu go khoi xe cu truoc
+                    if (selectedDriverId != null) {
+                      final otherPlate = driverPlateMap[selectedDriverId];
+                      if (otherPlate != null && otherPlate != plate) {
+                        Map oldVehicle = const {};
+                        for (final ov in _vehicles) {
+                          if (ov is Map &&
+                              (ov['plate_number'] ?? '').toString() ==
+                                  otherPlate) {
+                            oldVehicle = ov;
+                            break;
+                          }
+                        }
+                        await AdminService.updateVehicle(otherPlate, {
+                          "vehicle_type":
+                              (oldVehicle['vehicle_type'] ?? '').toString(),
+                          "ownership_type":
+                              (oldVehicle['ownership_type'] ?? 'INTERNAL')
+                                  .toString(),
+                          "default_driver_id": -1,
+                          "owner_company":
+                              (oldVehicle['owner_company'] ??
+                                      'Sao Mai Logistics')
+                                  .toString(),
+                        });
                       }
                     }
-                    await AdminService.updateVehicle(otherPlate, {
-                      "vehicle_type":
-                          (oldVehicle['vehicle_type'] ?? '').toString(),
-                      "ownership_type":
-                          (oldVehicle['ownership_type'] ?? 'INTERNAL')
-                              .toString(),
-                      "default_driver_id": -1,
-                      "owner_company":
-                          (oldVehicle['owner_company'] ?? 'Sao Mai Logistics')
-                              .toString(),
-                    });
-                  }
+
+                    final payload = <String, dynamic>{
+                      "vehicle_type": vtype,
+                      "ownership_type": ownershipType,
+                      "default_driver_id": selectedDriverId ?? -1,
+                      "owner_company": ownerCompanyCtrl.text.trim().isNotEmpty
+                          ? ownerCompanyCtrl.text.trim()
+                          : "Sao Mai Logistics",
+                    };
+
+                    return AdminService.updateVehicle(plate, payload);
+                  },
+                  message: 'Đang lưu thay đổi phương tiện $plate...',
+                );
+
+                if (res['success'] == true) {
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                  if (mounted) setState(() => _isLoading = true);
+                  await _loadAllManagementData();
                 }
-
-                final payload = <String, dynamic>{
-                  "vehicle_type": vtype,
-                  "ownership_type": ownershipType,
-                  "default_driver_id": selectedDriverId ?? -1,
-                  "owner_company": ownerCompanyCtrl.text.trim().isNotEmpty
-                      ? ownerCompanyCtrl.text.trim()
-                      : "Sao Mai Logistics",
-                };
-
-                final res = await AdminService.updateVehicle(plate, payload);
-                await _loadAllManagementData();
 
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -15439,9 +15601,6 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 foregroundColor: Colors.white,
               ),
               onPressed: () async {
-                Navigator.of(dialogCtx).pop();
-                setState(() => _isLoading = true);
-
                 final payload = <String, dynamic>{
                   "full_name": fullNameCtrl.text.trim(),
                   "phone": phoneCtrl.text.trim(),
@@ -15481,9 +15640,17 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   payload["role_codes"] = user['role_codes'] ?? ["admin"];
                 }
 
-                final res = await AdminService.updateUser(user['id'], payload);
+                final res = await runWithLoadingDialog(
+                  dialogCtx,
+                  () => AdminService.updateUser(user['id'], payload),
+                  message: 'Đang lưu thay đổi tài khoản...',
+                );
 
-                await _loadAllManagementData();
+                if (res['success'] == true) {
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                  if (mounted) setState(() => _isLoading = true);
+                  await _loadAllManagementData();
+                }
 
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -15583,11 +15750,16 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 return;
               }
 
-              Navigator.of(dialogCtx).pop();
-              setState(() => _isLoading = true);
-
-              final res = await AdminService.changePassword(user['id'], newPwd);
-              await _loadAllManagementData();
+              final res = await runWithLoadingDialog(
+                dialogCtx,
+                () => AdminService.changePassword(user['id'], newPwd),
+                message: 'Đang cập nhật mật khẩu...',
+              );
+              if (res['success'] == true) {
+                if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                if (mounted) setState(() => _isLoading = true);
+                await _loadAllManagementData();
+              }
 
               if (!mounted) return;
               ScaffoldMessenger.of(context).showSnackBar(
@@ -15642,9 +15814,13 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
             ),
             onPressed: () async {
               Navigator.of(dialogCtx).pop();
+              final res = await runWithLoadingDialog(
+                context,
+                () => AdminService.deleteUser(user['id']),
+                message: 'Đang xóa tài khoản...',
+              );
+              if (!mounted) return;
               setState(() => _isLoading = true);
-
-              final res = await AdminService.deleteUser(user['id']);
               await _loadAllManagementData();
 
               if (!mounted) return;
@@ -16301,19 +16477,126 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   Future<Map<String, dynamic>?> _showCreateOrderDialog([
     Map<String, dynamic>? initialPrefill,
   ]) async {
-    // Tải đồng thời khách hàng, địa điểm, GPS hợp nhất và kết quả kiểm tra xe mới nhất
-    final (
-      customers,
-      (pickupCatalog, deliveryCatalog),
-      freshGps,
-      freshInspections,
-    ) = await (
-      _loadCustomersForOrder(),
-      _loadLocationsForOrder(),
-      QuanLyXeService.fetchFleetGpsStatusFromServer(),
-      AdminService.fetchInspections(),
-    ).wait;
-    if (!mounted) return null;
+    if (_isOpeningCreateOrderDialog) return null;
+
+    Map<String, dynamic>? findCustomerByCodeInList(
+      List<Map<String, dynamic>> list,
+      String code,
+    ) {
+      final c = code.trim().toLowerCase();
+      if (c.isEmpty) return null;
+      for (final cu in list) {
+        if ((cu['code'] ?? '').toString().trim().toLowerCase() == c ||
+            (cu['name'] ?? '').toString().trim().toLowerCase() == c) {
+          return cu;
+        }
+      }
+      return null;
+    }
+
+    int? findCustomerIdByCodeInList(
+      List<Map<String, dynamic>> list,
+      String code,
+    ) {
+      final cu = findCustomerByCodeInList(list, code);
+      if (cu == null) return null;
+      final rawId = cu['id'];
+      return rawId is int ? rawId : int.tryParse(rawId.toString());
+    }
+
+    final initCustCode =
+        (initialPrefill?['customer_code'] ?? '').toString().trim();
+
+    _isOpeningCreateOrderDialog = true;
+    late final List<Map<String, dynamic>> customers;
+    late final List<Map<String, dynamic>> pickupCatalog;
+    late final List<Map<String, dynamic>> deliveryCatalog;
+    late final Map<String, QuanLyXeStatus> freshGps;
+    late final List<dynamic> freshInspections;
+    List<Map<String, dynamic>>? preloadedCustPickups;
+    List<Map<String, dynamic>>? preloadedCustDeliveries;
+    int? preloadedCustomerId;
+    try {
+      final loaded = await runWithLoadingDialog(
+        context,
+        () async {
+          final debugLoader =
+              DispatchSupervisorScreen.debugLoadOrderCreateDataHandler;
+          final (
+            loadedCustomers,
+            loadedPickups,
+            loadedDeliveries,
+            loadedGps,
+            loadedInspections,
+          ) = debugLoader != null
+              ? await debugLoader()
+              : await (() async {
+                  // Tải đồng thời khách hàng, địa điểm, GPS hợp nhất và kết quả kiểm tra xe mới nhất
+                  final (c, (p, d), gps, insp) = await (
+                    _loadCustomersForOrder(),
+                    _loadLocationsForOrder(),
+                    QuanLyXeService.fetchFleetGpsStatusFromServer(),
+                    AdminService.fetchInspections(),
+                  ).wait;
+                  return (c, p, d, gps, insp);
+                })();
+
+          List<Map<String, dynamic>>? custP;
+          List<Map<String, dynamic>>? custD;
+          int? matchedCustId;
+          if (initialPrefill != null && initCustCode.isNotEmpty) {
+            matchedCustId = findCustomerIdByCodeInList(
+              loadedCustomers,
+              initCustCode,
+            );
+            if (matchedCustId != null) {
+              final (pList, dList) = await _loadLocationsForCustomer(
+                initCustCode,
+              );
+              custP = pList;
+              custD = dList;
+            }
+          }
+          return (
+            loadedCustomers,
+            loadedPickups,
+            loadedDeliveries,
+            loadedGps,
+            loadedInspections,
+            custP,
+            custD,
+            matchedCustId,
+          );
+        },
+        message: 'Đang tải dữ liệu tạo đơn hàng...',
+        subMessage: 'Vui lòng chờ trong giây lát',
+      );
+      if (!mounted) {
+        _isOpeningCreateOrderDialog = false;
+        return null;
+      }
+      (
+        customers,
+        pickupCatalog,
+        deliveryCatalog,
+        freshGps,
+        freshInspections,
+        preloadedCustPickups,
+        preloadedCustDeliveries,
+        preloadedCustomerId,
+      ) = loaded;
+    } catch (e) {
+      _isOpeningCreateOrderDialog = false;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.red.shade700,
+            content: Text('Không thể tải dữ liệu tạo đơn hàng: $e'),
+          ),
+        );
+      }
+      return null;
+    }
 
     if (freshInspections.isNotEmpty) {
       _inspections = freshInspections;
@@ -16394,24 +16677,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     // callback async/timer van goi setDialogState sau khi dialog da dong.
     bool dialogClosed = false;
 
-    Map<String, dynamic>? findCustomerByCode(String code) {
-      final c = code.trim().toLowerCase();
-      if (c.isEmpty) return null;
-      for (final cu in customers) {
-        if ((cu['code'] ?? '').toString().trim().toLowerCase() == c ||
-            (cu['name'] ?? '').toString().trim().toLowerCase() == c) {
-          return cu;
-        }
-      }
-      return null;
-    }
+    Map<String, dynamic>? findCustomerByCode(String code) =>
+        findCustomerByCodeInList(customers, code);
 
-    int? findCustomerIdByCode(String code) {
-      final cu = findCustomerByCode(code);
-      if (cu == null) return null;
-      final rawId = cu['id'];
-      return rawId is int ? rawId : int.tryParse(rawId.toString());
-    }
+    int? findCustomerIdByCode(String code) =>
+        findCustomerIdByCodeInList(customers, code);
 
     final int? zaloReqId =
         (initialPrefill?['zalo_order_request_id'] as num?)?.toInt();
@@ -16483,9 +16753,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         final matchedCustId = findCustomerIdByCode(initCustCode);
         selectedCustomerId = matchedCustId;
         lastSuggestedCustomerCode = initCustCode;
-        if (matchedCustId != null) {
-          final (pList, dList) = await _loadLocationsForCustomer(initCustCode);
-          if (!mounted) return null;
+        if (preloadedCustomerId != null &&
+            preloadedCustPickups != null &&
+            preloadedCustDeliveries != null) {
+          final pList = preloadedCustPickups;
+          final dList = preloadedCustDeliveries;
           custPickupCatalog = pList;
           custDeliveryCatalog = dList;
           final linkedPickups = pList
@@ -17492,14 +17764,16 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           );
         },
       ),
-    ).then((_) {
+    ).whenComplete(() {
       _custPointsDebounce?.cancel();
+      _isOpeningCreateOrderDialog = false;
     });
     return resultCompleter.future;
   }
 
   // DIALOG: CHỈNH SỬA ĐƠN HÀNG
   Future<void> _showEditOrderDialog(dynamic orderData) async {
+    if (_isOpeningEditOrderDialog) return;
     final initMap = orderData is Map ? orderData : <String, dynamic>{};
     if (_normalizeOrderStatus((initMap['status'] ?? '').toString()) ==
         'completed') {
@@ -17513,11 +17787,100 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       );
       return;
     }
-    final (customers, (pickupCatalog, deliveryCatalog)) = await (
-      _loadCustomersForOrder(),
-      _loadLocationsForOrder(),
-    ).wait;
-    if (!mounted) return;
+
+    final initialCustomerCode = (initMap['customer_code'] ?? '')
+        .toString()
+        .trim();
+
+    int? findCustomerIdByCodeInList(
+      List<Map<String, dynamic>> list,
+      String code,
+    ) {
+      final c = code.trim().toLowerCase();
+      if (c.isEmpty) return null;
+      for (final cu in list) {
+        if ((cu['code'] ?? '').toString().trim().toLowerCase() == c ||
+            (cu['name'] ?? '').toString().trim().toLowerCase() == c) {
+          final rawId = cu['id'];
+          return rawId is int ? rawId : int.tryParse(rawId.toString());
+        }
+      }
+      return null;
+    }
+
+    _isOpeningEditOrderDialog = true;
+    late final List<Map<String, dynamic>> customers;
+    late final List<Map<String, dynamic>> pickupCatalog;
+    late final List<Map<String, dynamic>> deliveryCatalog;
+    late List<Map<String, dynamic>> custPickupCatalog;
+    late List<Map<String, dynamic>> custDeliveryCatalog;
+    late int? selectedCustomerId;
+    try {
+      final loaded = await runWithLoadingDialog(
+        context,
+        () async {
+          final debugLoader =
+              DispatchSupervisorScreen.debugLoadOrderEditCatalogHandler;
+          final (
+            loadedCustomers,
+            loadedPickups,
+            loadedDeliveries,
+          ) = debugLoader != null
+              ? await debugLoader()
+              : await (() async {
+                  final (c, (p, d)) = await (
+                    _loadCustomersForOrder(),
+                    _loadLocationsForOrder(),
+                  ).wait;
+                  return (c, p, d);
+                })();
+          final matchedCustomerId = findCustomerIdByCodeInList(
+            loadedCustomers,
+            initialCustomerCode,
+          );
+          List<Map<String, dynamic>> initPickups = loadedPickups;
+          List<Map<String, dynamic>> initDeliveries = loadedDeliveries;
+          if (matchedCustomerId != null) {
+            final (p, d) = await _loadLocationsForCustomer(initialCustomerCode);
+            initPickups = p;
+            initDeliveries = d;
+          }
+          return (
+            loadedCustomers,
+            loadedPickups,
+            loadedDeliveries,
+            initPickups,
+            initDeliveries,
+            matchedCustomerId,
+          );
+        },
+        message: 'Đang tải thông tin đơn hàng...',
+        subMessage: 'Vui lòng chờ trong giây lát',
+      );
+      if (!mounted) {
+        _isOpeningEditOrderDialog = false;
+        return;
+      }
+      (
+        customers,
+        pickupCatalog,
+        deliveryCatalog,
+        custPickupCatalog,
+        custDeliveryCatalog,
+        selectedCustomerId,
+      ) = loaded;
+    } catch (e) {
+      _isOpeningEditOrderDialog = false;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.red.shade700,
+            content: Text('Không thể tải dữ liệu chỉnh sửa đơn hàng: $e'),
+          ),
+        );
+      }
+      return;
+    }
     final o = orderData is Map ? orderData : <String, dynamic>{};
     final customerCodeCtrl = TextEditingController(
       text: (o['customer_code'] ?? '').toString(),
@@ -17527,6 +17890,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     );
     final carrierNameCtrl = TextEditingController(
       text: (o['carrier_name'] ?? '').toString(),
+    );
+    final noteCtrl = TextEditingController(
+      text: (o['note'] ?? '').toString(),
     );
     final orderId = o['id'] as int;
     final orderCodeCtrl = TextEditingController(
@@ -17595,44 +17961,26 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       ...transportLabels,
     };
 
-    int? findEditCustomerIdByCode(String code) {
-      final c = code.trim().toLowerCase();
-      if (c.isEmpty) return null;
-      for (final cu in customers) {
-        if ((cu['code'] ?? '').toString().trim().toLowerCase() == c ||
-            (cu['name'] ?? '').toString().trim().toLowerCase() == c) {
-          final rawId = cu['id'];
-          return rawId is int ? rawId : int.tryParse(rawId.toString());
-        }
-      }
-      return null;
-    }
+    int? findEditCustomerIdByCode(String code) =>
+        findCustomerIdByCodeInList(customers, code);
 
-    // Điểm nhận / giao đề xuất theo khách hàng đang chọn (mặc định: toàn danh mục).
-    // Nếu đơn đang sửa có Mã khách hàng nằm trong danh mục Khách hàng, tải sẵn danh sách điểm của khách hàng đó.
-    final initialCustomerCode = (o['customer_code'] ?? '').toString().trim();
-    int? selectedCustomerId = findEditCustomerIdByCode(initialCustomerCode);
-    List<Map<String, dynamic>> custPickupCatalog = pickupCatalog;
-    List<Map<String, dynamic>> custDeliveryCatalog = deliveryCatalog;
-    if (selectedCustomerId != null) {
-      final (initP, initD) = await _loadLocationsForCustomer(initialCustomerCode);
-      if (!mounted) return;
-      custPickupCatalog = initP;
-      custDeliveryCatalog = initD;
-    }
+    final isWaitingOrder =
+        _normalizeOrderStatus((o['status'] ?? '').toString()) == 'waiting';
     String lastSuggestedCustomerCode = initialCustomerCode;
     bool isLoadingCustomerPoints = false;
+    String? formErrorMessage;
     Timer? _custPointsDebounce;
     // Co chan moi setState khi dialog dang dong - nguyen nhan chinh la cac
     // callback async/timer van goi setDialogState sau khi dialog da dong.
     bool dialogClosed = false;
 
-    showDialog(
-      barrierDismissible: false,
-      // Chan dong dialog khi bam ra ngoai: dialog chi dong qua nut
-      // Huy/Luu (noi co dat co dialogClosed) - tranh timer bắn vào dialog đóng.
-      context: context,
-      builder: (dialogCtx) => StatefulBuilder(
+    try {
+      await showDialog(
+        barrierDismissible: false,
+        // Chan dong dialog khi bam ra ngoai: dialog chi dong qua nut
+        // Huy/Luu (noi co dat co dialogClosed) - tranh timer bắn vào dialog đóng.
+        context: context,
+        builder: (dialogCtx) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
           title: Row(
@@ -17816,8 +18164,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     ],
                   ),
                   const SizedBox(height: 16),
-                  // Trọng lượng hàng hóa
-                  _buildFormLabel("Khối lượng hàng hóa (Tấn) *"),
+                  _buildFormLabel(
+                    isWaitingOrder
+                        ? "Khối lượng hàng hóa (Tấn)"
+                        : "Khối lượng hàng hóa (Tấn) *",
+                  ),
                   TextField(
                     controller: cargoWeightCtrl,
                     keyboardType: const TextInputType.numberWithOptions(
@@ -17988,6 +18339,63 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                       );
                     },
                   ),
+                  const SizedBox(height: 16),
+                  _buildFormLabel("Ghi chú"),
+                  TextField(
+                    key: const ValueKey('order_edit_note_field'),
+                    controller: noteCtrl,
+                    minLines: 2,
+                    maxLines: 4,
+                    onChanged: (_) {
+                      if (!dialogClosed && formErrorMessage != null) {
+                        setDialogState(() => formErrorMessage = null);
+                      }
+                    },
+                    decoration: const InputDecoration(
+                      hintText: "Nhập ghi chú cho đơn hàng...",
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                    ),
+                  ),
+                  if (formErrorMessage != null &&
+                      formErrorMessage!.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      key: const ValueKey('order_edit_error_banner'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.red.shade200),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.error_outline,
+                            size: 16,
+                            color: Colors.red.shade700,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              formErrorMessage!,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.red.shade800,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -18015,28 +18423,38 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                 final factory = factoryCodeCtrl.text.trim();
                 final pickup = pickupAddrCtrl.text.trim();
                 final delivery = deliveryAddrCtrl.text.trim();
-                final weight = double.tryParse(
-                  cargoWeightCtrl.text.trim().replaceAll(',', '.'),
-                );
+                final rawWeight = cargoWeightCtrl.text.trim();
+                final weight = rawWeight.isEmpty
+                    ? null
+                    : double.tryParse(rawWeight.replaceAll(',', '.'));
 
-                if (weight == null || weight <= 0) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text("Khối lượng hàng hóa phải là số lớn hơn 0"),
-                    ),
-                  );
+                if ((rawWeight.isNotEmpty || !isWaitingOrder) &&
+                    (weight == null || weight <= 0)) {
+                  if (!dialogClosed && dialogCtx.mounted) {
+                    setDialogState(
+                      () => formErrorMessage =
+                          "Khối lượng hàng hóa phải là số lớn hơn 0",
+                    );
+                  }
                   return;
                 }
                 if (code.isEmpty ||
                     factory.isEmpty ||
                     pickup.isEmpty ||
                     delivery.isEmpty) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text("Vui lòng điền đầy đủ thông tin bắt buộc"),
-                    ),
-                  );
+                  if (!dialogClosed && dialogCtx.mounted) {
+                    setDialogState(
+                      () => formErrorMessage =
+                          "Vui lòng điền đầy đủ thông tin bắt buộc",
+                    );
+                  }
                   return;
+                }
+
+                if (!dialogClosed &&
+                    dialogCtx.mounted &&
+                    formErrorMessage != null) {
+                  setDialogState(() => formErrorMessage = null);
                 }
 
                 final pickupPt = _resolvePointCoords(
@@ -18049,15 +18467,6 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   deliveryCatalog,
                   deliveryOrig,
                 );
-
-                // Go focus de overlay goi y Autocomplete duoc go dung thu tu
-                // truoc khi dong dialog (tranh loi assertion _dependents.isEmpty).
-                FocusManager.instance.primaryFocus?.unfocus();
-                await WidgetsBinding.instance.endOfFrame;
-                dialogClosed = true;
-                if (!dialogCtx.mounted) return;
-                Navigator.of(dialogCtx).pop();
-                setState(() => _isLoading = true);
 
                 final payload = <String, dynamic>{
                   "order_code": code,
@@ -18079,34 +18488,116 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                   "delivery_lng": deliveryPt.lng,
                   "delivery_radius_m": deliveryPt.radius,
                   "assigned_vehicle_plate": vehicleCtrl.text.trim(),
-                  "cargo_weight_tons": weight,
+                  if (weight != null) "cargo_weight_tons": weight,
+                  "note": noteCtrl.text.trim(),
                 };
 
-                final res = await AdminService.updateOrder(orderId, payload);
-                await _loadAllManagementData();
-
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    backgroundColor: res['success'] == true
-                        ? Colors.green
-                        : Colors.red,
-                    content: Text(
-                      res['success'] == true
-                          ? "Cập nhật đơn hàng thành công!"
-                          : "Lỗi: ${res['message']}",
-                    ),
-                  ),
+                final updateFn =
+                    DispatchSupervisorScreen.debugUpdateOrderHandler ??
+                    AdminService.updateOrder;
+                final res = await runWithLoadingDialog(
+                  dialogCtx,
+                  () => updateFn(orderId, payload),
+                  message: 'Đang lưu thay đổi đơn hàng...',
                 );
+
+                if (res['success'] == true) {
+                  // Go focus de overlay goi y Autocomplete duoc go dung thu tu
+                  // truoc khi dong dialog (tranh loi assertion _dependents.isEmpty).
+                  FocusManager.instance.primaryFocus?.unfocus();
+                  await WidgetsBinding.instance.endOfFrame;
+                  dialogClosed = true;
+                  if (dialogCtx.mounted) {
+                    Navigator.of(dialogCtx).pop();
+                  }
+                  if (mounted) {
+                    setState(() {
+                      final idx = _orders.indexWhere(
+                        (item) => item is Map && item['id'] == orderId,
+                      );
+                      if (idx >= 0 && _orders[idx] is Map) {
+                        final existingRow = Map<String, dynamic>.from(
+                          _orders[idx] as Map,
+                        );
+                        final updatedMap = res['data'] is Map
+                            ? Map<String, dynamic>.from(res['data'] as Map)
+                            : Map<String, dynamic>.from(payload);
+
+                        final mergedRow = <String, dynamic>{
+                          ...existingRow,
+                          ...updatedMap,
+                        };
+
+                        final newProductId = mergedRow['product_id'];
+                        if (newProductId != null) {
+                          for (final p in editProducts) {
+                            if (p['id'] == newProductId) {
+                              final pn = (p['name'] ?? '').toString().trim();
+                              if (pn.isNotEmpty) {
+                                mergedRow['product_name'] = pn;
+                              }
+                              break;
+                            }
+                          }
+                        }
+
+                        final oldPlate = (existingRow['assigned_vehicle_plate'] ?? '')
+                            .toString()
+                            .trim();
+                        final newPlate = (mergedRow['assigned_vehicle_plate'] ?? '')
+                            .toString()
+                            .trim();
+                        if (newPlate != oldPlate) {
+                          final newDriverId = mergedRow['assigned_driver_id'];
+                          if (newDriverId == null) {
+                            mergedRow['driver_name'] = '';
+                          } else {
+                            String? foundDriver;
+                            for (final d in [..._drivers, ..._users]) {
+                              if (d is Map && d['id'] == newDriverId) {
+                                final fn = (d['full_name'] ?? d['username'] ?? '')
+                                    .toString()
+                                    .trim();
+                                if (fn.isNotEmpty) {
+                                  foundDriver = fn;
+                                  break;
+                                }
+                              }
+                            }
+                            if (foundDriver != null) {
+                              mergedRow['driver_name'] = foundDriver;
+                            }
+                          }
+                        }
+
+                        _orders[idx] = mergedRow;
+                      }
+                    });
+                  }
+                  if (!mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      backgroundColor: Colors.green,
+                      content: Text("Cập nhật đơn hàng thành công!"),
+                    ),
+                  );
+                } else if (!dialogClosed && dialogCtx.mounted) {
+                  setDialogState(
+                    () => formErrorMessage =
+                        (res['message'] ?? "Lỗi cập nhật đơn hàng").toString(),
+                  );
+                }
               },
               child: const Text("Lưu thay đổi"),
             ),
           ],
         ),
       ),
-    ).then((_) {
+      );
+    } finally {
       _custPointsDebounce?.cancel();
-    });
+      _isOpeningEditOrderDialog = false;
+    }
   }
 
   String _normalizeOrderStatus(String raw) {
@@ -18432,7 +18923,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       }
     });
 
-    final res = await AdminService.updateOrder(orderId, {'status': newStatus});
+    final res = await runWithLoadingDialog(
+      context,
+      () => AdminService.updateOrder(orderId, {'status': newStatus}),
+      message: 'Đang cập nhật trạng thái đơn $orderCode...',
+    );
     if (!mounted) return;
     if (res['success'] == true) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -19327,6 +19822,18 @@ final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
 
   // DIALOG: XÁC NHẬN XÓA ĐƠN HÀNG
   void _confirmDeleteOrder(dynamic orderData) {
+    final appState = Provider.of<AppState>(context, listen: false);
+    if (!DispatchSupervisorScreen.canDeleteOrders(appState)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: Colors.red,
+          content: Text(
+            "Chỉ Quản trị viên (admin) và Quản lý mới có quyền xóa đơn hàng.",
+          ),
+        ),
+      );
+      return;
+    }
     final o = orderData is Map ? orderData : <String, dynamic>{};
     if (_normalizeOrderStatus((o['status'] ?? '').toString()) == 'completed') {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -19344,6 +19851,7 @@ final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
 
     showDialog(
       context: context,
+      barrierDismissible: false,
       builder: (dialogCtx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
         title: const Row(
@@ -19376,9 +19884,17 @@ final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
             ),
             onPressed: () async {
               Navigator.of(dialogCtx).pop();
-              setState(() => _isLoading = true);
 
-              final res = await AdminService.deleteOrder(orderId);
+              final handler = DispatchSupervisorScreen.debugDeleteOrderHandler;
+              final res = await runWithLoadingDialog(
+                context,
+                () => handler != null
+                    ? handler(orderId)
+                    : AdminService.deleteOrder(orderId),
+                message: 'Đang xóa đơn hàng...',
+              );
+              if (!mounted) return;
+              setState(() => _isLoading = true);
               await _loadAllManagementData();
 
               if (!mounted) return;
@@ -19720,19 +20236,24 @@ final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
                   return;
                 }
 
-                Navigator.of(dialogCtx).pop();
-                setState(() => _isLoading = true);
+                final res = await runWithLoadingDialog(
+                  dialogCtx,
+                  () => AdminService.createRole({
+                    "code": code,
+                    "name": name,
+                    "description": descCtrl.text.trim().isNotEmpty
+                        ? descCtrl.text.trim()
+                        : null,
+                    "permission_codes": selectedPerms.toList(),
+                  }),
+                  message: 'Đang tạo vai trò mới...',
+                );
 
-                final res = await AdminService.createRole({
-                  "code": code,
-                  "name": name,
-                  "description": descCtrl.text.trim().isNotEmpty
-                      ? descCtrl.text.trim()
-                      : null,
-                  "permission_codes": selectedPerms.toList(),
-                });
-
-                await _loadAllManagementData();
+                if (res['success'] == true) {
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                  if (mounted) setState(() => _isLoading = true);
+                  await _loadAllManagementData();
+                }
 
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -20062,18 +20583,23 @@ final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
                   return;
                 }
 
-                Navigator.of(dialogCtx).pop();
-                setState(() => _isLoading = true);
+                final res = await runWithLoadingDialog(
+                  dialogCtx,
+                  () => AdminService.updateRole(role['id'], {
+                    "name": name,
+                    "description": descCtrl.text.trim().isNotEmpty
+                        ? descCtrl.text.trim()
+                        : null,
+                    "permission_codes": selectedPerms.toList(),
+                  }),
+                  message: 'Đang lưu thay đổi vai trò...',
+                );
 
-                final res = await AdminService.updateRole(role['id'], {
-                  "name": name,
-                  "description": descCtrl.text.trim().isNotEmpty
-                      ? descCtrl.text.trim()
-                      : null,
-                  "permission_codes": selectedPerms.toList(),
-                });
-
-                await _loadAllManagementData();
+                if (res['success'] == true) {
+                  if (dialogCtx.mounted) Navigator.of(dialogCtx).pop();
+                  if (mounted) setState(() => _isLoading = true);
+                  await _loadAllManagementData();
+                }
 
                 if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -20129,9 +20655,14 @@ final bool hasExtraIncident = hasBreakdown || repairUrl.isNotEmpty;
             ),
             onPressed: () async {
               Navigator.of(dialogCtx).pop();
-              setState(() => _isLoading = true);
 
-              final res = await AdminService.deleteRole(role['id']);
+              final res = await runWithLoadingDialog(
+                context,
+                () => AdminService.deleteRole(role['id']),
+                message: 'Đang xóa vai trò...',
+              );
+              if (!mounted) return;
+              setState(() => _isLoading = true);
               await _loadAllManagementData();
 
               if (!mounted) return;

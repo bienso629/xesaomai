@@ -2610,8 +2610,12 @@ class _LocationsScreenState extends State<LocationsScreen> {
         ],
       ),
     );
-    if (ok != true) return;
-    final res = await AdminService.deleteLocation(int.parse('${l['id']}'));
+    if (ok != true || !mounted) return;
+    final res = await runWithLoadingDialog(
+      context,
+      () => AdminService.deleteLocation(int.parse('${l['id']}')),
+      message: 'Đang xóa điểm nhận / giao...',
+    );
     if (!mounted) return;
     if (res['ok'] == true) {
       _toast("Đã xóa điểm");

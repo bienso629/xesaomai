@@ -61,6 +61,10 @@ from zalo_order_requests_module import (
 from driver_photos_export_module import (
     register_driver_photos_export_routes,
 )
+from carriers_module import (
+    ensure_carriers_tables,
+    register_carriers_routes,
+)
 from slip_reconciliation_module import (
     apply_slip_ocr_to_order,
     normalize_tonnage_to_tons,
@@ -429,6 +433,7 @@ class OrderUpdate(BaseModel):
     assigned_vehicle_plate: Optional[str] = None
     assigned_driver_id: Optional[int] = None
     cargo_weight_tons: Optional[float] = None
+    note: Optional[str] = None
     status: Optional[str] = None
 
 class InspectionSubmit(BaseModel):
@@ -786,6 +791,8 @@ ORDER_ATTACHMENT_DDL = [
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_radius_m INTEGER",
     # Đơn vị vận chuyển do điều phối nhập tay khi chọn Xe thuê ngoài (RENTAL)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS carrier_name VARCHAR(255)",
+    # Ghi chú chung cho đơn hàng (Điều phối / Quản lý nhập khi sửa đơn)
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS note TEXT",
     # B1. Vào nhà máy (Đồng hồ taplo)
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS pump_slip_before_photo_url TEXT",
     "ALTER TABLE orders ADD COLUMN IF NOT EXISTS pump_slip_before_time TIMESTAMP WITH TIME ZONE",
@@ -1307,6 +1314,7 @@ def _startup_ensure_customers():
     ensure_odo_history_tables(get_db)
     ensure_data_export_tables(get_db)
     ensure_zalo_order_requests_tables(get_db)
+    ensure_carriers_tables(get_db)
 
 # ----------------- REALTIME WEBSOCKET & DEVICE TOKEN (PUSH NOTIFICATION) -----------------
 
@@ -4449,6 +4457,7 @@ def _save_zalo_group_message(
     quote_msg_id: Optional[str] = None,
     sent_at: Optional[datetime] = None,
     raw_payload: Optional[dict] = None,
+    allow_auto_order: bool = False,
 ) -> Optional[int]:
     """Lưu tin nhắn nhóm Zalo OA vào CSDL, tự động chống trùng theo (group_id, zalo_msg_id)."""
     gid = (group_id or "").strip()[:64]
@@ -4549,10 +4558,13 @@ def _save_zalo_group_message(
         cur.close()
         conn.close()
 
+    today_vn = datetime.now(VN_TIMEZONE).date()
     if (
-        saved_id
+        allow_auto_order
+        and saved_id
         and (direction or "incoming").strip().lower() == "incoming"
         and (text_content or "").strip()
+        and sent_dt.date() == today_vn
     ):
         try:
             def _notify_auto_orders(created_list):
@@ -4571,6 +4583,7 @@ def _save_zalo_group_message(
                 saved_id,
                 auto_create_orders=True,
                 on_orders_created=_notify_auto_orders,
+                today_vn=today_vn,
             )
         except Exception as e:
             print(f"[zalo_oa_monitor] Bóc tách yêu cầu đặt hàng bỏ qua (#{saved_id}): {e}")
@@ -4722,6 +4735,7 @@ def zalo_oa_webhook(payload: dict = Body(default={})):
         quote_msg_id=extracted.get("quote_msg_id"),
         sent_at=extracted.get("sent_at"),
         raw_payload=extracted.get("raw_payload"),
+        allow_auto_order=True,
     )
     slip_verify_dispatched = False
     if (
@@ -5311,6 +5325,7 @@ def _zalo_sync_single_group_history_with_token(
             quote_msg_id=msg.get("quote_msg_id"),
             sent_at=msg.get("sent_at"),
             raw_payload=msg.get("raw_payload"),
+            allow_auto_order=False,
         )
         if saved_id is not None:
             saved += 1
@@ -5689,6 +5704,30 @@ def _parse_slip_date_ymd(raw_date: Optional[str]) -> Optional[date]:
     return None
 
 
+def _lookup_carrier_names_for_zalo_group(cur, group_id: str) -> list:
+    """Trả về danh sách tên Đơn vị vận chuyển đang hoạt động được gắn với nhóm Zalo OA này."""
+    gid = (group_id or "").strip()
+    if not gid:
+        return []
+    try:
+        cur.execute(
+            """SELECT c.name
+               FROM carrier_zalo_groups cz
+               JOIN carriers c ON c.id = cz.carrier_id
+               WHERE cz.group_id = %s
+                 AND c.is_active = TRUE
+               ORDER BY c.name ASC""",
+            (gid,),
+        )
+        return [
+            str(r["name"]).strip()
+            for r in cur.fetchall()
+            if str(r.get("name") or "").strip()
+        ]
+    except Exception:
+        return []
+
+
 def _find_matching_order_for_zalo_slip(
     cur,
     *,
@@ -5696,11 +5735,17 @@ def _find_matching_order_for_zalo_slip(
     extracted: dict,
     text_content: str = "",
     msg_sent_at: Optional[datetime] = None,
+    carrier_names: Optional[list] = None,
 ) -> dict:
-    """Đối chiếu phiếu cân / phiếu giao với đơn hàng trong CSDL (ưu tiên mã đơn + đối chiếu chéo biển số)."""
+    """Đối chiếu phiếu cân / phiếu giao với đơn hàng trong CSDL (ưu tiên mã đơn + đối chiếu chéo biển số / nhà xe)."""
     ocr_plate = str(extracted.get("plate_number") or "").strip()
     ocr_trailer = str(extracted.get("trailer_number") or "").strip()
     candidates = _extract_order_code_candidates(extracted, text_content)
+    carrier_norms = {
+        str(name or "").strip().lower()
+        for name in (carrier_names or [])
+        if str(name or "").strip()
+    }
 
     # Ưu tiên 1: Khớp theo mã đơn hàng (order_code) + đối chiếu chéo biển số xe
     for cand in candidates:
@@ -5736,13 +5781,25 @@ def _find_matching_order_for_zalo_slip(
         rows = [dict(r) for r in cur.fetchall()]
         if not rows:
             continue
-        # Nếu có nhiều dòng cùng mã chuẩn hóa, ưu tiên khớp chính xác hoặc khớp biển số
+        # Nếu có nhiều dòng cùng mã chuẩn hóa, ưu tiên khớp biển số rồi tới khớp đơn vị vận chuyển
         chosen = rows[0]
-        if len(rows) > 1 and (ocr_plate or ocr_trailer):
-            for r in rows:
-                if r.get("assigned_vehicle_plate") and _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate")):
-                    chosen = r
-                    break
+        if len(rows) > 1:
+            if ocr_plate or ocr_trailer:
+                for r in rows:
+                    if r.get("assigned_vehicle_plate") and _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate")):
+                        chosen = r
+                        break
+            if carrier_norms and not (
+                str(chosen.get("transport_type") or "").strip().upper() == "RENTAL"
+                and str(chosen.get("carrier_name") or "").strip().lower() in carrier_norms
+            ):
+                for r in rows:
+                    if (
+                        str(r.get("transport_type") or "").strip().upper() == "RENTAL"
+                        and str(r.get("carrier_name") or "").strip().lower() in carrier_norms
+                    ):
+                        chosen = r
+                        break
 
         ord_plate = str(chosen.get("assigned_vehicle_plate") or "").strip()
         if ord_plate and (ocr_plate or ocr_trailer):
@@ -5804,6 +5861,22 @@ def _find_matching_order_for_zalo_slip(
             r for r in by_id.values()
             if _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate"))
         ]
+
+        if plate_matches and carrier_norms:
+            carrier_matches = [
+                r for r in plate_matches
+                if str(r.get("transport_type") or "").strip().upper() == "RENTAL"
+                and str(r.get("carrier_name") or "").strip().lower() in carrier_norms
+            ]
+            if len(carrier_matches) == 1:
+                return {
+                    "status": "matched",
+                    "order": carrier_matches[0],
+                    "match_method": "plate_and_carrier",
+                    "reason": "",
+                }
+            if carrier_matches:
+                plate_matches = carrier_matches
 
         test_gids = {
             g
@@ -5981,9 +6054,19 @@ def _verify_and_complete_order_from_zalo_message(
 
     img_url = img_urls[0]
     try:
-        dl = requests.get(img_url, timeout=20)
-        if dl.status_code != 200 or not dl.content or len(dl.content) < 1024:
-            raise RuntimeError(f"Không tải được ảnh từ Zalo (HTTP {dl.status_code}, {len(dl.content or b'')} bytes).")
+        dl = None
+        for attempt in range(3):
+            dl = requests.get(img_url, timeout=20)
+            if dl.status_code == 200 and dl.content and len(dl.content) >= 1024:
+                break
+            if (dl.status_code == 202 or (dl.status_code == 200 and len(dl.content or b"") == 0)) and attempt < 2:
+                time.sleep(2 + attempt)
+                continue
+            break
+        if dl is None or dl.status_code != 200 or not dl.content or len(dl.content) < 1024:
+            status_code = dl.status_code if dl is not None else 0
+            byte_len = len(dl.content or b"") if dl is not None else 0
+            raise RuntimeError(f"Không tải được ảnh từ Zalo (HTTP {status_code}, {byte_len} bytes).")
         if len(dl.content) > 15 * 1024 * 1024:
             raise RuntimeError("Ảnh phiếu vượt quá giới hạn 15 MB.")
         image_bytes = dl.content
@@ -6082,13 +6165,17 @@ def _verify_and_complete_order_from_zalo_message(
     c2 = get_db()
     cur2 = c2.cursor()
     emitted_order_event = None
+    carrier_names = []
+    forward_result = None
     try:
+        carrier_names = _lookup_carrier_names_for_zalo_group(cur2, gid)
         match_res = _find_matching_order_for_zalo_slip(
             cur2,
             group_id=gid,
             extracted=extracted,
             text_content=text_content,
             msg_sent_at=msg_sent_at,
+            carrier_names=carrier_names,
         )
         m_status = match_res["status"]
         matched_ord = match_res.get("order")
@@ -6223,6 +6310,48 @@ def _verify_and_complete_order_from_zalo_message(
                 },
             )
             c2.commit()
+            forward_result = _maybe_forward_carrier_delivery_slip_to_customer(
+                order_id=ord_id,
+                source_group_id=gid,
+                source_group_name=gname,
+                carrier_names=carrier_names,
+                doc_kind=doc_kind,
+                saved_photo_url=saved_photo_url,
+                ocr_extracted=extracted,
+                sender_name=sender_name,
+                actor=actor,
+                force=force,
+            )
+            if forward_result.get("status") in ("queued", "skipped_no_group"):
+                fwd_note = forward_result.get("summary") or ""
+                if fwd_note:
+                    summary_txt = f"{summary_txt} {fwd_note}"
+                c3 = get_db()
+                cur3 = c3.cursor()
+                try:
+                    _persist_zalo_message_slip_check(
+                        cur3,
+                        message_id=message_id,
+                        check_status="already_completed",
+                        order_id=ord_id,
+                        order_code=ord_code,
+                        summary=summary_txt,
+                        detail_json={
+                            "image_url": img_url,
+                            "saved_photo_url": saved_photo_url,
+                            "doc_kind": doc_kind,
+                            "match_method": match_res.get("match_method"),
+                            "carrier_names": carrier_names,
+                            "reconciled_fields": reconcile_res.get("updated_fields") or [],
+                            "reconcile_warnings": reconcile_res.get("warnings") or [],
+                            "customer_forward": forward_result,
+                            "extracted": extracted,
+                        },
+                    )
+                    c3.commit()
+                finally:
+                    cur3.close()
+                    c3.close()
             if reconcile_res.get("updated_fields"):
                 try:
                     _emit_event(
@@ -6250,6 +6379,7 @@ def _verify_and_complete_order_from_zalo_message(
                 "summary": summary_txt,
                 "reconciled_fields": reconcile_res.get("updated_fields") or [],
                 "reconcile_warnings": reconcile_res.get("warnings") or [],
+                "customer_forward": forward_result,
                 "extracted": extracted,
             }
 
@@ -6349,6 +6479,51 @@ def _verify_and_complete_order_from_zalo_message(
             f"({emitted_order_event['order_code']}) từ tin nhắn #{message_id} nhóm {gid}"
         )
 
+    forward_result = _maybe_forward_carrier_delivery_slip_to_customer(
+        order_id=ord_id,
+        source_group_id=gid,
+        source_group_name=gname,
+        carrier_names=carrier_names,
+        doc_kind=doc_kind,
+        saved_photo_url=saved_photo_url,
+        ocr_extracted=extracted,
+        sender_name=sender_name,
+        actor=actor,
+        force=force,
+    )
+    if forward_result.get("status") in ("queued", "skipped_no_group"):
+        fwd_note = forward_result.get("summary") or ""
+        if fwd_note:
+            summary_txt = f"{summary_txt} {fwd_note}"
+        c3 = get_db()
+        cur3 = c3.cursor()
+        try:
+            _persist_zalo_message_slip_check(
+                cur3,
+                message_id=message_id,
+                check_status="completed_order",
+                order_id=ord_id,
+                order_code=ord_code,
+                summary=summary_txt,
+                detail_json={
+                    "image_url": img_url,
+                    "saved_photo_url": saved_photo_url,
+                    "doc_kind": doc_kind,
+                    "match_method": match_res.get("match_method"),
+                    "carrier_names": carrier_names,
+                    "previous_status": ord_status_cur,
+                    "new_status": "completed",
+                    "reconciled_fields": reconcile_res.get("updated_fields") or [],
+                    "reconcile_warnings": reconcile_res.get("warnings") or [],
+                    "customer_forward": forward_result,
+                    "extracted": extracted,
+                },
+            )
+            c3.commit()
+        finally:
+            cur3.close()
+            c3.close()
+
     return {
         "success": True,
         "message_id": message_id,
@@ -6357,7 +6532,141 @@ def _verify_and_complete_order_from_zalo_message(
         "order_code": ord_code,
         "order_status": "completed",
         "summary": summary_txt,
+        "customer_forward": forward_result,
         "extracted": extracted,
+    }
+
+
+def _maybe_forward_carrier_delivery_slip_to_customer(
+    *,
+    order_id: int,
+    source_group_id: str,
+    source_group_name: str,
+    carrier_names: list,
+    doc_kind: Optional[str],
+    saved_photo_url: str,
+    ocr_extracted: dict,
+    sender_name: str,
+    actor: str,
+    force: bool = False,
+) -> dict:
+    """Chuyển tiếp ảnh Phiếu giao (Bước 4) từ nhóm Zalo OA Đơn vị vận chuyển sang nhóm khách hàng của đơn."""
+    if not carrier_names:
+        return {"status": "not_carrier_group"}
+    if doc_kind != "delivery_slip":
+        return {"status": "not_delivery_slip"}
+
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT o.*, p.name AS product_name, u.full_name AS driver_name
+               FROM orders o
+               LEFT JOIN products p ON o.product_id = p.id
+               LEFT JOIN users u ON o.assigned_driver_id = u.id
+               WHERE o.id = %s
+               LIMIT 1""",
+            (order_id,),
+        )
+        ord_row = cur.fetchone()
+        if not ord_row:
+            return {"status": "order_not_found"}
+        ord_dict = dict(ord_row)
+
+        already_status = str(ord_dict.get("delivery_slip_zalo_status") or "").strip().lower()
+        if not force and already_status == "sent":
+            return {
+                "status": "already_sent",
+                "summary": "Phiếu giao B4 đã được gửi lên nhóm Zalo OA khách hàng trước đó.",
+            }
+
+        zalo_info = _resolve_order_zalo_group(cur, ord_dict)
+        dest_group_id = (zalo_info.get("group_id") or "").strip()
+        dest_group_name = (zalo_info.get("group_name") or dest_group_id).strip()
+        if not dest_group_id:
+            _update_order_zalo_push_result(
+                order_id,
+                "delivery_slip",
+                "skipped_no_group",
+                error_msg="Khách hàng của đơn chưa gắn Group ID Zalo OA để chuyển tiếp phiếu giao từ nhóm đơn vị vận chuyển.",
+            )
+            return {
+                "status": "skipped_no_group",
+                "summary": "Khách hàng của đơn chưa gắn nhóm Zalo OA nên chưa thể chuyển tiếp phiếu giao B4.",
+            }
+        if dest_group_id == (source_group_id or "").strip():
+            return {
+                "status": "skipped_same_group",
+                "group_id": dest_group_id,
+                "group_name": dest_group_name,
+            }
+
+        effective_photo_path = (ord_dict.get("delivery_slip_photo_url") or saved_photo_url or "").strip()
+        if not effective_photo_path:
+            return {"status": "missing_photo"}
+
+        carrier_label = ", ".join(carrier_names)
+        driver_disp = (ord_dict.get("driver_name") or "").strip() or (
+            f"{sender_name} (Xe thuê ngoài - {carrier_label})" if sender_name else f"Xe thuê ngoài ({carrier_label})"
+        )
+        note_parts = [
+            f"Tiếp nhận từ nhóm Zalo OA đơn vị vận chuyển \"{source_group_name}\" ({carrier_label})"
+        ]
+        msg_text = _format_order_step_zalo_message(
+            ord_dict,
+            "delivery_slip",
+            driver_disp,
+            customer_name=zalo_info.get("customer_name") or "",
+            product_name=ord_dict.get("product_name") or "",
+            note="; ".join(note_parts),
+            event_time=ord_dict.get("delivery_slip_time"),
+        )
+        public_img = _build_public_upload_url(effective_photo_path)
+        ord_plate = (ord_dict.get("assigned_vehicle_plate") or "").strip()
+        ord_code = (ord_dict.get("order_code") or f"#{order_id}").strip()
+
+        try:
+            log_driver_activity(
+                cur,
+                user_id=None,
+                username="zalo_oa_auto",
+                full_name=actor,
+                role_code="system",
+                action="ORDER_ZALO_CARRIER_SLIP_FORWARD",
+                action_detail=(
+                    f"Chuyển tiếp phiếu giao B4 đơn {ord_code} từ nhóm đơn vị vận chuyển "
+                    f"\"{source_group_name}\" sang nhóm khách hàng \"{dest_group_name}\" ({dest_group_id})."
+                ),
+                plate=ord_plate,
+            )
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        cur.close()
+        conn.close()
+
+    _dispatch_order_step_zalo_background(
+        order_id=order_id,
+        ptype="delivery_slip",
+        group_id=dest_group_id,
+        group_name=dest_group_name,
+        message_text=msg_text,
+        image_url=public_img,
+        photo_path=effective_photo_path,
+        plate_number=ord_plate,
+        order_code=ord_code,
+        actor=actor,
+        existing_ocr_json=ocr_extracted if isinstance(ocr_extracted, dict) else None,
+    )
+    return {
+        "status": "queued",
+        "group_id": dest_group_id,
+        "group_name": dest_group_name,
+        "summary": f"Đã chuyển tiếp phiếu giao B4 sang nhóm khách hàng \"{dest_group_name}\".",
     }
 
 
@@ -6736,7 +7045,7 @@ def zalo_oa_chat_groups_refresh(current_user: dict = Depends(require_dispatch_st
                     (g["group_id"], g["name"], g["name"]),
                 )
 
-        # Đồng bộ chuẩn danh sách nhóm Zalo OA: dọn các nhóm cũ không còn thuộc OA và không gắn khách hàng nào
+        # Đồng bộ chuẩn danh sách nhóm Zalo OA: dọn các nhóm cũ không còn thuộc OA và không gắn khách hàng / ĐVVC nào
         if live_ids:
             cur.execute(
                 """DELETE FROM zalo_oa_chat_groups
@@ -6744,6 +7053,10 @@ def zalo_oa_chat_groups_refresh(current_user: dict = Depends(require_dispatch_st
                      AND NOT EXISTS (
                          SELECT 1 FROM customers c
                          WHERE c.zalo_group_id = zalo_oa_chat_groups.group_id AND c.is_active = TRUE
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM carrier_zalo_groups cz
+                         WHERE cz.group_id = zalo_oa_chat_groups.group_id
                      )""",
                 (live_ids,),
             )
@@ -6753,7 +7066,11 @@ def zalo_oa_chat_groups_refresh(current_user: dict = Depends(require_dispatch_st
                    WHERE NOT EXISTS (
                        SELECT 1 FROM customers c
                        WHERE c.zalo_group_id = zalo_oa_chat_groups.group_id AND c.is_active = TRUE
-                   )"""
+                   )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM carrier_zalo_groups cz
+                         WHERE cz.group_id = zalo_oa_chat_groups.group_id
+                     )"""
             )
         cur.execute(
             """SELECT COUNT(*) AS cnt FROM customers
@@ -7625,6 +7942,7 @@ def _dispatch_order_step_zalo_background(
     plate_number: Optional[str] = None,
     order_code: Optional[str] = None,
     actor: Optional[str] = None,
+    existing_ocr_json: Optional[dict] = None,
 ) -> None:
     if not ZALO_OA_ORDER_PUSH_ENABLED or not _is_zalo_oa_enabled():
         _update_order_zalo_push_result(
@@ -7657,6 +7975,7 @@ def _dispatch_order_step_zalo_background(
                     plate_number=plate_number,
                     order_code=order_code,
                     actor=actor,
+                    existing_ocr_json=existing_ocr_json,
                 )
             target_image_url = image_url
             if ptype == "delivery_slip" and (photo_path or "").strip():
@@ -12464,6 +12783,13 @@ register_driver_photos_export_routes(
     upload_dir=UPLOAD_DIR,
 )
 
+register_carriers_routes(
+    app,
+    get_db=get_db,
+    require_dispatch_staff=require_dispatch_staff,
+    require_admin_or_manager=require_admin_or_manager,
+)
+
 @app.get("/api/v1/reports/summary")
 def get_reports_summary(current_user: dict = Depends(get_current_user)):
     sync_fleet_vehicles()
@@ -12621,16 +12947,18 @@ def create_order(o: OrderCreate, current_user: dict = Depends(get_current_user))
             c_zalo = _lookup_customer_zalo_info(cur, o.customer_code)
             if c_zalo.get("group_id"):
                 resolved_group_id = c_zalo["group_id"]
+        resolved_transport_type = (o.transport_type or "INTERNAL").strip().upper() or "INTERNAL"
+        initial_status = "completed" if resolved_transport_type == "CUSTOMER_SELF" else "assigned"
         cur.execute(
             """INSERT INTO orders (order_code, customer_code, factory_code, product_id, product_detail, transport_type, carrier_name, customer_group_id,
                                   pickup_address, pickup_lat, pickup_lng, delivery_address, delivery_lat, delivery_lng,
                                   pickup_radius_m, delivery_radius_m,
-                                  assigned_vehicle_plate, assigned_driver_id, cargo_weight_tons)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
-            (o.order_code, (o.customer_code or "").strip() or None, o.factory_code, o.product_id, (o.product_detail or "").strip() or None, o.transport_type, (o.carrier_name or "").strip() or None, resolved_group_id,
+                                  assigned_vehicle_plate, assigned_driver_id, cargo_weight_tons, status)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+            (o.order_code, (o.customer_code or "").strip() or None, o.factory_code, o.product_id, (o.product_detail or "").strip() or None, resolved_transport_type, (o.carrier_name or "").strip() or None, resolved_group_id,
              o.pickup_address, o.pickup_lat, o.pickup_lng, o.delivery_address, o.delivery_lat, o.delivery_lng,
              o.pickup_radius_m, o.delivery_radius_m,
-             o.assigned_vehicle_plate, o.assigned_driver_id, o.cargo_weight_tons)
+             o.assigned_vehicle_plate, o.assigned_driver_id, o.cargo_weight_tons, initial_status)
         )
         created = cur.fetchone()
         if o.zalo_order_request_id:
@@ -13348,6 +13676,9 @@ def update_order(order_id: int, o: OrderUpdate, current_user: dict = Depends(get
         if o.cargo_weight_tons is not None:
             fields.append("cargo_weight_tons = %s")
             values.append(o.cargo_weight_tons)
+        if "note" in sent:
+            fields.append("note = %s")
+            values.append((o.note or "").strip() or None)
         if norm_status is not None:
             if norm_status == "completed":
                 if not allowed:
@@ -13394,11 +13725,14 @@ def update_order(order_id: int, o: OrderUpdate, current_user: dict = Depends(get
 
 @app.delete("/api/v1/orders/{order_id}")
 def delete_order(order_id: int, current_user: dict = Depends(get_current_user)):
-    roles = current_user.get("roles", [])
-    username = current_user.get("username", "")
-    allowed = (username == "admin" or any(r in ["admin", "manager", "dispatcher"] for r in roles))
+    roles = [str(r).lower() for r in current_user.get("roles", [])]
+    username = (current_user.get("username") or "").strip().lower()
+    allowed = (username == "admin" or any(r in ("admin", "manager") for r in roles))
     if not allowed:
-        raise HTTPException(status_code=403, detail="Chỉ Quản lý và Điều phối viên mới có quyền xóa đơn hàng")
+        raise HTTPException(
+            status_code=403,
+            detail="Chỉ Quản trị viên (admin) và Quản lý (manager) mới có quyền xóa đơn hàng",
+        )
 
     conn = get_db()
     cur = conn.cursor()

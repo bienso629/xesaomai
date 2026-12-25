@@ -319,6 +319,13 @@ def compute_odo_chain_and_norms(
                 prev_odo = odo_val
             enriched_all.append(item)
 
+        next_odo: Optional[float] = None
+        for item in reversed(items):
+            odo_val = item["odo_km"]
+            item["next_odo_km"] = next_odo if odo_val is not None else None
+            if odo_val is not None:
+                next_odo = odo_val
+
     # Bộ lọc thời gian
     dt_from: Optional[datetime] = None
     dt_to: Optional[datetime] = None

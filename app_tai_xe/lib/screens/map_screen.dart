@@ -444,7 +444,7 @@ class _MapScreenState extends State<MapScreen> {
             : (widget.onToggleDesktopSidebar != null && widget.isDesktopSidebarCollapsed
                 ? IconButton(
                     icon: const Icon(Icons.menu),
-                    tooltip: "Mở rộng thanh điều hướng",
+                    tooltip: "Hiện thanh điều hướng",
                     onPressed: widget.onToggleDesktopSidebar,
                   )
                 : null),

@@ -9,6 +9,49 @@ import '../widgets/order_attachments_section.dart';
 class DriverOrdersScreen extends StatefulWidget {
   const DriverOrdersScreen({super.key});
 
+  /// Kiểm tra đơn đang ở trạng thái thực sự đang chạy (ưu tiên ghim lên đầu).
+  static bool isRunningOrderStatus(String raw) {
+    return const [
+      'in_progress',
+      'in_transit',
+      'arrived',
+      'pumping',
+      'pumped',
+    ].contains(raw.trim().toLowerCase());
+  }
+
+  /// Thứ tự ưu tiên sắp xếp đơn hàng trên app Tài xế:
+  /// 0: Đang chạy (ghim lên đầu)
+  /// 1: Đã phân công (chờ bắt đầu chạy)
+  /// 2: Chờ nhận / các trạng thái chờ khác
+  /// 3: Hoàn thành
+  /// 4: Đã hủy
+  static int orderSortPriority(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (isRunningOrderStatus(s)) return 0;
+    if (s == 'assigned') return 1;
+    if (s == 'completed' || s == 'delivered') return 3;
+    if (s == 'cancelled') return 4;
+    return 2;
+  }
+
+  /// So sánh hai đơn hàng: ưu tiên trạng thái trước, cùng nhóm thì đơn mới hơn (id lớn hơn) lên trên.
+  static int compareOrdersForDriver(dynamic a, dynamic b) {
+    final stA = a is Map ? (a['status'] ?? 'waiting').toString() : 'waiting';
+    final stB = b is Map ? (b['status'] ?? 'waiting').toString() : 'waiting';
+    final pA = orderSortPriority(stA);
+    final pB = orderSortPriority(stB);
+    if (pA != pB) return pA.compareTo(pB);
+    final idA = a is Map ? (int.tryParse((a['id'] ?? '0').toString()) ?? 0) : 0;
+    final idB = b is Map ? (int.tryParse((b['id'] ?? '0').toString()) ?? 0) : 0;
+    return idB.compareTo(idA);
+  }
+
+  /// Sắp xếp tại chỗ danh sách đơn hàng cho tài xế.
+  static void sortOrdersForDriver(List<Map<String, dynamic>> orders) {
+    orders.sort(compareOrdersForDriver);
+  }
+
   @override
   State<DriverOrdersScreen> createState() => _DriverOrdersScreenState();
 }
@@ -138,11 +181,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
         }
       }
 
-      myOrders.sort((a, b) {
-        final idA = int.tryParse((a['id'] ?? '0').toString()) ?? 0;
-        final idB = int.tryParse((b['id'] ?? '0').toString()) ?? 0;
-        return idB.compareTo(idA);
-      });
+      DriverOrdersScreen.sortOrdersForDriver(myOrders);
 
       if (!mounted) return;
       setState(() {
@@ -187,7 +226,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
 
   List<Map<String, dynamic>> get _filteredOrders {
     final q = _searchController.text.trim().toLowerCase();
-    return _plateScopedOrders.where((o) {
+    final filtered = _plateScopedOrders.where((o) {
       final st = (o['status'] ?? 'waiting').toString().toLowerCase();
       if (_statusFilter == 'completed' && !_isCompletedStatus(st)) {
         return false;
@@ -225,6 +264,8 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
       }
       return true;
     }).toList();
+    DriverOrdersScreen.sortOrdersForDriver(filtered);
+    return filtered;
   }
 
   String _statusLabel(String raw) {
@@ -754,6 +795,7 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
   }) {
     final code = (order['order_code'] ?? '---').toString();
     final statusRaw = (order['status'] ?? 'waiting').toString();
+    final isPinnedRunning = DriverOrdersScreen.isRunningOrderStatus(statusRaw);
     final statusColor = _statusColor(statusRaw);
     final statusText = _statusLabel(statusRaw);
     final plate =
@@ -803,7 +845,12 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
         child: Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(DriverRadius.card),
-            border: Border.all(color: DriverColors.border, width: 1.2),
+            border: Border.all(
+              color: isPinnedRunning
+                  ? Colors.blue.shade300
+                  : DriverColors.border,
+              width: isPinnedRunning ? 1.6 : 1.2,
+            ),
           ),
           child: IntrinsicHeight(
             child: Row(
@@ -817,6 +864,44 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (isPinnedRunning)
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 6),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.blue.shade50,
+                              borderRadius: BorderRadius.circular(
+                                DriverRadius.chip,
+                              ),
+                              border: Border.all(color: Colors.blue.shade200),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.push_pin_rounded,
+                                  size: 12,
+                                  color: Colors.blue.shade800,
+                                ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    'Đang chạy - Ghim trên đầu',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.blue.shade800,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         // 1. Mã đơn + Trạng thái
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.start,

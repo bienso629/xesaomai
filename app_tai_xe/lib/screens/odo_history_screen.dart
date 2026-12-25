@@ -2195,7 +2195,7 @@ class _OdoHistoryScreenState extends State<OdoHistoryScreen>
         null,
         null,
       ],
-      columnFlexes: const [1, 13, 12, 18, 13, 11, 10, 10, 18],
+      columnFlexes: const [1, 13, 12, 18, 13, 11, 11, 10, 17],
       hasMore: endIndex < totalItems,
       onLoadMore: () {
         if (validPage < totalPages) {
@@ -2209,8 +2209,8 @@ class _OdoHistoryScreenState extends State<OdoHistoryScreen>
         _col('Thời gian'),
         _col('Loại nghiệp vụ'),
         _col('Tài xế / Tham chiếu'),
-        _col('Chỉ số Km (ODO)', numeric: true),
-        _col('Km AI OCR', numeric: true),
+        _col('Km (ODO) trước', numeric: true),
+        _col('Km (ODO) sau', numeric: true),
         _col('Biến thiên Km', numeric: true),
         _col('Ảnh gốc đối chứng'),
       ],
@@ -2221,9 +2221,6 @@ class _OdoHistoryScreenState extends State<OdoHistoryScreen>
         final st = (item['source_type'] ?? '').toString();
         final delta = item['delta_km'] is num
             ? (item['delta_km'] as num).toDouble()
-            : null;
-        final kmDiffOcr = item['km_diff_ocr'] is num
-            ? (item['km_diff_ocr'] as num).toDouble()
             : null;
         final photoUrl = _resolveImgUrl(item['photo_url']);
 
@@ -2335,6 +2332,18 @@ class _OdoHistoryScreenState extends State<OdoHistoryScreen>
             ),
             DataCell(
               Text(
+                _formatKm(item['prev_odo_km']),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: item['prev_odo_km'] != null
+                      ? Colors.grey.shade800
+                      : Colors.black45,
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            DataCell(
+              Text(
                 item['odo_km'] != null
                     ? _formatKm(item['odo_km'])
                     : 'Chưa có số Km',
@@ -2348,29 +2357,6 @@ class _OdoHistoryScreenState extends State<OdoHistoryScreen>
                       : (isAnom ? Colors.red.shade800 : Colors.blue.shade900),
                 ),
                 overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            DataCell(
-              Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Text(
-                    _formatKm(item['km_ocr']),
-                    style: const TextStyle(fontSize: 12),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  if (kmDiffOcr != null && kmDiffOcr.abs() > 20)
-                    Text(
-                      'Lệch ${kmDiffOcr > 0 ? '+' : ''}${_kmFmt.format(kmDiffOcr)} km',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        color: Colors.red.shade700,
-                        fontWeight: FontWeight.bold,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                ],
               ),
             ),
             DataCell(
