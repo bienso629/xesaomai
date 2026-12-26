@@ -112,12 +112,48 @@ class TestSlipOrderReconciliation(unittest.TestCase):
             changes["receiver_name"]["after"],
             "CÔNG TY TNHH BÊ TÔNG TÂN PHƯỚC ĐỨC LINH (M. Huyên)",
         )
-        # Tuyệt đối KHÔNG ghi đè địa chỉ thật, tên hàng ngắn gọn, hay KL đơn kế hoạch
+        # Tuyệt đối KHÔNG ghi đè địa chỉ thật, tên hàng ngắn gọn
         self.assertNotIn("delivery_address", changes)
         self.assertNotIn("pickup_address", changes)
         self.assertNotIn("product_detail", changes)
-        self.assertNotIn("cargo_weight_tons", changes)
+        # Cập nhật lại cargo_weight_tons theo số tấn thực giao đọc từ Phiếu giao B4
+        self.assertEqual(changes["cargo_weight_tons"]["before"], 30.0)
+        self.assertEqual(changes["cargo_weight_tons"]["after"], 34.32)
         self.assertEqual(res["warnings"], [])
+
+    def test_low_confidence_delivery_slip_does_not_overwrite_cargo_weight(self):
+        cur = MagicMock()
+        order = {
+            "id": 1699,
+            "order_code": "307999-26",
+            "status": "completed",
+            "pickup_address": "Ht_P.Hữu - Quận 9",
+            "delivery_address": "Công trình A",
+            "product_detail": "Xi măng rời",
+            "receiver_name": "Khách A",
+            "cargo_weight_tons": 30.0,
+            "weigh_slip_tonnage": 34.1,
+            "weigh_slip_code": "307999-26",
+            "assigned_vehicle_plate": "50H-891.21",
+            "assigned_driver_id": 24,
+            "delivery_slip_note": None,
+            "delivery_slip_ocr_json": None,
+        }
+        extracted = {
+            "readable": True,
+            "confidence": 0.4,
+            "net_weight_tons": 39.9,
+            "verification_warnings": [],
+        }
+        res = srm.apply_slip_ocr_to_order(
+            cur,
+            order,
+            extracted,
+            doc_kind="delivery_slip",
+            ocr_summary="Ảnh mờ",
+            force_overwrite_ocr=True,
+        )
+        self.assertNotIn("cargo_weight_tons", res["changes"])
 
     def test_apply_slip_ocr_reconciles_unassigned_waiting_order_placeholders_and_warnings(self):
         cur = MagicMock()

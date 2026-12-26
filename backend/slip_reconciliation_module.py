@@ -9,6 +9,7 @@ Dùng chung cho cả 3 điểm chạm:
 Nguyên tắc an toàn:
 - KHÔNG ghi đè các trường đã có dữ liệu hợp lệ (địa chỉ thật, tên hàng ngắn gọn của điều phối, người nhận đã nhập,
   hoặc khối lượng phiếu cân B2 hợp lệ theo tấn).
+- Cập nhật `cargo_weight_tons` theo khối lượng thực giao từ OCR Phiếu giao B4 khi đọc rõ (confidence >= 0.6 hoặc không có trường confidence, nằm trong 1.0..120.0 tấn) để bảng Đơn hàng hiển thị đúng số tấn đã giao.
 - Chuẩn hóa lỗi legacy ghi kg (> 500) vào cột tấn (`weigh_slip_tonnage`, `cargo_weight_tons`) về đơn vị tấn.
 - Bỏ qua tên công ty nội bộ (Sao Mai / VinTrans) và chuỗi rác/chỉ số khi chọn `receiver_name` / `pickup_address`.
 - Ghi rõ mọi chênh lệch (lệch KL, lệch biển số, chưa ký nhận, đa phiếu) vào `delivery_slip_note` và log kiểm toán.
@@ -408,15 +409,28 @@ def apply_slip_ocr_to_order(
                     f"phiếu giao đọc được {_format_tons_short(ocr_net_tons)} tấn"
                 )
 
-        # 3c. Khối lượng đơn (cargo_weight_tons): chỉ điền khi thiếu hoặc lỗi kg > 500
+        # 3c. Khối lượng đơn (cargo_weight_tons):
+        # - Thiếu hoặc lỗi legacy kg > 500: luôn điền/chuẩn hóa.
+        # - Với phiếu giao Bước 4 (delivery_slip) đọc rõ & tin cậy: cập nhật lại theo số tấn thực giao
+        #   để bảng Đơn hàng hiển thị đúng khối lượng thực tế (vẫn giữ nguyên weigh_slip_tonnage B2 để đối chiếu).
         cur_cargo_raw = _to_float(order_row.get("cargo_weight_tons"))
+        ocr_conf = _to_float(extracted.get("confidence"))
+        can_sync_delivered_cargo = (
+            norm_doc_kind == "delivery_slip"
+            and ocr_net_tons is not None
+            and 1.0 <= ocr_net_tons <= 120.0
+            and (ocr_conf is None or ocr_conf >= 0.6)
+        )
         if cur_cargo_raw is None or cur_cargo_raw <= 0:
             if ocr_net_tons is not None:
                 _add_set("cargo_weight_tons", "%s", ocr_net_tons, before=order_row.get("cargo_weight_tons"))
         elif cur_cargo_raw > 500.0:
             norm_cargo = normalize_tonnage_to_tons(cur_cargo_raw)
             if norm_cargo is not None:
-                _add_set("cargo_weight_tons", "%s", norm_cargo, before=cur_cargo_raw)
+                target_cargo = ocr_net_tons if can_sync_delivered_cargo else norm_cargo
+                _add_set("cargo_weight_tons", "%s", target_cargo, before=cur_cargo_raw)
+        elif can_sync_delivered_cargo and ocr_net_tons is not None and abs(cur_cargo_raw - ocr_net_tons) > 0.005:
+            _add_set("cargo_weight_tons", "%s", ocr_net_tons, before=cur_cargo_raw)
 
         # 3d. Người / đơn vị nhận hàng -> receiver_name
         cur_receiver = _clean_text(order_row.get("receiver_name"), 150)
