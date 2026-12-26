@@ -157,4 +157,52 @@ void main() {
       expect(savedGroups, containsAll(['g3', 'g2']));
     },
   );
+
+  testWidgets('không dùng phân trang bấm nút và tự động tải thêm khi cuộn', (
+    WidgetTester tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1440, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final carriers = List<Map<String, dynamic>>.generate(
+      25,
+      (i) => {
+        'id': i + 1,
+        'code': 'DV${(i + 1).toString().padLeft(2, '0')}',
+        'name': 'Đơn vị ${i + 1}',
+        'is_active': true,
+        'order_count': i,
+        'zalo_groups': const [],
+      },
+    );
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<AppState>.value(
+        value: _makeState(username: 'admin', roles: ['admin']),
+        child: MaterialApp(
+          home: Scaffold(
+            body: CarriersScreen(
+              fetchCarriers: () async => carriers,
+              fetchZaloGroups: () async => const [],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.first_page), findsNothing);
+    expect(find.byIcon(Icons.last_page), findsNothing);
+    expect(find.textContaining('Trang '), findsNothing);
+    expect(find.text('Số dòng:'), findsNothing);
+    expect(find.text('Đơn vị 1'), findsOneWidget);
+    expect(find.text('Đơn vị 25'), findsNothing);
+
+    await tester.drag(find.byType(ListView).first, const Offset(0, -1800));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -1800));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Đơn vị 25'), findsOneWidget);
+  });
 }
