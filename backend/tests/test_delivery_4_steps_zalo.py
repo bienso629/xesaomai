@@ -605,6 +605,153 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
         self.assertIn("Công ty Sonadezi An Bình", cust_names)
         self.assertIn("Công ty Fecon Raito", cust_names)
 
+    def test_delivery_report_excel_matches_16_12_template(self):
+        import openpyxl
+        from datetime import date
+
+        orders = [
+            {
+                "id": 101,
+                "order_code": "298234-26",
+                "customer_code": "VMC(Xuân PĐ/H.40CN",
+                "product_name": "Xi măng rời",
+                "product_code": "XI_MANG_ROI",
+                "pickup_address": "Ht_B.Lức",
+                "delivery_address": "Xuân PĐ",
+                "assigned_vehicle_plate": "51D-477.61",
+                "transport_type": "INTERNAL",
+                "carrier_name": None,
+                "cargo_weight_tons": 30.0,
+                "weigh_slip_tonnage": 34410.0,  # nhập nhầm kg -> tự quy đổi 34.41 tấn
+                "delivery_slip_ocr_json": None,
+                "weigh_slip_ocr_json": None,
+                "note": "Ưu tiên sáng",
+                "delivery_slip_note": "Đã ký đủ",
+                "created_at": datetime(2026, 12, 16, 2, 0, tzinfo=timezone.utc),
+            },
+            {
+                "id": 102,
+                "order_code": "10160",
+                "customer_code": "T_Khôi Huy",
+                "product_name": "Tro bay",
+                "product_code": "TRO_BAY",
+                "pickup_address": "Vĩnh Tân",
+                "delivery_address": "Tân Nhựt",
+                "assigned_vehicle_plate": "50E-477.23",
+                "transport_type": "RENTAL",
+                "carrier_name": "Huy Hoàng",
+                "cargo_weight_tons": 30.0,
+                "weigh_slip_tonnage": 35.12,
+                "delivery_slip_ocr_json": {"readable": True, "net_weight_tons": 35.24},
+                "weigh_slip_ocr_json": None,
+                "note": "",
+                "delivery_slip_note": "",
+                "created_at": datetime(2026, 12, 17, 1, 30, tzinfo=timezone.utc),
+            },
+            {
+                "id": 103,
+                "order_code": "99999",
+                "customer_code": "",
+                "customer_group_id": "grp_self",
+                "product_name": "Xi măng rời",
+                "product_code": "XI_MANG_ROI",
+                "pickup_address": "In_Nhơn Trạch",
+                "delivery_address": "Kho khách",
+                "assigned_vehicle_plate": "60H-104.09",
+                "transport_type": "CUSTOMER_SELF",
+                "carrier_name": None,
+                "cargo_weight_tons": 31.5,
+                "weigh_slip_tonnage": None,
+                "created_at": datetime(2026, 12, 17, 4, 0, tzinfo=timezone.utc),
+            },
+        ]
+        customers = [
+            {"id": 1, "code": "KH-SELF", "name": "Khách Tự Lấy", "zalo_group_id": "grp_self", "is_active": True},
+        ]
+
+        raw = backend_main._build_delivery_report_excel_bytes(
+            orders=orders,
+            customers=customers,
+            start_date=date(2026, 12, 16),
+            end_date=date(2026, 12, 18),
+        )
+        self.assertTrue(raw.startswith(b"PK"))
+
+        wb = openpyxl.load_workbook(BytesIO(raw), data_only=False)
+        self.assertEqual(wb.sheetnames, ["Sheet1", "Tổng hợp ngày"])
+
+        ws1 = wb["Sheet1"]
+        self.assertIn("BÁO CÁO GIAO HÀNG TỪ", str(ws1["A1"].value))
+        self.assertEqual(ws1["B3"].value.date() if hasattr(ws1["B3"].value, "date") else ws1["B3"].value, date(2026, 12, 16))
+        self.assertEqual(ws1["B4"].value.date() if hasattr(ws1["B4"].value, "date") else ws1["B4"].value, date(2026, 12, 18))
+        self.assertIn("COUNTIFS", str(ws1["B5"].value))
+        self.assertIn("SUMIFS", str(ws1["B6"].value))
+        self.assertEqual(ws1["E3"].value, "xi măng")
+        self.assertEqual(ws1["G3"].value, "tro bay")
+        self.assertEqual(ws1["I3"].value, "Tổng cộng")
+        self.assertIn("SUM('Tổng hợp ngày'!C4:C6)", str(ws1["E5"].value))
+
+        headers = [ws1.cell(row=9, column=c).value for c in range(1, 12)]
+        self.assertEqual(
+            headers,
+            [
+                "Ngày giao",
+                "Mảng",
+                "Mã KH chi tiết",
+                "Nhà máy lấy hàng",
+                "Điểm giao",
+                "Biển số xe",
+                "Nhà xe",
+                "Mã lấy hàng NM",
+                "Số tấn",
+                "Nguồn số tấn",
+                "Ghi chú",
+            ],
+        )
+
+        # Dòng 10: 16/12 xi măng Vintrans, 34410 kg -> 34.41 tấn
+        self.assertEqual(ws1.cell(10, 2).value, "xi măng")
+        self.assertEqual(ws1.cell(10, 6).value, "51D47761")
+        self.assertEqual(ws1.cell(10, 7).value, "Vintrans")
+        self.assertEqual(ws1.cell(10, 8).value, "298234-26")
+        self.assertAlmostEqual(ws1.cell(10, 9).value, 34.41, places=2)
+        self.assertEqual(ws1.cell(10, 10).value, "Phiếu cân (B2)")
+        self.assertEqual(ws1.cell(10, 11).value, "Ưu tiên sáng | Đã ký đủ")
+
+        # Dòng 11: 17/12 tro bay Huy Hoàng, ưu tiên OCR B4 (35.24)
+        self.assertEqual(ws1.cell(11, 2).value, "tro bay")
+        self.assertEqual(ws1.cell(11, 6).value, "50E47723")
+        self.assertEqual(ws1.cell(11, 7).value, "Huy Hoàng")
+        self.assertAlmostEqual(ws1.cell(11, 9).value, 35.24, places=2)
+        self.assertEqual(ws1.cell(11, 10).value, "OCR phiếu giao (B4)")
+
+        # Dòng 12: 17/12 xi măng Khách tự lấy
+        self.assertEqual(ws1.cell(12, 3).value, "KH-SELF")
+        self.assertEqual(ws1.cell(12, 7).value, "Khách tự lấy")
+        self.assertAlmostEqual(ws1.cell(12, 9).value, 31.5, places=2)
+        self.assertEqual(ws1.cell(12, 10).value, "Số tấn đặt đơn")
+
+        # Sheet 2: Tổng hợp ngày (3 ngày: 16, 17, 18 + dòng tổng ở dòng 7)
+        ws2 = wb["Tổng hợp ngày"]
+        self.assertIn("TongHopNgay", ws2.tables)
+        self.assertEqual(ws2.tables["TongHopNgay"].ref, "A3:H7")
+        self.assertEqual(ws2["A7"].value, "Tổng (đang hiện)")
+        self.assertEqual(ws2["C7"].value, "=SUBTOTAL(109,C4:C6)")
+        self.assertEqual(ws2["H7"].value, "=SUBTOTAL(109,H4:H6)")
+
+        # Kiểm tra validate khoảng ngày ngược & sai định dạng
+        staff = {"username": "admin", "roles": ["admin"]}
+        with self.assertRaises(backend_main.HTTPException) as ctx1:
+            backend_main._export_orders_excel_response(
+                None, staff, start_date_str="2026-12-20", end_date_str="2026-12-16"
+            )
+        self.assertEqual(ctx1.exception.status_code, 400)
+        with self.assertRaises(backend_main.HTTPException) as ctx2:
+            backend_main._export_orders_excel_response(
+                None, staff, start_date_str="16-12-2026", end_date_str="2026-12-16"
+            )
+        self.assertEqual(ctx2.exception.status_code, 400)
+
     def test_inspection_submit_does_not_block_on_sync_ai_ocr_when_manual_km_provided(self):
         import vehicle_ai_module
 
@@ -875,6 +1022,7 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                 plate_number="50H-449.66",
                 order_code="SM-901",
                 actor="Nguyễn Văn A",
+                is_test_override=True,
             )
 
         ocr_mock.assert_called_once()
@@ -916,8 +1064,8 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
             backend_main._dispatch_order_step_zalo_background(
                 order_id=902,
                 ptype="delivery_slip",
-                group_id="614a90dc56b3bfede6a2",
-                group_name="TEST GỬI ẢNH",
+                group_id="cust_group_902",
+                group_name="Nhóm KH 902",
                 message_text=base_msg,
                 image_url="https://saomai-api.type.vn/uploads/orders/b4_902.jpg",
                 photo_path="/uploads/orders/b4_902.jpg",
@@ -926,12 +1074,96 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                 actor="Nguyễn Văn B",
             )
 
-        # AI OCR lỗi vẫn phải gửi tin nhắn + ảnh chứng từ gốc bình thường lên nhóm Zalo
-        send_mock.assert_called_once()
-        self.assertEqual(send_mock.call_args.args[0], "614a90dc56b3bfede6a2")
-        self.assertEqual(send_mock.call_args.args[1], base_msg)
+        # Quy tắc an toàn: AI OCR lỗi không xác định được phiếu thuộc đơn nào -> TUYỆT ĐỐI không gửi lên Zalo OA
+        send_mock.assert_not_called()
         upd_mock.assert_called_once()
-        self.assertEqual(upd_mock.call_args.args[2], "sent")
+        self.assertEqual(upd_mock.call_args.args[2], "skipped_unverified_slip")
+
+    def test_delivery_slip_blocked_when_unreadable_unidentified_mismatched_or_test_group(self):
+        class _SyncThread:
+            def __init__(self, target, daemon=True):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        cases = [
+            (
+                "unreadable_blank",
+                "cust_group_abc",
+                {"success": True, "readable": False, "extracted": {"readable": False, "summary": "Phiếu trắng"}},
+                "50H-449.66",
+                "skipped_unreadable_slip",
+            ),
+            (
+                "unidentified_fields",
+                "cust_group_abc",
+                {"success": True, "readable": True, "extracted": {"readable": True, "net_weight_tons": 33.0}},
+                "50H-449.66",
+                "skipped_unidentified_slip",
+            ),
+            (
+                "plate_mismatch",
+                "cust_group_abc",
+                {
+                    "success": True,
+                    "readable": True,
+                    "extracted": {"readable": True, "slip_number": "999", "plate_number": "50H-999.99"},
+                },
+                "50H-449.66",
+                "skipped_order_mismatch",
+            ),
+            (
+                "test_group_blocked_without_override",
+                backend_main.ZALO_OA_TEST_GROUP_ID,
+                {
+                    "success": True,
+                    "readable": True,
+                    "extracted": {"readable": True, "slip_number": "888", "plate_number": "50H-449.66"},
+                },
+                "50H-449.66",
+                "skipped_test_group",
+            ),
+        ]
+
+        for label, gid, ocr_res, ord_plate, expected_status in cases:
+            with self.subTest(case=label):
+                with patch.object(backend_main, "_is_zalo_oa_enabled", return_value=True), \
+                     patch.object(backend_main.threading, "Thread", _SyncThread), \
+                     patch.object(backend_main, "ZALO_OA_ORDER_TEST_GROUP_ID", ""), \
+                     patch.object(backend_main, "run_order_slip_ocr", return_value=ocr_res), \
+                     patch.object(backend_main, "_save_order_slip_ocr_result"), \
+                     patch.object(backend_main, "_zalo_send_group_photo_message") as send_mock, \
+                     patch.object(backend_main, "_update_order_zalo_push_result") as upd_mock:
+                    backend_main._dispatch_order_step_zalo_background(
+                        order_id=910,
+                        ptype="delivery_slip",
+                        group_id=gid,
+                        group_name="Nhóm KH",
+                        message_text="msg",
+                        image_url="https://example.com/b4.jpg",
+                        photo_path="/uploads/orders/b4.jpg",
+                        plate_number=ord_plate,
+                        order_code="SM-910",
+                        actor="Tài xế Test",
+                    )
+                send_mock.assert_not_called()
+                upd_mock.assert_called_once()
+                self.assertEqual(upd_mock.call_args.args[2], expected_status)
+
+    def test_zalo_slip_match_duplicate_order_code_returns_ambiguous(self):
+        cur = MagicMock()
+        cur.fetchall.return_value = [
+            {"id": 1, "order_code": "12345", "assigned_vehicle_plate": "50H-111.11", "transport_type": "INTERNAL"},
+            {"id": 2, "order_code": "12345", "assigned_vehicle_plate": "50H-222.22", "transport_type": "INTERNAL"},
+        ]
+        res = backend_main._find_matching_order_for_zalo_slip(
+            cur,
+            group_id="cust_group_1",
+            extracted={"slip_number": "12345", "plate_number": None},
+        )
+        self.assertEqual(res["status"], "ambiguous")
+        self.assertIsNone(res["order"])
 
     def test_b1_taplo_step_does_not_invoke_slip_ocr(self):
         class _SyncThread:
@@ -999,8 +1231,8 @@ class DeliveryFourStepsAndZaloTests(unittest.TestCase):
                  backend_main,
                  "_resolve_order_zalo_group",
                  return_value={
-                     "group_id": "614a90dc56b3bfede6a2",
-                     "group_name": "TEST GỬI ẢNH",
+                     "group_id": "cust_group_dic",
+                     "group_name": "DIC Phú Mỹ",
                      "customer_name": "DIC Phú Mỹ",
                  },
              ), \

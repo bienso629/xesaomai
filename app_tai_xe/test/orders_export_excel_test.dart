@@ -15,12 +15,13 @@ AppState _makeManagerState({required String role}) {
 
 void main() {
   testWidgets(
-      'Nút Xuất Excel hiển thị trên màn hình Đơn hàng vận tải và truyền đúng danh sách đơn đang lọc',
+      'Nút Xuất Excel mở dialog chọn thời gian bắt đầu/kết thúc và gọi xuất báo cáo đúng khoảng ngày',
       (WidgetTester tester) async {
     await tester.binding.setSurfaceSize(const Size(1440, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
-    List<int>? capturedOrderIds;
+    DateTime? capturedStart;
+    DateTime? capturedEnd;
     DispatchSupervisorScreen.debugOrdersDataSource = [
       {
         'id': 462,
@@ -34,26 +35,14 @@ void main() {
         'driver_name': 'Nguyễn Văn Thảo',
         'transport_type': 'CUSTOMER_SELF',
         'status': 'assigned',
-        'created_at': '2026-11-25T02:00:00Z',
-      },
-      {
-        'id': 459,
-        'order_code': '7201358190',
-        'customer_code': 'Fecon Raito(NM Hòa Phát LA/I.EF',
-        'product_name': 'Xi măng rời',
-        'cargo_weight_tons': 28.5,
-        'pickup_address': 'In_H.Phước - Hiệp Phước',
-        'delivery_address': 'Fecon Hòa Phát',
-        'assigned_vehicle_plate': '50H-900.41',
-        'driver_name': 'Lê Văn Tùng',
-        'transport_type': 'RENTAL',
-        'status': 'assigned',
-        'created_at': '2026-11-25T01:00:00Z',
+        'created_at': '2026-12-16T02:00:00Z',
       },
     ];
-    DispatchSupervisorScreen.debugExportOrdersExcelHandler = (ids) async {
-      capturedOrderIds = ids;
-      return '/tmp/Don_Hang_Van_Tai_test.xlsx';
+    DispatchSupervisorScreen.debugExportOrdersExcelHandler =
+        (startDate, endDate) async {
+      capturedStart = startDate;
+      capturedEnd = endDate;
+      return '/tmp/Bao_Cao_Giao_Hang_test.xlsx';
     };
     addTearDown(() {
       DispatchSupervisorScreen.debugOrdersDataSource = null;
@@ -76,20 +65,31 @@ void main() {
     expect(exportBtn, findsOneWidget);
     expect(find.text('Xuất Excel'), findsOneWidget);
 
-    // Xuất toàn bộ 2 đơn đang hiển thị
+    // Bấm nút Xuất Excel -> phải mở dialog chọn Từ ngày / Đến ngày
     await tester.tap(exportBtn);
     await tester.pumpAndSettle();
-    expect(capturedOrderIds, [462, 459]);
-    expect(find.textContaining('Đã xuất 2 đơn hàng'), findsOneWidget);
 
-    // Lọc theo khách hàng "Sonadezi" -> chỉ còn 1 đơn -> Xuất Excel truyền đúng [462]
-    final searchField = find.byType(TextField).first;
-    await tester.enterText(searchField, 'Sonadezi');
+    expect(find.text('Xuất báo cáo giao hàng Excel'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('export_excel_start_date_button')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('export_excel_end_date_button')),
+      findsOneWidget,
+    );
+    expect(find.text('Từ ngày'), findsOneWidget);
+    expect(find.text('Đến ngày'), findsOneWidget);
+
+    // Bấm Xuất Excel trong dialog -> truyền đúng khoảng mặc định (ngày 1 tháng hiện tại -> hôm nay)
+    await tester.tap(find.byKey(const ValueKey('export_excel_confirm_button')));
     await tester.pumpAndSettle();
 
-    await tester.tap(exportBtn);
-    await tester.pumpAndSettle();
-    expect(capturedOrderIds, [462]);
-    expect(find.textContaining('Đã xuất 1 đơn hàng'), findsOneWidget);
+    final now = DateTime.now();
+    final expectedStart = DateTime(now.year, now.month, 1);
+    final expectedEnd = DateTime(now.year, now.month, now.day);
+    expect(capturedStart, expectedStart);
+    expect(capturedEnd, expectedEnd);
+    expect(find.textContaining('Đã xuất báo cáo giao hàng'), findsOneWidget);
   });
 }

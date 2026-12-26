@@ -2442,18 +2442,34 @@ class AdminService {
     }
   }
 
-  /// Xuất danh sách đơn hàng vận tải (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx).
-  /// Nếu truyền [orderIds], máy chủ chỉ xuất đúng các đơn hàng đang hiển thị theo bộ lọc.
+  /// Xuất báo cáo giao hàng hoặc danh sách đơn hàng vận tải ra file Excel (.xlsx).
+  /// Nếu truyền [startDate]/[endDate] (kèm [template] = 'delivery_report'),
+  /// máy chủ xuất đúng mẫu 2 sheet (Sheet1 & Tổng hợp ngày) theo khoảng ngày đã chọn.
   static Future<Map<String, dynamic>> exportOrdersExcel({
     List<int>? orderIds,
+    DateTime? startDate,
+    DateTime? endDate,
+    String? template,
   }) async {
     try {
       final headers = await _headers();
       headers['Accept'] =
           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json';
-      final payload = (orderIds != null && orderIds.isNotEmpty)
-          ? {'order_ids': orderIds}
-          : <String, dynamic>{};
+      String fmtIso(DateTime d) =>
+          '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+      final payload = <String, dynamic>{};
+      if (orderIds != null && orderIds.isNotEmpty) {
+        payload['order_ids'] = orderIds;
+      }
+      if (startDate != null) {
+        payload['start_date'] = fmtIso(startDate);
+      }
+      if (endDate != null) {
+        payload['end_date'] = fmtIso(endDate);
+      }
+      if (template != null && template.trim().isNotEmpty) {
+        payload['template'] = template.trim();
+      }
       final res = await http
           .post(
             Uri.parse('$baseUrl/orders/export-excel'),

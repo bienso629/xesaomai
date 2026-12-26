@@ -69,6 +69,7 @@ from carriers_module import (
 )
 from slip_reconciliation_module import (
     apply_slip_ocr_to_order,
+    extract_ocr_net_tons,
     normalize_tonnage_to_tons,
 )
 from slip_watermark_module import (
@@ -5890,22 +5891,35 @@ def _find_matching_order_for_zalo_slip(
         # Nếu có nhiều dòng cùng mã chuẩn hóa, ưu tiên khớp biển số rồi tới khớp đơn vị vận chuyển
         chosen = rows[0]
         if len(rows) > 1:
+            candidates_multi = rows
             if ocr_plate or ocr_trailer:
-                for r in rows:
-                    if r.get("assigned_vehicle_plate") and _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate")):
-                        chosen = r
-                        break
-            if carrier_norms and not (
-                str(chosen.get("transport_type") or "").strip().upper() == "RENTAL"
-                and str(chosen.get("carrier_name") or "").strip().lower() in carrier_norms
-            ):
-                for r in rows:
-                    if (
-                        str(r.get("transport_type") or "").strip().upper() == "RENTAL"
-                        and str(r.get("carrier_name") or "").strip().lower() in carrier_norms
-                    ):
-                        chosen = r
-                        break
+                plate_rows = [
+                    r for r in candidates_multi
+                    if r.get("assigned_vehicle_plate")
+                    and _plates_match(ocr_plate, ocr_trailer, r.get("assigned_vehicle_plate"))
+                ]
+                if plate_rows:
+                    candidates_multi = plate_rows
+            if len(candidates_multi) > 1 and carrier_norms:
+                carrier_rows = [
+                    r for r in candidates_multi
+                    if str(r.get("transport_type") or "").strip().upper() == "RENTAL"
+                    and str(r.get("carrier_name") or "").strip().lower() in carrier_norms
+                ]
+                if carrier_rows:
+                    candidates_multi = carrier_rows
+            if len(candidates_multi) > 1:
+                codes = ", ".join(str(r.get("order_code") or f"#{r['id']}") for r in candidates_multi[:5])
+                return {
+                    "status": "ambiguous",
+                    "order": None,
+                    "match_method": "order_code_multiple",
+                    "reason": (
+                        f"Tìm thấy {len(candidates_multi)} đơn trùng mã {cand} ({codes}) "
+                        "nhưng chưa xác định được duy nhất 1 đơn, tuyệt đối không gửi lên nhóm Zalo OA."
+                    ),
+                }
+            chosen = candidates_multi[0]
 
         ord_plate = str(chosen.get("assigned_vehicle_plate") or "").strip()
         if ord_plate and (ocr_plate or ocr_trailer):
@@ -6768,6 +6782,7 @@ def _maybe_forward_carrier_delivery_slip_to_customer(
         order_code=ord_code,
         actor=actor,
         existing_ocr_json=ocr_extracted if isinstance(ocr_extracted, dict) else None,
+        is_test_override=bool(zalo_info.get("is_test_override")),
     )
     return {
         "status": "queued",
@@ -7896,6 +7911,9 @@ def _enrich_order_zalo_message_with_slip_ocr(
                     f"(readable={ocr_res.get('readable')}, summary={ocr_res.get('summary')})"
                 )
                 return _compose_zalo_message_with_ocr(base_message, zalo_section), ocr_res.get("extracted")
+            extracted = ocr_res.get("extracted")
+            if isinstance(extracted, dict):
+                return base_message, extracted
         else:
             print(
                 f"[order_slip_ocr] AI OCR {ptype} đơn #{order_id} không thành công: "
@@ -8038,6 +8056,75 @@ def _prepare_delivery_slip_zalo_image_url(
         return fallback_image_url
 
 
+def _validate_delivery_slip_for_customer_zalo(
+    *,
+    group_id: str,
+    ocr_extracted: Optional[dict],
+    order_code: Optional[str] = None,
+    plate_number: Optional[str] = None,
+    is_test_override: bool = False,
+) -> tuple[bool, str, str]:
+    """Chặn tuyệt đối gửi phiếu giao Bước 4 lên bất kỳ nhóm Zalo OA nào nếu không xác định chắc chắn đơn hàng / khách hàng đích."""
+    gid = (group_id or "").strip()
+    if not gid:
+        return (
+            False,
+            "skipped_no_group",
+            "Đơn hàng / Khách hàng chưa gắn Group ID Zalo OA.",
+        )
+
+    test_gid = (ZALO_OA_TEST_GROUP_ID or "").strip()
+    explicit_test_override = bool(is_test_override or (ZALO_OA_ORDER_TEST_GROUP_ID or "").strip())
+    if test_gid and gid == test_gid and not explicit_test_override:
+        return (
+            False,
+            "skipped_test_group",
+            "Không gửi phiếu giao Bước 4 vào nhóm test nội bộ; vui lòng gắn đúng nhóm Zalo OA của khách hàng.",
+        )
+
+    if not isinstance(ocr_extracted, dict):
+        return (
+            False,
+            "skipped_unverified_slip",
+            "Chưa xác minh được phiếu giao hàng thuộc đơn hàng nào (AI OCR chưa đọc được), tuyệt đối không gửi lên nhóm Zalo OA.",
+        )
+
+    if ocr_extracted.get("readable") is not True:
+        reason = str(ocr_extracted.get("summary") or "").strip()
+        suffix = f" ({reason[:180]})" if reason else ""
+        return (
+            False,
+            "skipped_unreadable_slip",
+            f"Ảnh phiếu giao Bước 4 không hợp lệ hoặc không đọc được thông tin{suffix}; tuyệt đối không gửi lên nhóm Zalo OA.",
+        )
+
+    ocr_plate = str(ocr_extracted.get("plate_number") or "").strip()
+    ocr_trailer = str(ocr_extracted.get("trailer_number") or "").strip()
+    ocr_slip_no = str(ocr_extracted.get("slip_number") or "").strip()
+    ocr_do = str(ocr_extracted.get("delivery_order_no") or "").strip()
+    ocr_receiver = str(ocr_extracted.get("receiver_name") or "").strip()
+
+    if not any((ocr_plate, ocr_trailer, ocr_slip_no, ocr_do, ocr_receiver)):
+        return (
+            False,
+            "skipped_unidentified_slip",
+            "Phiếu giao Bước 4 thiếu toàn bộ thông tin nhận diện (số phiếu, mã DO, biển số, bên nhận); tuyệt đối không gửi lên nhóm Zalo OA.",
+        )
+
+    ord_plate = str(plate_number or "").strip()
+    is_placeholder_plate = ord_plate.upper().startswith("ZALO_")
+    if ord_plate and not is_placeholder_plate and (ocr_plate or ocr_trailer):
+        if not _plates_match(ocr_plate, ocr_trailer, ord_plate):
+            ord_label = str(order_code or "").strip() or "đơn hàng"
+            return (
+                False,
+                "skipped_order_mismatch",
+                f"Biển số trên phiếu giao ({ocr_plate or ocr_trailer}) không khớp xe gán trên {ord_label} ({ord_plate}); không gửi lên nhóm Zalo OA.",
+            )
+
+    return True, "ok", ""
+
+
 def _dispatch_order_step_zalo_background(
     *,
     order_id: int,
@@ -8051,6 +8138,7 @@ def _dispatch_order_step_zalo_background(
     order_code: Optional[str] = None,
     actor: Optional[str] = None,
     existing_ocr_json: Optional[dict] = None,
+    is_test_override: bool = False,
 ) -> None:
     if not ZALO_OA_ORDER_PUSH_ENABLED or not _is_zalo_oa_enabled():
         _update_order_zalo_push_result(
@@ -8085,6 +8173,25 @@ def _dispatch_order_step_zalo_background(
                     actor=actor,
                     existing_ocr_json=existing_ocr_json,
                 )
+            if ptype == "delivery_slip":
+                allowed, block_status, block_msg = _validate_delivery_slip_for_customer_zalo(
+                    group_id=group_id,
+                    ocr_extracted=ocr_extracted,
+                    order_code=order_code,
+                    plate_number=plate_number,
+                    is_test_override=is_test_override,
+                )
+                if not allowed:
+                    _update_order_zalo_push_result(
+                        order_id,
+                        ptype,
+                        block_status,
+                        error_msg=block_msg[:500],
+                    )
+                    print(
+                        f"[zalo_oa] Chặn gửi delivery_slip đơn #{order_id} ({block_status}): {block_msg}"
+                    )
+                    return
             target_image_url = image_url
             if ptype == "delivery_slip" and (photo_path or "").strip():
                 target_image_url = _prepare_delivery_slip_zalo_image_url(
@@ -8361,6 +8468,16 @@ def resend_order_step_to_zalo(
 
     target_img_url = public_img
     if ptype == "delivery_slip":
+        allowed, block_status, block_msg = _validate_delivery_slip_for_customer_zalo(
+            group_id=group_id,
+            ocr_extracted=ocr_extracted,
+            order_code=ord_code_val,
+            plate_number=ord_plate,
+            is_test_override=bool(zalo_info.get("is_test_override")),
+        )
+        if not allowed:
+            _update_order_zalo_push_result(order_id, ptype, block_status, error_msg=block_msg[:500])
+            raise HTTPException(status_code=400, detail=block_msg)
         target_img_url = _prepare_delivery_slip_zalo_image_url(
             order_id=order_id,
             photo_path=photo_url,
@@ -13314,6 +13431,9 @@ def get_orders(
 
 class OrderExportExcelRequest(BaseModel):
     order_ids: Optional[List[int]] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    template: Optional[str] = None
 
 
 _ORDER_STATUS_VI_MAP = {
@@ -13769,15 +13889,530 @@ def _build_orders_excel_workbook_bytes(
     return buf.getvalue()
 
 
+def _parse_iso_date_strict(raw: Optional[str], field_label: str) -> Optional[date]:
+    txt = (raw or "").strip()
+    if not txt:
+        return None
+    try:
+        return datetime.strptime(txt[:10], "%Y-%m-%d").date()
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{field_label} không đúng định dạng YYYY-MM-DD: {txt}",
+        )
+
+
+def _resolve_excel_delivery_category(order: dict) -> str:
+    raw = " ".join(
+        str(order.get(k) or "").strip()
+        for k in ("product_name", "product_code", "product_detail")
+    )
+    norm = _strip_vi_accents(raw)
+    if "tro bay" in norm or "tro_bay" in norm:
+        return "tro bay"
+    if "xi tro" in norm or "xi_tro" in norm:
+        return "xỉ tro"
+    if "xi mang" in norm or "xi_mang" in norm:
+        return "xi măng"
+    pname = str(order.get("product_name") or "").strip().lower()
+    return pname
+
+
+def _resolve_excel_carrier_label(order: dict) -> str:
+    ttype = str(order.get("transport_type") or "").strip().upper()
+    carrier = str(order.get("carrier_name") or "").strip()
+    if ttype == "INTERNAL":
+        return carrier or "Vintrans"
+    if ttype == "CUSTOMER_SELF":
+        return "Khách tự lấy"
+    if ttype == "RENTAL":
+        return carrier or "Thuê — ghi tên nhà xe"
+    return carrier or "Vintrans"
+
+
+def _resolve_excel_delivery_tonnage(order: dict) -> tuple[Optional[float], str]:
+    b4_ocr = order.get("delivery_slip_ocr_json")
+    if isinstance(b4_ocr, dict) and b4_ocr.get("readable") is True:
+        val = extract_ocr_net_tons(b4_ocr)
+        if val is not None:
+            return val, "OCR phiếu giao (B4)"
+    b2_ocr = order.get("weigh_slip_ocr_json")
+    if isinstance(b2_ocr, dict) and b2_ocr.get("readable") is True:
+        val = extract_ocr_net_tons(b2_ocr)
+        if val is not None:
+            return val, "OCR phiếu cân (B2)"
+    weigh_val = normalize_tonnage_to_tons(order.get("weigh_slip_tonnage"))
+    if weigh_val is not None:
+        return weigh_val, "Phiếu cân (B2)"
+    cargo_val = normalize_tonnage_to_tons(order.get("cargo_weight_tons"))
+    if cargo_val is not None:
+        return cargo_val, "Số tấn đặt đơn"
+    return None, ""
+
+
+def _build_delivery_report_excel_bytes(
+    *,
+    orders: List[dict],
+    customers: List[dict],
+    start_date: date,
+    end_date: date,
+    chat_groups: Optional[dict] = None,
+) -> bytes:
+    """Xuất báo cáo giao hàng 2 sheet (Sheet1 & Tổng hợp ngày) đúng mẫu 16.12.2026.xlsx."""
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
+    chat_groups = chat_groups or {}
+    by_code: dict = {}
+    by_name: dict = {}
+    by_group_id: dict = {}
+    by_delivery: dict = {}
+    sorted_customers = sorted(
+        customers or [],
+        key=lambda c: (0 if c.get("is_active", True) else 1, int(c.get("id") or 0)),
+    )
+    for c in sorted_customers:
+        code_k = (c.get("code") or "").strip().lower()
+        name_k = (c.get("name") or "").strip().lower()
+        gid_k = (c.get("zalo_group_id") or "").strip().lower()
+        deliv_k = (c.get("delivery_location_name") or "").strip().lower()
+        if code_k and code_k not in by_code:
+            by_code[code_k] = c
+        if name_k and name_k not in by_name:
+            by_name[name_k] = c
+        if gid_k and gid_k not in by_group_id:
+            by_group_id[gid_k] = c
+        if deliv_k and deliv_k not in by_delivery:
+            by_delivery[deliv_k] = c
+
+    # Sắp xếp tăng dần theo ngày giao (UTC+7), mảng, id
+    prepared_rows = []
+    for o in orders or []:
+        dt_vn = _coerce_datetime_to_vn(o.get("created_at"))
+        order_date = dt_vn.date() if dt_vn is not None else start_date
+        mang = _resolve_excel_delivery_category(o)
+        cust = _match_customer_for_order(o, by_code, by_name, by_group_id, by_delivery)
+        cust_detail = (
+            (o.get("customer_code") or "").strip()
+            or (cust.get("code") or "").strip()
+            or (cust.get("name") or "").strip()
+        )
+        factory_name = (o.get("pickup_address") or "").strip()
+        delivery_point = (o.get("delivery_address") or "").strip()
+        raw_plate = (o.get("assigned_vehicle_plate") or "").strip()
+        clean_plate = re.sub(r"[^A-Za-z0-9]", "", raw_plate).upper()
+        carrier_label = _resolve_excel_carrier_label(o)
+        pickup_code = (
+            (o.get("order_code") or "").strip()
+            or (o.get("weigh_slip_code") or "").strip()
+            or (o.get("factory_code") or "").strip()
+        )
+        tonnage, tonnage_source = _resolve_excel_delivery_tonnage(o)
+        note_parts = []
+        for raw_n in (o.get("note"), o.get("delivery_slip_note")):
+            txt_n = str(raw_n or "").strip()
+            if txt_n and txt_n not in note_parts:
+                note_parts.append(txt_n)
+        note_val = " | ".join(note_parts)
+        prepared_rows.append(
+            {
+                "sort_key": (order_date, mang, int(o.get("id") or 0)),
+                "values": [
+                    order_date,
+                    mang,
+                    cust_detail,
+                    factory_name,
+                    delivery_point,
+                    clean_plate,
+                    carrier_label,
+                    pickup_code,
+                    tonnage,
+                    tonnage_source,
+                    note_val,
+                ],
+            }
+        )
+    prepared_rows.sort(key=lambda x: x["sort_key"])
+
+    num_orders = len(prepared_rows)
+    last_data_row = max(10, 9 + num_orders)
+    num_days = (end_date - start_date).days + 1
+    last_day_row = 3 + num_days
+    total_day_row = last_day_row + 1
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+
+    fill_navy = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    fill_blue = PatternFill(start_color="2F75B5", end_color="2F75B5", fill_type="solid")
+    fill_light_blue = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+    fill_input = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
+
+    thin_side = Side(style="thin", color="BFBFBF")
+    border_box = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    font_title = Font(name="Calibri", size=16, bold=True, color="1F4E78")
+    font_sec_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_sub_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_label = Font(name="Calibri", size=11, bold=True, color="000000")
+    font_input = Font(name="Calibri", size=11, bold=True, color="0000FF")
+    font_data = Font(name="Calibri", size=11, color="000000")
+
+    # Dòng 1: Tiêu đề động theo B3 (Từ ngày) & B4 (Đến ngày)
+    ws.merge_cells("A1:K1")
+    ws["A1"] = '="BÁO CÁO GIAO HÀNG TỪ "&TEXT(B3,"dd/mm/yyyy")&" ĐẾN "&TEXT(B4,"dd/mm/yyyy")'
+    ws["A1"].font = font_title
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 28
+
+    # Khối trái: THÔNG TIN KỲ BÁO CÁO (A2:B6)
+    ws.merge_cells("A2:B2")
+    ws["A2"] = "THÔNG TIN KỲ BÁO CÁO"
+    ws["A2"].font = font_sec_header
+    ws["A2"].fill = fill_navy
+    ws["A2"].alignment = Alignment(horizontal="center", vertical="center")
+    ws["B2"].fill = fill_navy
+    ws.row_dimensions[2].height = 19
+
+    meta_rows = [
+        (3, "Từ ngày", start_date, "dd/mm/yyyy", fill_input, font_input),
+        (4, "Đến ngày", end_date, "dd/mm/yyyy", fill_input, font_input),
+        (
+            5,
+            "Số chuyến",
+            f'=COUNTIFS($A$10:$A${last_data_row},">="&$B$3,$A$10:$A${last_data_row},"<="&$B$4)',
+            "#,##0",
+            None,
+            font_label,
+        ),
+        (
+            6,
+            "Tổng tấn",
+            f'=SUMIFS($I$10:$I${last_data_row},$A$10:$A${last_data_row},">="&$B$3,$A$10:$A${last_data_row},"<="&$B$4)',
+            "#,##0.00",
+            None,
+            font_label,
+        ),
+    ]
+    for r, lbl, val, nf, val_fill, val_font in meta_rows:
+        ws.row_dimensions[r].height = 19
+        cl = ws.cell(row=r, column=1, value=lbl)
+        cl.font = font_label
+        cl.fill = fill_light_blue
+        cl.alignment = Alignment(horizontal="left", vertical="center")
+        cl.border = border_box
+        cv = ws.cell(row=r, column=2, value=val)
+        cv.font = val_font
+        if val_fill is not None:
+            cv.fill = val_fill
+        cv.number_format = nf
+        cv.alignment = Alignment(horizontal="right", vertical="center")
+        cv.border = border_box
+
+    # Khối phải: TỔNG HỢP CẢ KỲ (D2:J5)
+    ws.merge_cells("D2:J2")
+    ws["D2"] = "TỔNG HỢP CẢ KỲ"
+    ws["D2"].font = font_sec_header
+    ws["D2"].fill = fill_navy
+    ws["D2"].alignment = Alignment(horizontal="center", vertical="center")
+    for col_i in range(4, 11):
+        ws.cell(row=2, column=col_i).fill = fill_navy
+        ws.cell(row=2, column=col_i).border = border_box
+
+    ws.merge_cells("D3:D4")
+    ws["D3"] = "Mảng"
+    ws.merge_cells("E3:F3")
+    ws["E3"] = "xi măng"
+    ws.merge_cells("G3:H3")
+    ws["G3"] = "tro bay"
+    ws.merge_cells("I3:J3")
+    ws["I3"] = "Tổng cộng"
+    for r in (3, 4):
+        for col_i in range(4, 11):
+            c = ws.cell(row=r, column=col_i)
+            c.fill = fill_blue
+            c.font = font_sub_header
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            c.border = border_box
+
+    for col_i, sub_lbl in ((5, "Chuyến"), (6, "Tấn"), (7, "Chuyến"), (8, "Tấn"), (9, "Chuyến"), (10, "Tấn")):
+        ws.cell(row=4, column=col_i, value=sub_lbl)
+
+    c_sum_lbl = ws.cell(row=5, column=4, value="Tổng")
+    c_sum_lbl.fill = fill_light_blue
+    c_sum_lbl.font = font_label
+    c_sum_lbl.alignment = Alignment(horizontal="center", vertical="center")
+    c_sum_lbl.border = border_box
+
+    summary_cols = [
+        (5, "C", "#,##0"),
+        (6, "D", "#,##0.00"),
+        (7, "E", "#,##0"),
+        (8, "F", "#,##0.00"),
+        (9, "G", "#,##0"),
+        (10, "H", "#,##0.00"),
+    ]
+    for target_col, src_col, nf in summary_cols:
+        cell = ws.cell(
+            row=5,
+            column=target_col,
+            value=f"=SUM('Tổng hợp ngày'!{src_col}4:{src_col}{last_day_row})",
+        )
+        cell.fill = fill_light_blue
+        cell.font = font_label
+        cell.number_format = nf
+        cell.alignment = Alignment(horizontal="right", vertical="center")
+        cell.border = border_box
+
+    # Dòng 9: Tiêu đề bảng chi tiết
+    detail_headers = [
+        "Ngày giao",
+        "Mảng",
+        "Mã KH chi tiết",
+        "Nhà máy lấy hàng",
+        "Điểm giao",
+        "Biển số xe",
+        "Nhà xe",
+        "Mã lấy hàng NM",
+        "Số tấn",
+        "Nguồn số tấn",
+        "Ghi chú",
+    ]
+    ws.row_dimensions[9].height = 32
+    for col_i, label in enumerate(detail_headers, start=1):
+        c = ws.cell(row=9, column=col_i, value=label)
+        c.font = font_sec_header
+        c.fill = fill_navy
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_box
+
+    # Dữ liệu chi tiết từ dòng 10
+    for idx, item in enumerate(prepared_rows):
+        r_num = 10 + idx
+        ws.row_dimensions[r_num].height = 19
+        for col_i, val in enumerate(item["values"], start=1):
+            c = ws.cell(row=r_num, column=col_i, value=val)
+            c.font = font_data
+            if col_i == 1:
+                c.number_format = "dd/mm/yyyy"
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_i in (2, 6, 7, 8):
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_i == 9:
+                c.number_format = "#,##0.00"
+                c.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                c.alignment = Alignment(horizontal="left", vertical="center")
+
+    col_widths_s1 = {
+        "A": 15.5,
+        "B": 14.0,
+        "C": 38.0,
+        "D": 24.0,
+        "E": 34.0,
+        "F": 15.0,
+        "G": 22.0,
+        "H": 18.5,
+        "I": 12.5,
+        "J": 21.0,
+        "K": 26.0,
+    }
+    for col_letter, width in col_widths_s1.items():
+        ws.column_dimensions[col_letter].width = width
+
+    ws.freeze_panes = "A10"
+    ws.auto_filter.ref = f"A9:K{max(9, 9 + num_orders)}"
+
+    # ---------------- SHEET 2: TỔNG HỢP NGÀY ----------------
+    ws2 = wb.create_sheet(title="Tổng hợp ngày")
+    ws2.row_dimensions[1].height = 20
+    ws2["A1"] = "TỔNG HỢP THEO NGÀY"
+    ws2["A1"].font = Font(name="Calibri", size=12, bold=True, color="000000")
+
+    ws2.merge_cells("C2:D2")
+    ws2["C2"] = "xi măng"
+    ws2.merge_cells("E2:F2")
+    ws2["E2"] = "tro bay"
+    ws2.merge_cells("G2:H2")
+    ws2["G2"] = "Tổng cộng"
+    for col_i in range(3, 9):
+        c = ws2.cell(row=2, column=col_i)
+        c.fill = fill_light_blue
+        c.font = font_label
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = border_box
+
+    s2_headers = [
+        "Ngày",
+        "Tháng",
+        "XM - Chuyến",
+        "XM - Tấn",
+        "TB - Chuyến",
+        "TB - Tấn",
+        "Tổng chuyến",
+        "Tổng tấn",
+    ]
+    for col_i, label in enumerate(s2_headers, start=1):
+        c = ws2.cell(row=3, column=col_i, value=label)
+        c.font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+        c.fill = fill_blue
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    nf_int = '#,##0;(#,##0);"-"'
+    nf_dec = '#,##0.00;(#,##0.00);"-"'
+    for d_idx in range(num_days):
+        r = 4 + d_idx
+        cur_day = start_date + timedelta(days=d_idx)
+        c_day = ws2.cell(row=r, column=1, value=cur_day)
+        c_day.number_format = "dd/mm/yyyy"
+        c_day.alignment = Alignment(horizontal="center", vertical="center")
+
+        c_month = ws2.cell(row=r, column=2, value=f'=TEXT(A{r},"mm/yyyy")')
+        c_month.alignment = Alignment(horizontal="center", vertical="center")
+
+        c_xmc = ws2.cell(
+            row=r,
+            column=3,
+            value=f"=COUNTIFS(Sheet1!$A$10:$A${last_data_row},A{r},Sheet1!$B$10:$B${last_data_row},$C$2)",
+        )
+        c_xmc.number_format = nf_int
+        c_xmt = ws2.cell(
+            row=r,
+            column=4,
+            value=f"=SUMIFS(Sheet1!$I$10:$I${last_data_row},Sheet1!$A$10:$A${last_data_row},A{r},Sheet1!$B$10:$B${last_data_row},$C$2)",
+        )
+        c_xmt.number_format = nf_dec
+        c_tbc = ws2.cell(
+            row=r,
+            column=5,
+            value=f"=COUNTIFS(Sheet1!$A$10:$A${last_data_row},A{r},Sheet1!$B$10:$B${last_data_row},$E$2)",
+        )
+        c_tbc.number_format = nf_int
+        c_tbt = ws2.cell(
+            row=r,
+            column=6,
+            value=f"=SUMIFS(Sheet1!$I$10:$I${last_data_row},Sheet1!$A$10:$A${last_data_row},A{r},Sheet1!$B$10:$B${last_data_row},$E$2)",
+        )
+        c_tbt.number_format = nf_dec
+        c_tot_c = ws2.cell(row=r, column=7, value=f"=C{r}+E{r}")
+        c_tot_c.number_format = nf_int
+        c_tot_c.font = font_label
+        c_tot_t = ws2.cell(row=r, column=8, value=f"=D{r}+F{r}")
+        c_tot_t.number_format = nf_dec
+        c_tot_t.font = font_label
+
+    # Dòng tổng cuối bảng
+    ws2.cell(row=total_day_row, column=1, value="Tổng (đang hiện)").font = font_label
+    for col_i, col_letter, nf, is_bold in (
+        (3, "C", nf_int, False),
+        (4, "D", nf_dec, False),
+        (5, "E", nf_int, False),
+        (6, "F", nf_dec, False),
+        (7, "G", nf_int, True),
+        (8, "H", nf_dec, True),
+    ):
+        cell = ws2.cell(
+            row=total_day_row,
+            column=col_i,
+            value=f"=SUBTOTAL(109,{col_letter}4:{col_letter}{last_day_row})",
+        )
+        cell.number_format = nf
+        cell.font = font_label if is_bold else font_data
+
+    # Table TongHopNgay khớp cấu trúc mẫu
+    tbl = Table(displayName="TongHopNgay", ref=f"A3:H{total_day_row}")
+    tbl.tableStyleInfo = TableStyleInfo(
+        name="TableStyleMedium2",
+        showFirstColumn=False,
+        showLastColumn=False,
+        showRowStripes=True,
+        showColumnStripes=False,
+    )
+    tbl.totalsRowCount = 1
+    ws2.add_table(tbl)
+
+    for col_letter, width in (
+        ("A", 18.0),
+        ("B", 13.0),
+        ("C", 14.0),
+        ("D", 14.0),
+        ("E", 14.0),
+        ("F", 14.0),
+        ("G", 15.0),
+        ("H", 15.0),
+    ):
+        ws2.column_dimensions[col_letter].width = width
+    ws2.freeze_panes = "A4"
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def _export_orders_excel_response(
     order_ids: Optional[List[int]],
     current_user: dict,
+    *,
+    start_date_str: Optional[str] = None,
+    end_date_str: Optional[str] = None,
+    template: Optional[str] = None,
 ) -> Response:
+    use_delivery_report = bool(
+        (template or "").strip().lower() == "delivery_report"
+        or (start_date_str or "").strip()
+        or (end_date_str or "").strip()
+    )
+    parsed_start: Optional[date] = None
+    parsed_end: Optional[date] = None
+    if use_delivery_report:
+        today_vn = datetime.now(timezone(timedelta(hours=7))).date()
+        parsed_start = _parse_iso_date_strict(start_date_str, "Ngày bắt đầu")
+        parsed_end = _parse_iso_date_strict(end_date_str, "Ngày kết thúc")
+        if parsed_start is None and parsed_end is None:
+            parsed_start = today_vn.replace(day=1)
+            parsed_end = today_vn
+        elif parsed_start is None:
+            parsed_start = parsed_end
+        elif parsed_end is None:
+            parsed_end = parsed_start
+        if parsed_start > parsed_end:
+            raise HTTPException(
+                status_code=400,
+                detail="Ngày bắt đầu không được lớn hơn ngày kết thúc.",
+            )
+        if (parsed_end - parsed_start).days > 366:
+            raise HTTPException(
+                status_code=400,
+                detail="Khoảng thời gian xuất báo cáo tối đa 366 ngày.",
+            )
+
     conn = get_db()
     cur = conn.cursor()
     try:
         clean_ids = [int(i) for i in (order_ids or []) if i is not None]
-        if clean_ids:
+        if use_delivery_report and parsed_start is not None and parsed_end is not None:
+            cur.execute(
+                """
+                SELECT o.*,
+                       p.name AS product_name,
+                       p.code AS product_code,
+                       u.full_name AS driver_name,
+                       u.phone AS driver_phone
+                FROM orders o
+                LEFT JOIN products p ON o.product_id = p.id
+                LEFT JOIN users u ON o.assigned_driver_id = u.id
+                WHERE (o.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date >= %s
+                  AND (o.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date <= %s
+                  AND COALESCE(LOWER(o.status), '') <> 'cancelled'
+                ORDER BY o.created_at ASC, o.id ASC
+                """,
+                (parsed_start, parsed_end),
+            )
+            orders = [dict(r) for r in cur.fetchall()]
+        elif clean_ids:
             cur.execute(
                 """
                 SELECT o.*,
@@ -13837,15 +14472,31 @@ def _export_orders_excel_response(
         cur.close()
         conn.close()
 
-    exported_by = (current_user.get("full_name") or current_user.get("username") or "").strip()
-    xlsx_bytes = _build_orders_excel_workbook_bytes(
-        orders=orders,
-        customers=customers,
-        chat_groups=chat_groups,
-        exported_by=exported_by,
-    )
-    ts = datetime.now(timezone(timedelta(hours=7))).strftime("%Y%m%d_%H%M%S")
-    filename = f"Don_Hang_Van_Tai_{ts}.xlsx"
+    if use_delivery_report and parsed_start is not None and parsed_end is not None:
+        xlsx_bytes = _build_delivery_report_excel_bytes(
+            orders=orders,
+            customers=customers,
+            start_date=parsed_start,
+            end_date=parsed_end,
+            chat_groups=chat_groups,
+        )
+        if parsed_start == parsed_end:
+            filename = f"Bao_Cao_Giao_Hang_{parsed_start.strftime('%d.%m.%Y')}.xlsx"
+        else:
+            filename = (
+                f"Bao_Cao_Giao_Hang_{parsed_start.strftime('%d.%m.%Y')}"
+                f"_{parsed_end.strftime('%d.%m.%Y')}.xlsx"
+            )
+    else:
+        exported_by = (current_user.get("full_name") or current_user.get("username") or "").strip()
+        xlsx_bytes = _build_orders_excel_workbook_bytes(
+            orders=orders,
+            customers=customers,
+            chat_groups=chat_groups,
+            exported_by=exported_by,
+        )
+        ts = datetime.now(timezone(timedelta(hours=7))).strftime("%Y%m%d_%H%M%S")
+        filename = f"Don_Hang_Van_Tai_{ts}.xlsx"
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -13858,17 +14509,35 @@ def export_orders_excel_post(
     body: Optional[OrderExportExcelRequest] = Body(default=None),
     current_user: dict = Depends(require_dispatch_staff),
 ):
-    """Xuất danh sách đơn hàng vận tải (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx)."""
+    """Xuất danh sách đơn hàng vận tải hoặc báo cáo giao hàng theo khoảng ngày ra file Excel (.xlsx)."""
     ids = body.order_ids if body is not None else None
-    return _export_orders_excel_response(ids, current_user)
+    start_date_str = body.start_date if body is not None else None
+    end_date_str = body.end_date if body is not None else None
+    template = body.template if body is not None else None
+    return _export_orders_excel_response(
+        ids,
+        current_user,
+        start_date_str=start_date_str,
+        end_date_str=end_date_str,
+        template=template,
+    )
 
 
 @app.get("/api/v1/orders/export-excel")
 def export_orders_excel_get(
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    template: Optional[str] = Query(default=None),
     current_user: dict = Depends(require_dispatch_staff),
 ):
-    """Xuất toàn bộ danh sách đơn hàng vận tải (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx)."""
-    return _export_orders_excel_response(None, current_user)
+    """Xuất danh sách đơn hàng vận tải hoặc báo cáo giao hàng theo khoảng ngày ra file Excel (.xlsx)."""
+    return _export_orders_excel_response(
+        None,
+        current_user,
+        start_date_str=start_date,
+        end_date_str=end_date,
+        template=template,
+    )
 
 @app.put("/api/v1/orders/{order_id}")
 def update_order(order_id: int, o: OrderUpdate, current_user: dict = Depends(get_current_user)):
@@ -15075,6 +15744,7 @@ def submit_order_attachment(
                         "plate_number": veh_plate,
                         "order_code": ord_code,
                         "actor": actor,
+                        "is_test_override": bool(zalo_info.get("is_test_override")),
                     }
                 else:
                     cur.execute(

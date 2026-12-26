@@ -41,9 +41,9 @@ class DispatchSupervisorScreen extends StatefulWidget {
   @visibleForTesting
   static List<dynamic>? debugShiftHistoryDataSource;
 
-  /// Điểm neo kiểm thử xuất Excel đơn hàng (null trong production -> gọi AdminService & FilePicker).
+  /// Điểm neo kiểm thử xuất Excel báo cáo giao hàng theo khoảng ngày (null trong production -> gọi AdminService & FilePicker).
   @visibleForTesting
-  static Future<String?> Function(List<int> orderIds)?
+  static Future<String?> Function(DateTime startDate, DateTime endDate)?
       debugExportOrdersExcelHandler;
 
   /// Điểm neo kiểm thử nạp danh sách đơn hàng mẫu (null trong production -> gọi API).
@@ -1085,33 +1085,297 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
         _orderEndDate != null;
   }
 
-  Future<void> _exportOrdersToExcel(List<dynamic> filteredOrders) async {
+  String _formatDateVi(DateTime d) =>
+      '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
+
+  Future<void> _openExportOrdersExcelDialog() async {
     if (_exportingOrdersExcel) return;
-    if (filteredOrders.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Không có đơn hàng nào để xuất ra file Excel.'),
-          backgroundColor: Colors.orange,
-        ),
-      );
-      return;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    DateTime startDate = _orderStartDate != null
+        ? DateTime(
+            _orderStartDate!.year,
+            _orderStartDate!.month,
+            _orderStartDate!.day,
+          )
+        : DateTime(today.year, today.month, 1);
+    DateTime endDate = _orderEndDate != null
+        ? DateTime(_orderEndDate!.year, _orderEndDate!.month, _orderEndDate!.day)
+        : today;
+    if (startDate.isAfter(endDate)) {
+      endDate = startDate;
     }
 
-    final orderIds = <int>[];
-    for (final item in filteredOrders) {
-      if (item is Map) {
-        final rawId = item['id'];
-        final parsed = rawId is int ? rawId : int.tryParse('${rawId ?? ''}');
-        if (parsed != null) orderIds.add(parsed);
-      }
-    }
+    final selectedRange = await showDialog<(DateTime, DateTime)>(
+      context: context,
+      builder: (dialogCtx) {
+        String? errorMsg;
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final daysCount = endDate.difference(startDate).inDays + 1;
+
+            Future<void> pickDate({required bool isStart}) async {
+              final picked = await showDatePicker(
+                context: ctx,
+                initialDate: isStart ? startDate : endDate,
+                firstDate: DateTime(2020, 1, 1),
+                lastDate: DateTime(2035, 12, 31),
+                helpText: isStart ? 'CHỌN NGÀY BẮT ĐẦU' : 'CHỌN NGÀY KẾT THÚC',
+                cancelText: 'Hủy',
+                confirmText: 'Chọn',
+              );
+              if (picked == null) return;
+              final clean = DateTime(picked.year, picked.month, picked.day);
+              setDialogState(() {
+                if (isStart) {
+                  startDate = clean;
+                  if (endDate.isBefore(startDate)) endDate = startDate;
+                } else {
+                  endDate = clean;
+                  if (startDate.isAfter(endDate)) startDate = endDate;
+                }
+                errorMsg = endDate.difference(startDate).inDays > 366
+                    ? 'Khoảng thời gian xuất tối đa 366 ngày.'
+                    : null;
+              });
+            }
+
+            Widget buildDateField({
+              required Key key,
+              required String label,
+              required DateTime value,
+              required VoidCallback onTap,
+            }) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.black87,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  InkWell(
+                    key: key,
+                    onTap: onTap,
+                    borderRadius: BorderRadius.circular(4),
+                    child: Container(
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.grey.shade400),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.calendar_today_outlined,
+                            size: 16,
+                            color: Colors.blue.shade800,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _formatDateVi(value),
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.black87,
+                              ),
+                            ),
+                          ),
+                          Icon(
+                            Icons.arrow_drop_down,
+                            size: 20,
+                            color: Colors.grey.shade600,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            }
+
+            return AlertDialog(
+              backgroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(4),
+              ),
+              title: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE8F5E9),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Icon(
+                      Icons.table_view_outlined,
+                      color: Color(0xFF2E7D32),
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text(
+                      'Xuất báo cáo giao hàng Excel',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.black87,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Chọn thời gian bắt đầu và kết thúc để xuất file Excel theo mẫu 2 sheet (Sheet1 & Tổng hợp ngày).',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Colors.grey.shade700,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: buildDateField(
+                          key: const ValueKey('export_excel_start_date_button'),
+                          label: 'Từ ngày',
+                          value: startDate,
+                          onTap: () => pickDate(isStart: true),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: buildDateField(
+                          key: const ValueKey('export_excel_end_date_button'),
+                          label: 'Đến ngày',
+                          value: endDate,
+                          onTap: () => pickDate(isStart: false),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: errorMsg != null
+                          ? const Color(0xFFFFEBEE)
+                          : const Color(0xFFF1F8E9),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(
+                        color: errorMsg != null
+                            ? Colors.red.shade300
+                            : const Color(0xFFA5D6A7),
+                      ),
+                    ),
+                    child: Text(
+                      errorMsg ??
+                          'Kỳ báo cáo: ${_formatDateVi(startDate)} - ${_formatDateVi(endDate)} ($daysCount ngày)',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: errorMsg != null
+                            ? Colors.red.shade800
+                            : const Color(0xFF2E7D32),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              actions: [
+                SizedBox(
+                  height: 36,
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(76, 36),
+                      fixedSize: const Size.fromHeight(36),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                    onPressed: () => Navigator.of(dialogCtx).pop(),
+                    child: const Text(
+                      'Hủy',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  height: 36,
+                  child: ElevatedButton.icon(
+                    key: const ValueKey('export_excel_confirm_button'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF2E7D32),
+                      foregroundColor: Colors.white,
+                      minimumSize: const Size(110, 36),
+                      fixedSize: const Size.fromHeight(36),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                    onPressed: errorMsg != null
+                        ? null
+                        : () => Navigator.of(dialogCtx).pop((startDate, endDate)),
+                    icon: const Icon(Icons.download_outlined, size: 16),
+                    label: const Text(
+                      'Xuất Excel',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (selectedRange == null || !mounted) return;
+    await _exportOrdersToExcel(
+      startDate: selectedRange.$1,
+      endDate: selectedRange.$2,
+    );
+  }
+
+  Future<void> _exportOrdersToExcel({
+    required DateTime startDate,
+    required DateTime endDate,
+  }) async {
+    if (_exportingOrdersExcel) return;
+    final rangeLabel = startDate == endDate
+        ? _formatDateVi(startDate)
+        : '${_formatDateVi(startDate)} - ${_formatDateVi(endDate)}';
 
     setState(() => _exportingOrdersExcel = true);
     try {
       final debugHandler =
           DispatchSupervisorScreen.debugExportOrdersExcelHandler;
       if (debugHandler != null) {
-        final savedPath = await debugHandler(orderIds);
+        final savedPath = await debugHandler(startDate, endDate);
         if (!mounted) return;
         if (savedPath != null && savedPath.isNotEmpty) {
           final messenger = ScaffoldMessenger.of(context);
@@ -1119,7 +1383,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           messenger.showSnackBar(
             SnackBar(
               content: Text(
-                'Đã xuất ${orderIds.length} đơn hàng (kèm thông tin khách hàng) ra file Excel: $savedPath',
+                'Đã xuất báo cáo giao hàng ($rangeLabel) ra file Excel: $savedPath',
               ),
               backgroundColor: Colors.green.shade700,
             ),
@@ -1131,9 +1395,11 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       final res = await runWithLoadingDialog(
         context,
         () => AdminService.exportOrdersExcel(
-          orderIds: _hasActiveOrderFilters ? orderIds : null,
+          startDate: startDate,
+          endDate: endDate,
+          template: 'delivery_report',
         ),
-        message: 'Đang xuất file Excel...',
+        message: 'Đang xuất báo cáo Excel ($rangeLabel)...',
       );
       if (!mounted) return;
       if (res['ok'] != true || res['bytes'] is! Uint8List) {
@@ -1148,10 +1414,10 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
 
       final Uint8List bytes = res['bytes'] as Uint8List;
       final String filename =
-          (res['filename'] ?? 'Don_Hang_Van_Tai.xlsx').toString();
+          (res['filename'] ?? 'Bao_Cao_Giao_Hang.xlsx').toString();
 
       final savedPath = await FilePicker.platform.saveFile(
-        dialogTitle: 'Lưu file Excel danh sách đơn hàng',
+        dialogTitle: 'Lưu báo cáo giao hàng Excel',
         fileName: filename,
         type: FileType.custom,
         allowedExtensions: const ['xlsx'],
@@ -1166,7 +1432,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            'Đã xuất ${filteredOrders.length} đơn hàng (kèm thông tin khách hàng) ra file Excel: $savedPath',
+            'Đã xuất báo cáo giao hàng ($rangeLabel) ra file Excel: $savedPath',
           ),
           backgroundColor: Colors.green.shade700,
         ),
@@ -2139,7 +2405,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                           if (canManageOrders)
                             Tooltip(
                               message:
-                                  "Xuất danh sách đơn hàng đang hiển thị (kèm đầy đủ thông tin khách hàng) ra file Excel (.xlsx)",
+                                  "Chọn khoảng thời gian để xuất báo cáo giao hàng Excel (.xlsx) theo mẫu 2 sheet",
                               child: SizedBox(
                                 height: kControlHeight,
                                 child: OutlinedButton.icon(
@@ -2192,9 +2458,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                   ),
                                   onPressed: _exportingOrdersExcel
                                       ? null
-                                      : () => _exportOrdersToExcel(
-                                          filteredOrders,
-                                        ),
+                                      : _openExportOrdersExcelDialog,
                                 ),
                               ),
                             ),
