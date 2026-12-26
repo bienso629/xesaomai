@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/admin_service.dart';
@@ -91,11 +92,25 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
           roles.contains('dispatcher');
 
       if (state.pendingDeliverySyncCount > 0) {
-        await state.syncOfflineDeliveryQueue();
+        unawaited(
+          state.syncOfflineDeliveryQueue().then((batch) {
+            if (mounted && batch.uploadedCount > 0) {
+              _loadData();
+            }
+          }),
+        );
       }
+      final driverPlate = state.selectedPlate.trim();
       final results = await Future.wait<List<dynamic>?>([
         AdminService.fetchVehiclesOrNull(),
-        AdminService.fetchOrdersOrNull(),
+        AdminService.fetchOrdersOrNull(
+          plateNumber: (!isGasOrMechanicOrManager && driverPlate.isNotEmpty)
+              ? driverPlate
+              : null,
+          driverId: !isGasOrMechanicOrManager ? currentUserId : null,
+          matchPlateOrDriver: !isGasOrMechanicOrManager,
+          compact: true,
+        ),
       ]);
 
       final vehiclesRaw = results[0];

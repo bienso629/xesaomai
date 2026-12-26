@@ -22,7 +22,9 @@ class _RealtimeHeaderNotificationBellState
     extends State<RealtimeHeaderNotificationBell>
     with SingleTickerProviderStateMixin {
   Timer? _timer;
+  Timer? _initialDelayTimer;
   bool _isLoading = false;
+  bool _isSilentFetchInFlight = false;
   bool _isPanelOpen = false;
   List<dynamic> _inspections = [];
   List<dynamic> _orders = [];
@@ -68,14 +70,26 @@ class _RealtimeHeaderNotificationBellState
       }
     });
 
-    _fetchData();
-    _timer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (mounted) _fetchData(silent: true);
-    });
+    final bool isManager = _isManagementUser(context.read<AppState>());
+    if (isManager) {
+      _fetchData();
+    } else {
+      // Tài xế: nhường luồng mở màn chính tải trước, sau đó mới đồng bộ chuông
+      _initialDelayTimer = Timer(const Duration(milliseconds: 600), () {
+        if (mounted) _fetchData(silent: true);
+      });
+    }
+    _timer = Timer.periodic(
+      Duration(seconds: isManager ? 15 : 30),
+      (_) {
+        if (mounted) _fetchData(silent: true);
+      },
+    );
   }
 
   @override
   void dispose() {
+    _initialDelayTimer?.cancel();
     _timer?.cancel();
     if (_isPanelOpen) {
       _slidePanelOverlay?.remove();
@@ -87,19 +101,47 @@ class _RealtimeHeaderNotificationBellState
   }
 
   Future<void> _fetchData({bool silent = false}) async {
-    if (_isLoading && !silent) return;
+    if (_isSilentFetchInFlight || (_isLoading && !silent)) return;
+    _isSilentFetchInFlight = true;
     if (!silent) setState(() => _isLoading = true);
     try {
+      final state = context.read<AppState>();
+      final bool isManager = _isManagementUser(state);
+      final String myPlate = state.selectedPlate.trim();
+      final int? myUserId = state.currentUserId;
+
       final results = await Future.wait([
-        AdminService.fetchInspections(),
-        AdminService.fetchOrdersOrNull(),
-        AdminService.fetchFuelRequests(limit: 50),
-        AdminService.fetchBreakdowns(limit: 80),
-        AdminService.fetchRestRequests(limit: 50),
+        isManager
+            ? AdminService.fetchInspections()
+            : AdminService.fetchInspectionsOrNull(
+                plateNumber: myPlate.isNotEmpty ? myPlate : null,
+                driverId: myUserId,
+                matchPlateOrDriver: true,
+                limit: 30,
+              ),
+        isManager
+            ? AdminService.fetchOrdersOrNull(compact: true)
+            : AdminService.fetchOrdersOrNull(
+                plateNumber: myPlate.isNotEmpty ? myPlate : null,
+                driverId: myUserId,
+                matchPlateOrDriver: true,
+                compact: true,
+                limit: 60,
+              ),
+        AdminService.fetchFuelRequests(
+          plateNumber: (!isManager && myPlate.isNotEmpty) ? myPlate : null,
+          limit: isManager ? 50 : 20,
+        ),
+        AdminService.fetchBreakdowns(
+          plateNumber: (!isManager && myPlate.isNotEmpty) ? myPlate : null,
+          limit: isManager ? 80 : 20,
+        ),
+        AdminService.fetchRestRequests(
+          plateNumber: (!isManager && myPlate.isNotEmpty) ? myPlate : null,
+          limit: isManager ? 50 : 20,
+        ),
       ]);
       if (mounted) {
-        final state = context.read<AppState>();
-        await state.ensureReadNotificationsLoaded();
         final nextInspections = results[0] ?? const <dynamic>[];
         final nextOrders = results[1];
         setState(() {
@@ -122,6 +164,8 @@ class _RealtimeHeaderNotificationBellState
       }
     } catch (_) {
       if (mounted && !silent) setState(() => _isLoading = false);
+    } finally {
+      _isSilentFetchInFlight = false;
     }
   }
 

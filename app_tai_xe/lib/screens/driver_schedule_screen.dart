@@ -44,6 +44,7 @@ class DriverScheduleScreen extends StatefulWidget {
 class _DriverScheduleScreenState extends State<DriverScheduleScreen>
     with WidgetsBindingObserver {
   bool _isLoadingData = true;
+  bool _isLoadInFlight = false;
   bool _isResting = false;
   bool _isSendingRest = false;
   bool _isBrokenDown = false;
@@ -60,7 +61,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _bootstrapOfflineAndLoad();
-    _gpsRefreshTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+    _gpsRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted) {
         _loadDriverData(silent: true);
       }
@@ -71,7 +72,16 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
     final state = context.read<AppState>();
     await state.hydrateOfflineDeliveryState();
     if (!mounted) return;
-    await _loadDriverData();
+    final bool hasWarmCache =
+        state.hasCachedDriverSnapshot ||
+        state.activeOrder != null ||
+        state.currentTrip != null;
+    if (hasWarmCache && _isLoadingData) {
+      setState(() {
+        _isLoadingData = false;
+      });
+    }
+    await _loadDriverData(silent: hasWarmCache);
   }
 
   @override
@@ -97,6 +107,8 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
   }
 
   Future<void> _loadDriverData({bool silent = false}) async {
+    if (_isLoadInFlight) return;
+    _isLoadInFlight = true;
     if (!silent) {
       setState(() {
         _isLoadingData = true;
@@ -105,22 +117,47 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
 
     try {
       final state = context.read<AppState>();
+      // Đồng bộ hàng đợi ảnh offline ở nền, tuyệt đối không chặn việc mở màn Lịch trình
       if (state.pendingDeliverySyncCount > 0) {
-        await state.syncOfflineDeliveryQueue();
-        if (!mounted) return;
+        unawaited(
+          state.syncOfflineDeliveryQueue().then((batch) {
+            if (mounted && batch.uploadedCount > 0) {
+              _loadDriverData(silent: true);
+            }
+          }),
+        );
       }
 
+      final myUserId = state.currentUserId;
+      final myUsername = (state.currentUsername ?? '').trim().toLowerCase();
+      final initialPlate = state.selectedPlate.trim();
+
+      // Gộp các request độc lập chạy song song một lượt thay vì xếp hàng 4 tầng tuần tự
       final results = await Future.wait<dynamic>([
         AdminService.fetchVehiclesOrNull(includeInactive: true),
-        AdminService.fetchOrdersOrNull(),
+        AdminService.fetchOrdersOrNull(
+          plateNumber: initialPlate.isNotEmpty ? initialPlate : null,
+          driverId: myUserId,
+          matchPlateOrDriver: true,
+          compact: true,
+        ),
         AdminService.fetchGasStations(),
+        state.refreshInspectionApprovalStatus(),
+        initialPlate.isNotEmpty
+            ? AdminService.fetchActiveFuelRequest(initialPlate)
+            : Future<Map<String, dynamic>?>.value(null),
+        initialPlate.isNotEmpty
+            ? AdminService.fetchActiveRestRequest(initialPlate)
+            : Future<Map<String, dynamic>?>.value(null),
       ]);
 
       if (!mounted) return;
 
       final List<dynamic>? allVehiclesOrNull = results[0] as List<dynamic>?;
-      final List<dynamic>? allOrdersOrNull = results[1] as List<dynamic>?;
+      List<dynamic>? allOrdersOrNull = results[1] as List<dynamic>?;
       final List<dynamic> allGasStations = results[2] as List<dynamic>;
+      Map<String, dynamic>? fuelInfo = results[4] as Map<String, dynamic>?;
+      Map<String, dynamic>? restInfo = results[5] as Map<String, dynamic>?;
 
       // Mất kết nối mạng / timeout: giữ nguyên đơn hàng & trạng thái đã lưu dưới máy
       // để tài xế vẫn tiếp tục chụp 4 bước offline không bị mất chuyến.
@@ -137,9 +174,6 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
       }
 
       final allVehicles = allVehiclesOrNull;
-      final allOrders = allOrdersOrNull;
-      final myUserId = state.currentUserId;
-      final myUsername = (state.currentUsername ?? '').trim().toLowerCase();
 
       // Lọc danh sách xe mà tài xế này được chỉ định quản lý (default_driver_id hoặc driver_username)
       final assignedVehicles = allVehicles.where((v) {
@@ -156,6 +190,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
       }).toList();
 
       // Nếu tài xế có xe chỉ định và xe đang chọn trong AppState chưa khớp, tự động gán xe chỉ định đầu tiên
+      bool plateChanged = false;
       if (assignedVehicles.isNotEmpty) {
         final assignedPlates = assignedVehicles.map((v) => v['plate_number'].toString()).toList();
         if (!assignedPlates.contains(state.selectedPlate)) {
@@ -164,16 +199,38 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
           if (firstPlate.contains("772")) vType = VehicleType.shacman;
           if (firstPlate.contains("441")) vType = VehicleType.daewoo;
           state.setVehicle(firstPlate, vType);
+          plateChanged = true;
         }
       }
 
-      // Đồng bộ trạng thái Kiểm tra xe & Duyệt Nhận Chuyến của xe đang chọn từ server
-      await state.refreshInspectionApprovalStatus();
-      if (!mounted) return;
+      // Chỉ tải lại nhóm API phụ thuộc biển số nếu biển số thực tế khác với biển ban đầu
+      final activePlate = state.selectedPlate.trim();
+      if (plateChanged) {
+        final refreshed = await Future.wait<dynamic>([
+          AdminService.fetchOrdersOrNull(
+            plateNumber: activePlate.isNotEmpty ? activePlate : null,
+            driverId: myUserId,
+            matchPlateOrDriver: true,
+            compact: true,
+          ),
+          state.refreshInspectionApprovalStatus(),
+          activePlate.isNotEmpty
+              ? AdminService.fetchActiveFuelRequest(activePlate)
+              : Future<Map<String, dynamic>?>.value(null),
+          activePlate.isNotEmpty
+              ? AdminService.fetchActiveRestRequest(activePlate)
+              : Future<Map<String, dynamic>?>.value(null),
+        ]);
+        if (!mounted) return;
+        allOrdersOrNull = (refreshed[0] as List<dynamic>?) ?? allOrdersOrNull;
+        fuelInfo = refreshed[2] as Map<String, dynamic>?;
+        restInfo = refreshed[3] as Map<String, dynamic>?;
+      }
+
+      final allOrders = allOrdersOrNull;
 
       // Chỉ khi xe ĐÃ ĐƯỢC DUYỆT NHẬN CHUYẾN (isApprovedByDispatcher == true)
       // mới cho phép lấy đơn hàng do Điều phối viên gắn cho xe/tài xế
-      final activePlate = state.selectedPlate;
       List<dynamic> driverOrders = [];
       if (state.isApprovedByDispatcher) {
         driverOrders = allOrders.where((o) {
@@ -246,31 +303,23 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
       Map<String, dynamic>? activeFuelReq;
       Map<String, dynamic>? latestFuelReq;
       Map<String, dynamic>? activeRestReq;
-      if (selected.trim().isNotEmpty) {
-        final reqResults = await Future.wait([
-          AdminService.fetchActiveFuelRequest(selected),
-          AdminService.fetchActiveRestRequest(selected),
-        ]);
-        final fuelInfo = reqResults[0];
-        final restInfo = reqResults[1];
-        if (fuelInfo != null) {
-          if (fuelInfo['active_request'] is Map) {
-            activeFuelReq = Map<String, dynamic>.from(
-              fuelInfo['active_request'] as Map,
-            );
-          }
-          if (fuelInfo['latest_request'] is Map) {
-            latestFuelReq = Map<String, dynamic>.from(
-              fuelInfo['latest_request'] as Map,
-            );
-          }
+      if (fuelInfo != null) {
+        if (fuelInfo['active_request'] is Map) {
+          activeFuelReq = Map<String, dynamic>.from(
+            fuelInfo['active_request'] as Map,
+          );
         }
-        if (restInfo != null) {
-          if (restInfo['active_request'] is Map) {
-            activeRestReq = Map<String, dynamic>.from(
-              restInfo['active_request'] as Map,
-            );
-          }
+        if (fuelInfo['latest_request'] is Map) {
+          latestFuelReq = Map<String, dynamic>.from(
+            fuelInfo['latest_request'] as Map,
+          );
+        }
+      }
+      if (restInfo != null) {
+        if (restInfo['active_request'] is Map) {
+          activeRestReq = Map<String, dynamic>.from(
+            restInfo['active_request'] as Map,
+          );
         }
       }
       if (!mounted) return;
@@ -286,13 +335,15 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
         _isLoadingData = false;
       });
 
-      await state.refreshCurrentVehicleGps();
+      unawaited(state.refreshCurrentVehicleGps());
     } catch (_) {
       if (mounted) {
         setState(() {
           _isLoadingData = false;
         });
       }
+    } finally {
+      _isLoadInFlight = false;
     }
   }
 

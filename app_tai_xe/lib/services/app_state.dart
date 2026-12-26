@@ -186,7 +186,12 @@ class AppState extends ChangeNotifier {
   int offlineDeliverySyncVersion = 0;
   bool _offlineHydratedForCurrentUser = false;
   String _offlineHydratedUserKey = '';
+  bool _hasCachedDriverSnapshot = false;
+  Future<void>? _inFlightApprovalSync;
+  String _inFlightApprovalPlate = '';
   Timer? _offlineSyncTimer;
+
+  bool get hasCachedDriverSnapshot => _hasCachedDriverSnapshot;
 
   // Lịch sử vi phạm & tuân thủ
   int uninspectedMoveViolations = 0;
@@ -195,7 +200,6 @@ class AppState extends ChangeNotifier {
     : offlineDeliveryQueue =
           offlineDeliveryQueue ?? OfflineDeliveryQueueService() {
     currentTrip = null;
-    initQuanLyXeData();
   }
 
   @override
@@ -262,6 +266,7 @@ class AppState extends ChangeNotifier {
     await offlineDeliveryQueue.load();
     final snapshot = await offlineDeliveryQueue.loadDriverSnapshot(userKey);
     bool changed = false;
+    _hasCachedDriverSnapshot = snapshot != null;
 
     if (snapshot != null && currentTrip == null && activeOrder == null) {
       if (snapshot.selectedPlate.isNotEmpty) {
@@ -739,17 +744,36 @@ class AppState extends ChangeNotifier {
   /// (từ Thứ Bảy đến hết Thứ Sáu kế tiếp), thay vì duyệt lại mỗi ngày.
   /// Xe chỉ đủ điều kiện chạy khi server trả flag_status == 'approved'
   /// (tức Điều phối viên đã bấm "Duyệt Nhận Chuyến").
-  Future<void> refreshInspectionApprovalStatus() async {
+  Future<void> refreshInspectionApprovalStatus() {
+    final targetPlate = selectedPlate;
+    final existing = _inFlightApprovalSync;
+    if (existing != null && _inFlightApprovalPlate == targetPlate) {
+      return existing;
+    }
+
+    final future = _runRefreshInspectionApprovalStatus(targetPlate);
+    _inFlightApprovalPlate = targetPlate;
+    _inFlightApprovalSync = future;
+    future.whenComplete(() {
+      if (identical(_inFlightApprovalSync, future)) {
+        _inFlightApprovalSync = null;
+        _inFlightApprovalPlate = '';
+      }
+    });
+    return future;
+  }
+
+  Future<void> _runRefreshInspectionApprovalStatus(String targetPlate) async {
     try {
       final DateTime cycleSaturday = inspectionCycleSaturday();
       final String cycleStr =
           "${cycleSaturday.year.toString().padLeft(4, '0')}-${cycleSaturday.month.toString().padLeft(2, '0')}-${cycleSaturday.day.toString().padLeft(2, '0')}";
       final data = await AdminService.fetchInspectionsOrNull(
         date: cycleStr,
-        plateNumber: selectedPlate,
+        plateNumber: targetPlate,
       );
-      if (data == null) {
-        // Mất mạng / timeout: giữ nguyên trạng thái duyệt & chuyến hàng đang lưu cục bộ
+      if (data == null || targetPlate != selectedPlate) {
+        // Mất mạng / timeout hoặc đã đổi xe: giữ nguyên trạng thái duyệt & chuyến hàng cục bộ
         return;
       }
       bool approved = false;

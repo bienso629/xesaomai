@@ -86,7 +86,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState lifecycle) {
-    if (lifecycle == AppLifecycleState.resumed && mounted) {
+    // Màn Lịch trình xe (_currentRoot == 4) tự xử lý sync offline + refresh khi resume
+    if (lifecycle == AppLifecycleState.resumed &&
+        mounted &&
+        _currentRoot != 4) {
       unawaited(context.read<AppState>().syncOfflineDeliveryQueue(force: true));
     }
   }
@@ -220,14 +223,16 @@ class _MainNavigationScreenState extends State<MainNavigationScreen>
         } else {
           state.setRole(UserRole.manager);
         }
-        // Đồng bộ ngay 1 lần khi mở app
-        state.refreshInspectionApprovalStatus();
+        // Màn Lịch trình xe (_currentRoot == 4) tự đồng bộ song song khi khởi tạo để tránh bắn trùng
+        if (_currentRoot != 4) {
+          state.refreshInspectionApprovalStatus();
+        }
       }
     });
 
     // Đồng bộ định kỳ 30 giây/lần để bắt kịp lúc Điều phối bấm "Duyệt Nhận Chuyến"
     _approvalSyncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) {
+      if (mounted && _currentRoot != 4) {
         context.read<AppState>().refreshInspectionApprovalStatus();
       }
     });

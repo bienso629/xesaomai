@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'auth_service.dart';
 import '../config/api_config.dart';
@@ -52,26 +52,63 @@ class AdminService {
     };
   }
 
-  /// Gộp các request `/orders` gọi đồng thời (ví dụ DispatchSupervisorScreen +
-  /// RealtimeHeaderNotificationBell) để không tải trùng payload lớn 2 lần liền.
-  static Future<List<dynamic>?>? _inFlightOrdersRequest;
+  static List<dynamic>? _decodeJsonListUtf8(Uint8List bytes) {
+    if (bytes.isEmpty) return null;
+    final decoded = jsonDecode(utf8.decode(bytes));
+    return decoded is List<dynamic> ? decoded : null;
+  }
+
+  /// Gộp các request `/orders` gọi đồng thời theo đúng bộ tham số truy vấn
+  /// để tránh tải trùng payload lớn mà không lẫn giữa truy vấn lọc và toàn bảng.
+  static final Map<String, Future<List<dynamic>?>> _inFlightOrdersRequests = {};
 
   /// Lấy danh sách đơn hàng thực tế; trả về `null` nếu lỗi mạng/timeout/non-200
   /// để màn hình phân biệt rõ lỗi tải với trạng thái thật sự không có đơn hàng.
-  static Future<List<dynamic>?> fetchOrdersOrNull({bool forceRefresh = false}) {
-    final existing = _inFlightOrdersRequest;
+  static Future<List<dynamic>?> fetchOrdersOrNull({
+    bool forceRefresh = false,
+    String? plateNumber,
+    int? driverId,
+    bool matchPlateOrDriver = false,
+    bool compact = false,
+    int? limit,
+  }) {
+    final queryParams = <String, String>{};
+    if (plateNumber != null && plateNumber.trim().isNotEmpty) {
+      queryParams['plate_number'] = plateNumber.trim();
+    }
+    if (driverId != null) {
+      queryParams['driver_id'] = '$driverId';
+    }
+    if (matchPlateOrDriver) {
+      queryParams['match_plate_or_driver'] = 'true';
+    }
+    if (compact) {
+      queryParams['compact'] = 'true';
+    }
+    if (limit != null && limit > 0) {
+      queryParams['limit'] = '$limit';
+    }
+    final uri = queryParams.isEmpty
+        ? Uri.parse('$baseUrl/orders')
+        : Uri.parse('$baseUrl/orders').replace(queryParameters: queryParams);
+    final cacheKey = uri.toString();
+
+    final existing = _inFlightOrdersRequests[cacheKey];
     if (!forceRefresh && existing != null) return existing;
 
     final future = () async {
       try {
         final res = await http
-            .get(Uri.parse('$baseUrl/orders'), headers: await _headers())
+            .get(uri, headers: await _headers())
             .timeout(const Duration(seconds: 30));
 
         await _checkUnauthorized(res);
         if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-          final decoded = jsonDecode(utf8.decode(res.bodyBytes));
-          if (decoded is List<dynamic>) {
+          // Giải mã payload lớn (>100KB) trên isolate riêng để không khựng UI trên mobile
+          final decoded = res.bodyBytes.length > 100000
+              ? await compute(_decodeJsonListUtf8, res.bodyBytes)
+              : _decodeJsonListUtf8(res.bodyBytes);
+          if (decoded != null) {
             return decoded;
           }
         }
@@ -79,10 +116,10 @@ class AdminService {
       return null;
     }();
 
-    _inFlightOrdersRequest = future;
+    _inFlightOrdersRequests[cacheKey] = future;
     future.whenComplete(() {
-      if (identical(_inFlightOrdersRequest, future)) {
-        _inFlightOrdersRequest = null;
+      if (identical(_inFlightOrdersRequests[cacheKey], future)) {
+        _inFlightOrdersRequests.remove(cacheKey);
       }
     });
     return future;
@@ -2100,33 +2137,70 @@ class AdminService {
     return [];
   }
 
+  static final Map<String, Future<List<dynamic>?>>
+      _inFlightInspectionsRequests = {};
+
   /// Lấy danh sách kiểm tra xe của tài xế; trả về `null` nếu lỗi mạng/timeout/non-200
   /// để AppState không xóa nhầm trạng thái duyệt & chuyến hàng đang lưu offline.
   static Future<List<dynamic>?> fetchInspectionsOrNull({
     String? date,
     String? plateNumber,
-  }) async {
-    try {
-      String url = '$baseUrl/inspections?';
-      if (date != null && date.isNotEmpty) {
-        url += 'date=$date&';
-      }
-      if (plateNumber != null && plateNumber.isNotEmpty) {
-        url += 'plate_number=${Uri.encodeComponent(plateNumber)}&';
-      }
-      final res = await http
-          .get(Uri.parse(url), headers: await _headers())
-          .timeout(const Duration(seconds: 20));
+    int? driverId,
+    bool matchPlateOrDriver = false,
+    int? limit,
+    bool forceRefresh = false,
+  }) {
+    final queryParams = <String, String>{};
+    if (date != null && date.isNotEmpty) {
+      queryParams['date'] = date;
+    }
+    if (plateNumber != null && plateNumber.isNotEmpty) {
+      queryParams['plate_number'] = plateNumber;
+    }
+    if (driverId != null) {
+      queryParams['driver_id'] = '$driverId';
+    }
+    if (matchPlateOrDriver) {
+      queryParams['match_plate_or_driver'] = 'true';
+    }
+    if (limit != null && limit > 0) {
+      queryParams['limit'] = '$limit';
+    }
+    final uri = queryParams.isEmpty
+        ? Uri.parse('$baseUrl/inspections')
+        : Uri.parse('$baseUrl/inspections')
+            .replace(queryParameters: queryParams);
+    final cacheKey = uri.toString();
 
-      await _checkUnauthorized(res);
-      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
-        if (decoded is List<dynamic>) {
-          return decoded;
+    final existing = _inFlightInspectionsRequests[cacheKey];
+    if (!forceRefresh && existing != null) return existing;
+
+    final future = () async {
+      try {
+        final res = await http
+            .get(uri, headers: await _headers())
+            .timeout(const Duration(seconds: 20));
+
+        await _checkUnauthorized(res);
+        if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+          final decoded = res.bodyBytes.length > 100000
+              ? await compute(_decodeJsonListUtf8, res.bodyBytes)
+              : _decodeJsonListUtf8(res.bodyBytes);
+          if (decoded != null) {
+            return decoded;
+          }
         }
+      } catch (_) {}
+      return null;
+    }();
+
+    _inFlightInspectionsRequests[cacheKey] = future;
+    future.whenComplete(() {
+      if (identical(_inFlightInspectionsRequests[cacheKey], future)) {
+        _inFlightInspectionsRequests.remove(cacheKey);
       }
-    } catch (_) {}
-    return null;
+    });
+    return future;
   }
 
   /// Lấy danh sách kiểm tra xe 5 ảnh của tài xế

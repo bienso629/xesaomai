@@ -19,6 +19,8 @@ import requests
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional, List, Any
 import psycopg2
+from psycopg2 import extensions as pg_extensions
+from psycopg2 import pool as pg_pool
 from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, WebSocket, WebSocketDisconnect, Body, Query, Request
 from fastapi.staticfiles import StaticFiles
@@ -116,7 +118,7 @@ app = FastAPI(
     openapi_url="/openapi.json" if _ENABLE_API_DOCS else None,
 )
 
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -139,9 +141,98 @@ app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 DB_URL = os.getenv("DATABASE_URL", "postgres://taxi_user:taxi_password_2026@postgres:5432/taxi_logistics")
 
+_DB_POOL_MIN = max(1, int(os.getenv("DB_POOL_MIN", "2")))
+_DB_POOL_MAX = max(_DB_POOL_MIN, int(os.getenv("DB_POOL_MAX", "20")))
+_DB_POOL = None
+_DB_POOL_LOCK = threading.Lock()
+
+
+class _PooledConnection:
+    """Wrapper nhẹ quanh connection từ ThreadedConnectionPool để .close() trả về pool an toàn."""
+
+    def __init__(self, pool_obj, raw_conn):
+        self._pool = pool_obj
+        self._conn = raw_conn
+        self._released = False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    @property
+    def closed(self):
+        return 1 if self._released else self._conn.closed
+
+    @property
+    def autocommit(self):
+        return self._conn.autocommit
+
+    @autocommit.setter
+    def autocommit(self, value):
+        self._conn.autocommit = value
+
+    def close(self):
+        if self._released:
+            return
+        self._released = True
+        conn = self._conn
+        pool_obj = self._pool
+        discard = bool(getattr(conn, "closed", 1))
+        if not discard:
+            try:
+                if getattr(conn, "status", None) not in (None, pg_extensions.STATUS_READY):
+                    conn.rollback()
+                if getattr(conn, "autocommit", False):
+                    conn.autocommit = False
+            except Exception:
+                discard = True
+        try:
+            pool_obj.putconn(conn, close=discard)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            if exc_type is not None and not self._conn.closed:
+                self._conn.rollback()
+        finally:
+            self.close()
+        return False
+
+
+def _get_db_pool():
+    global _DB_POOL
+    if _DB_POOL is not None:
+        return _DB_POOL
+    with _DB_POOL_LOCK:
+        if _DB_POOL is None:
+            _DB_POOL = pg_pool.ThreadedConnectionPool(
+                _DB_POOL_MIN,
+                _DB_POOL_MAX,
+                DB_URL,
+                cursor_factory=RealDictCursor,
+            )
+    return _DB_POOL
+
+
 def get_db():
-    conn = psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
-    return conn
+    try:
+        pool_obj = _get_db_pool()
+        raw_conn = pool_obj.getconn()
+        if getattr(raw_conn, "closed", 1):
+            try:
+                pool_obj.putconn(raw_conn, close=True)
+            except Exception:
+                pass
+            raw_conn = pool_obj.getconn()
+        return _PooledConnection(pool_obj, raw_conn)
+    except Exception:
+        return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
 
 # Helper tính khoảng cách Haversine (mét) giữa 2 tọa độ
 def haversine_distance(lat1, lon1, lat2, lon2):
@@ -8506,11 +8597,9 @@ def _validate_vehicle_driver(cur, driver_id: int, plate_number: Optional[str]):
 
 @app.get("/api/v1/vehicles")
 def get_vehicles(include_inactive: bool = False, current_user: dict = Depends(get_current_user)):
-    # Đội xe = đúng các xe trên Vietmap + Bình Anh (lỗi nhà cung cấp không làm hỏng danh sách).
-    # include_inactive=true (màn Đội xe): trả thêm xe Tạm ngừng hoạt động (đã từng có trên
-    # Vietmap / Bình Anh nhưng nay không còn). Mặc định chỉ trả xe đang hoạt động,
-    # để các ô chọn xe khi tạo đơn hàng không hiện xe đã ngừng.
-    sync_fleet_vehicles()
+    # Đội xe = đúng các xe trên Vietmap + Bình Anh (đồng bộ nền để không chặn HTTP request).
+    # include_inactive=true (màn Đội xe): trả thêm xe Tạm ngừng hoạt động. Mặc định chỉ trả xe đang hoạt động.
+    _dispatch_fleet_sync_background()
     conn = get_db()
     cur = conn.cursor()
     # include_inactive=true: trả TOÀN BỘ đội xe (đang hoạt động + báo nghỉ + ngừng hoạt động),
@@ -9607,6 +9696,33 @@ QUANLYXE_API_KEY = os.getenv("QUANLYXE_API_KEY", "").strip()
 FLEET_SYNC_SECONDS = 60
 _fleet_sync = {"at": None}
 _fleet_sync_lock = threading.Lock()
+_fleet_sync_bg_running = False
+_fleet_sync_bg_guard = threading.Lock()
+
+
+def _dispatch_fleet_sync_background():
+    """Kích hoạt đồng bộ đội xe Vietmap + Bình Anh ở nền, không giữ HTTP request GET /vehicles."""
+    global _fleet_sync_bg_running
+    now = datetime.now(timezone.utc)
+    last = _fleet_sync["at"]
+    if last is not None and (now - last).total_seconds() < FLEET_SYNC_SECONDS:
+        return
+    with _fleet_sync_bg_guard:
+        if _fleet_sync_bg_running:
+            return
+        _fleet_sync_bg_running = True
+
+    def _worker():
+        global _fleet_sync_bg_running
+        try:
+            sync_fleet_vehicles(force=False)
+        except Exception as exc:
+            print(f"[fleet] Lỗi đồng bộ nền đội xe: {exc}")
+        finally:
+            with _fleet_sync_bg_guard:
+                _fleet_sync_bg_running = False
+
+    threading.Thread(target=_worker, name="fleet-sync-bg", daemon=True).start()
 
 def _format_binhanh_plate(plate: str) -> str:
     # 50H16627 -> 50H-166.27 (cùng kiểu biển số đang dùng trong Đội xe)
@@ -12984,11 +13100,103 @@ def create_order(o: OrderCreate, current_user: dict = Depends(get_current_user))
         conn.close()
         raise HTTPException(status_code=400, detail=str(e))
 
+_ORDER_COMPACT_DROP_FIELDS = (
+    "weigh_slip_ocr_json",
+    "delivery_slip_ocr_json",
+    "weigh_slip_ocr_summary",
+    "delivery_slip_ocr_summary",
+)
+
+_NON_RESTRICTED_ORDER_ROLES = {"admin", "manager", "dispatcher", "mechanic", "gas_station"}
+
+
+def _is_driver_only_user(current_user: Optional[dict]) -> bool:
+    """True nếu user chỉ có quyền driver (không phải admin/quản lý/điều phối/kỹ thuật/cây dầu)."""
+    if not isinstance(current_user, dict):
+        return False
+    username = (current_user.get("username") or "").strip().lower()
+    if username == "admin":
+        return False
+    roles = {str(r).strip().lower() for r in (current_user.get("roles") or []) if r is not None}
+    if roles & _NON_RESTRICTED_ORDER_ROLES:
+        return False
+    return "driver" in roles
+
+
+def _fetch_driver_assigned_norm_plates(cur, user_id: Optional[int]) -> List[str]:
+    if user_id is None:
+        return []
+    cur.execute("SELECT plate_number FROM vehicles WHERE default_driver_id = %s", (user_id,))
+    rows = cur.fetchall() or []
+    plates = []
+    seen = set()
+    for r in rows:
+        raw_plate = r.get("plate_number") if isinstance(r, dict) else r[0]
+        norm = _normalize_plate(raw_plate)
+        if norm and norm not in seen:
+            seen.add(norm)
+            plates.append(norm)
+    return plates
+
+
 @app.get("/api/v1/orders")
-def get_orders(current_user: dict = Depends(get_current_user)):
+def get_orders(
+    plate_number: Optional[str] = None,
+    driver_id: Optional[int] = None,
+    match_plate_or_driver: bool = False,
+    compact: bool = False,
+    limit: Optional[int] = None,
+    current_user: dict = Depends(get_current_user),
+):
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("""
+    conditions = []
+    params = []
+    driver_only = _is_driver_only_user(current_user)
+    effective_compact = compact or driver_only
+
+    if driver_only:
+        uid = current_user.get("id")
+        my_norm_plates = _fetch_driver_assigned_norm_plates(cur, uid)
+        if my_norm_plates and uid is not None:
+            conditions.append(
+                "(o.assigned_driver_id = %s OR REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = ANY(%s))"
+            )
+            params.extend([uid, my_norm_plates])
+        elif uid is not None:
+            conditions.append("o.assigned_driver_id = %s")
+            params.append(uid)
+        else:
+            conditions.append("FALSE")
+    else:
+        norm_plate = _normalize_plate(plate_number) if plate_number and plate_number.strip() else ""
+        if match_plate_or_driver and norm_plate and driver_id is not None:
+            conditions.append(
+                "(REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s OR o.assigned_driver_id = %s)"
+            )
+            params.extend([norm_plate, driver_id])
+        else:
+            if norm_plate:
+                conditions.append(
+                    "REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s"
+                )
+                params.append(norm_plate)
+            if driver_id is not None:
+                conditions.append("o.assigned_driver_id = %s")
+                params.append(driver_id)
+
+    where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    order_sql = (
+        "ORDER BY CASE WHEN LOWER(COALESCE(o.status, '')) IN ('in_progress', 'in_transit', 'arrived', 'pumping', 'pumped', 'assigned') THEN 0 ELSE 1 END, o.id DESC"
+        if limit is not None
+        else "ORDER BY o.id DESC"
+    )
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = "LIMIT %s"
+        params.append(max(1, min(int(limit), 1000)))
+
+    cur.execute(f"""
         SELECT o.*, p.name as product_name, u.full_name as driver_name,
                COALESCE(NULLIF(o.receiver_name, ''), NULLIF(l.contact_person, ''), NULLIF(c.contact_person, '')) as resolved_receiver_name,
                COALESCE(NULLIF(o.receiver_phone, ''), NULLIF(l.phone, ''), NULLIF(l.mobile, ''), NULLIF(c.phone, '')) as resolved_receiver_phone,
@@ -13004,12 +13212,21 @@ def get_orders(current_user: dict = Depends(get_current_user)):
         LEFT JOIN users u ON o.assigned_driver_id = u.id
         LEFT JOIN customers c ON o.customer_code = c.code
         LEFT JOIN locations l ON (o.delivery_address = l.name OR o.delivery_address = l.address)
-        ORDER BY o.id DESC
-    """)
+        {where_sql}
+        {order_sql}
+        {limit_sql}
+    """, tuple(params))
     orders = cur.fetchall()
     cur.close()
     conn.close()
-    return [_attach_photo_geo_check(r) for r in orders]
+    result = []
+    for r in orders:
+        item = _attach_photo_geo_check(r)
+        if effective_compact and isinstance(item, dict):
+            for field in _ORDER_COMPACT_DROP_FIELDS:
+                item.pop(field, None)
+        result.append(item)
+    return result
 
 
 class OrderExportExcelRequest(BaseModel):
@@ -14015,7 +14232,14 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.get("/api/v1/inspections")
-def get_inspections(date: Optional[str] = None, plate_number: Optional[str] = None, current_user: dict = Depends(get_current_user)):
+def get_inspections(
+    date: Optional[str] = None,
+    plate_number: Optional[str] = None,
+    driver_id: Optional[int] = None,
+    match_plate_or_driver: bool = False,
+    limit: Optional[int] = None,
+    current_user: dict = Depends(get_current_user),
+):
     conn = get_db()
     cur = conn.cursor()
     query = """
@@ -14043,10 +14267,33 @@ def get_inspections(date: Optional[str] = None, plate_number: Optional[str] = No
         else:
             query += " AND (k.check_date = %s OR DATE(k.completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = %s)"
             params.extend([date, date])
-    if plate_number:
-        query += " AND k.plate_number ILIKE %s"
-        params.append(f"%{plate_number}%")
+    if _is_driver_only_user(current_user):
+        uid = current_user.get("id")
+        my_norm_plates = _fetch_driver_assigned_norm_plates(cur, uid)
+        if my_norm_plates and uid is not None:
+            query += (
+                " AND (k.driver_id = %s OR REPLACE(REPLACE(REPLACE(UPPER(COALESCE(k.plate_number, '')), '-', ''), '.', ''), ' ', '') = ANY(%s))"
+            )
+            params.extend([uid, my_norm_plates])
+        elif uid is not None:
+            query += " AND k.driver_id = %s"
+            params.append(uid)
+        else:
+            query += " AND FALSE"
+    elif match_plate_or_driver and plate_number and plate_number.strip() and driver_id is not None:
+        query += " AND (k.plate_number ILIKE %s OR k.driver_id = %s)"
+        params.extend([f"%{plate_number.strip()}%", driver_id])
+    else:
+        if plate_number:
+            query += " AND k.plate_number ILIKE %s"
+            params.append(f"%{plate_number}%")
+        if driver_id is not None:
+            query += " AND k.driver_id = %s"
+            params.append(driver_id)
     query += " ORDER BY k.id DESC"
+    if limit is not None:
+        query += " LIMIT %s"
+        params.append(max(1, min(int(limit), 500)))
     cur.execute(query, tuple(params))
     rows = cur.fetchall()
     cur.close()
