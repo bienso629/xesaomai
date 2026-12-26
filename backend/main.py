@@ -105,6 +105,11 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from microcache_module import (
+    cached_json_response,
+    invalidate_for_mutation_path,
+    invalidate_microcache,
+)
 
 # ----------------- FASTAPI INIT -----------------
 _ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").strip().lower() in ("1", "true", "yes")
@@ -133,6 +138,14 @@ async def _security_headers_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+
+@app.middleware("http")
+async def _microcache_invalidation_middleware(request: Request, call_next):
+    response = await call_next(request)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and response.status_code < 400:
+        invalidate_for_mutation_path(request.url.path)
     return response
 
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "/app/uploads")
@@ -1680,6 +1693,8 @@ def _rest_request_scheduler_tick(conn=None) -> dict:
                 plate=plate,
             )
         conn.commit()
+        if activated or completed:
+            invalidate_microcache("rest_requests", "orders", "inspections", "reports_summary")
     except Exception:
         try:
             conn.rollback()
@@ -6534,6 +6549,7 @@ def _verify_and_complete_order_from_zalo_message(
         except Exception:
             pass
         c2.commit()
+        invalidate_microcache("orders", "reports_summary")
         emitted_order_event = {
             "order_id": ord_id,
             "order_code": ord_code,
@@ -7797,6 +7813,7 @@ def _save_order_slip_ocr_result(
                     ),
                 )
         conn.commit()
+        invalidate_microcache("orders", "reports_summary")
     except Exception as e:
         print(f"[order_slip_ocr] Không lưu được kết quả OCR {ptype} đơn #{order_id}: {e}")
         if conn:
@@ -9022,48 +9039,59 @@ def get_vehicle_breakdowns(
     decision: Optional[str] = None,
     limit: int = 80,
     current_user: dict = Depends(get_current_user),
+    request: Request = None,
 ):
     """Lấy danh sách báo hỏng xe (bao_hong) cho chuông thông báo realtime & bảng điều hành."""
     roles = [str(r).strip().lower() for r in current_user.get("roles", [])]
     username = (current_user.get("username") or "").strip().lower()
     is_mgr = username == "admin" or any(r in ("admin", "manager", "dispatcher") for r in roles)
     safe_limit = max(1, min(int(limit or 80), 300))
+    cache_key = (
+        bool(is_mgr),
+        None if is_mgr else current_user.get("id"),
+        _normalize_plate(plate_number) if (plate_number and plate_number.strip()) else "",
+        (decision or "").strip().lower(),
+        safe_limit,
+    )
 
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        sql = """
-            SELECT b.*,
-                   COALESCE(u.full_name, u.username, 'Tài xế') AS driver_name,
-                   u.username AS driver_username,
-                   u.phone AS driver_phone,
-                   COALESCE(du.full_name, du.username) AS decided_by_name,
-                   v.status AS vehicle_status
-            FROM bao_hong b
-            LEFT JOIN users u ON b.driver_id = u.id
-            LEFT JOIN users du ON b.decided_by = du.id
-            LEFT JOIN vehicles v ON v.plate_number = b.plate_number
-            WHERE 1=1
-        """
-        params = []
-        if plate_number and plate_number.strip():
-            norm = _normalize_plate(plate_number)
-            sql += " AND REPLACE(REPLACE(REPLACE(UPPER(b.plate_number), '-', ''), '.', ''), ' ', '') = %s"
-            params.append(norm)
-        if decision and decision.strip().upper() != "ALL":
-            sql += " AND LOWER(COALESCE(b.decision, 'pending')) = %s"
-            params.append(decision.strip().lower())
-        if not is_mgr:
-            sql += " AND (b.driver_id = %s OR v.default_driver_id = %s)"
-            params.append(current_user.get("id"))
-            params.append(current_user.get("id"))
-        sql += " ORDER BY COALESCE(b.decided_at, b.created_at) DESC, b.id DESC LIMIT %s"
-        params.append(safe_limit)
-        cur.execute(sql, tuple(params))
-        return cur.fetchall()
-    finally:
-        cur.close()
-        conn.close()
+    def _build():
+        conn = get_db()
+        cur = conn.cursor()
+        try:
+            sql = """
+                SELECT b.*,
+                       COALESCE(u.full_name, u.username, 'Tài xế') AS driver_name,
+                       u.username AS driver_username,
+                       u.phone AS driver_phone,
+                       COALESCE(du.full_name, du.username) AS decided_by_name,
+                       v.status AS vehicle_status
+                FROM bao_hong b
+                LEFT JOIN users u ON b.driver_id = u.id
+                LEFT JOIN users du ON b.decided_by = du.id
+                LEFT JOIN vehicles v ON v.plate_number = b.plate_number
+                WHERE 1=1
+            """
+            params = []
+            if plate_number and plate_number.strip():
+                norm = _normalize_plate(plate_number)
+                sql += " AND REPLACE(REPLACE(REPLACE(UPPER(b.plate_number), '-', ''), '.', ''), ' ', '') = %s"
+                params.append(norm)
+            if decision and decision.strip().upper() != "ALL":
+                sql += " AND LOWER(COALESCE(b.decision, 'pending')) = %s"
+                params.append(decision.strip().lower())
+            if not is_mgr:
+                sql += " AND (b.driver_id = %s OR v.default_driver_id = %s)"
+                params.append(current_user.get("id"))
+                params.append(current_user.get("id"))
+            sql += " ORDER BY COALESCE(b.decided_at, b.created_at) DESC, b.id DESC LIMIT %s"
+            params.append(safe_limit)
+            cur.execute(sql, tuple(params))
+            return cur.fetchall()
+        finally:
+            cur.close()
+            conn.close()
+
+    return cached_json_response(request, "breakdowns", cache_key, _build)
 
 
 # ----------------- YÊU CẦU BÁO NGHỈ TÀI XẾ (CHỜ ĐIỀU PHỐI / QUẢN LÝ DUYỆT) -----------------
@@ -9184,26 +9212,39 @@ def list_rest_requests(
     driver_id: Optional[int] = None,
     limit: int = 80,
     current_user: dict = Depends(get_current_user),
+    request: Request = None,
 ):
     """Lấy danh sách yêu cầu Báo nghỉ (Điều phối / Quản lý xem tất cả; Tài xế chỉ xem của mình)."""
     roles = [str(r).strip().lower() for r in current_user.get("roles", [])]
     username = (current_user.get("username") or "").strip().lower()
     is_staff = username == "admin" or any(r in ("admin", "manager", "dispatcher") for r in roles)
+    safe_limit = max(1, min(int(limit or 80), 300))
+    cache_key = (
+        bool(is_staff),
+        None if is_staff else current_user.get("id"),
+        (status_filter or "").strip().lower(),
+        _normalize_plate(plate_number) if (plate_number and plate_number.strip()) else "",
+        driver_id,
+        safe_limit,
+    )
 
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        return _fetch_rest_requests(
-            cur,
-            plate_number=plate_number,
-            status_filter=status_filter,
-            driver_id=driver_id,
-            restrict_to_user_id=None if is_staff else current_user.get("id"),
-            limit=limit,
-        )
-    finally:
-        cur.close()
-        conn.close()
+    def _build():
+        conn = get_db()
+        cur = conn.cursor()
+        try:
+            return _fetch_rest_requests(
+                cur,
+                plate_number=plate_number,
+                status_filter=status_filter,
+                driver_id=driver_id,
+                restrict_to_user_id=None if is_staff else current_user.get("id"),
+                limit=safe_limit,
+            )
+        finally:
+            cur.close()
+            conn.close()
+
+    return cached_json_response(request, "rest_requests", cache_key, _build)
 
 
 @app.get("/api/v1/rest-requests/active/{plate_number}")
@@ -11830,28 +11871,44 @@ def get_fuel_requests(
     date_to: Optional[str] = None,
     limit: int = 100,
     current_user: dict = Depends(get_current_user),
+    request: Request = None,
 ):
     roles = [str(r).strip().lower() for r in current_user.get("roles", [])]
     username = (current_user.get("username") or "").strip().lower()
     is_mgr = username == "admin" or any(r in ("admin", "manager", "dispatcher") for r in roles)
-    conn = get_db()
-    cur = conn.cursor()
-    try:
-        return _fetch_fuel_requests(
-            cur,
-            plate_number=plate_number,
-            status_filter=status,
-            gas_station_id=gas_station_id,
-            driver_id=driver_id if is_mgr else None,
-            date_from=date_from,
-            date_to=date_to,
-            driver_scope_user_id=None if is_mgr else current_user.get("id"),
-            limit=limit,
-            include_qr_for_manager=is_mgr,
-        )
-    finally:
-        cur.close()
-        conn.close()
+    cache_key = (
+        bool(is_mgr),
+        None if is_mgr else current_user.get("id"),
+        (plate_number or "").strip().upper(),
+        (status or "").strip().lower(),
+        gas_station_id,
+        driver_id if is_mgr else None,
+        (date_from or "").strip(),
+        (date_to or "").strip(),
+        int(limit or 100),
+    )
+
+    def _build():
+        conn = get_db()
+        cur = conn.cursor()
+        try:
+            return _fetch_fuel_requests(
+                cur,
+                plate_number=plate_number,
+                status_filter=status,
+                gas_station_id=gas_station_id,
+                driver_id=driver_id if is_mgr else None,
+                date_from=date_from,
+                date_to=date_to,
+                driver_scope_user_id=None if is_mgr else current_user.get("id"),
+                limit=limit,
+                include_qr_for_manager=is_mgr,
+            )
+        finally:
+            cur.close()
+            conn.close()
+
+    return cached_json_response(request, "fuel_requests", cache_key, _build)
 
 
 @app.get("/api/v1/fuel-requests/active/{plate_number}")
@@ -12907,34 +12964,42 @@ register_carriers_routes(
 )
 
 @app.get("/api/v1/reports/summary")
-def get_reports_summary(current_user: dict = Depends(get_current_user)):
-    sync_fleet_vehicles()
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) as total_vehicles FROM vehicles WHERE COALESCE(in_fleet, TRUE) = TRUE")
-    total_vehicles = cur.fetchone()["total_vehicles"]
-    cur.execute("SELECT COUNT(*) as total_orders FROM orders")
-    total_orders = cur.fetchone()["total_orders"]
-    cur.execute("SELECT COUNT(*) as total_inspections FROM kiem_tra_dau_ngay WHERE check_date = CURRENT_DATE")
-    today_inspections = cur.fetchone()["total_inspections"]
-    cur.execute("SELECT COUNT(*) as flagged_anomalies FROM kiem_tra_dau_ngay WHERE check_date = CURRENT_DATE AND (flag_deviation_km = TRUE OR flag_status = 'rejected')")
-    flagged_anomalies = cur.fetchone()["flagged_anomalies"]
-    cur.execute("SELECT COUNT(*) as active_breakdowns FROM bao_hong WHERE decision = 'pending'")
-    active_breakdowns = cur.fetchone()["active_breakdowns"]
-    cur.execute("SELECT COUNT(*) as fuel_mismatches FROM cap_dau WHERE flag_location_mismatch = TRUE")
-    fuel_mismatches = cur.fetchone()["fuel_mismatches"]
-    cur.close()
-    conn.close()
-    return {
-        "total_vehicles": total_vehicles,
-        "total_orders": total_orders,
-        "today_inspections": today_inspections,
-        "flagged_anomalies": flagged_anomalies,
-        "active_breakdowns": active_breakdowns,
-        "fuel_mismatches": fuel_mismatches,
-        "compliance_rate": "96.4%",
-        "avg_pump_time_minutes": 78
-    }
+def get_reports_summary(
+    current_user: dict = Depends(get_current_user),
+    request: Request = None,
+):
+    def _build():
+        sync_fleet_vehicles()
+        conn = get_db()
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT COUNT(*) as total_vehicles FROM vehicles WHERE COALESCE(in_fleet, TRUE) = TRUE")
+            total_vehicles = cur.fetchone()["total_vehicles"]
+            cur.execute("SELECT COUNT(*) as total_orders FROM orders")
+            total_orders = cur.fetchone()["total_orders"]
+            cur.execute("SELECT COUNT(*) as total_inspections FROM kiem_tra_dau_ngay WHERE check_date = CURRENT_DATE")
+            today_inspections = cur.fetchone()["total_inspections"]
+            cur.execute("SELECT COUNT(*) as flagged_anomalies FROM kiem_tra_dau_ngay WHERE check_date = CURRENT_DATE AND (flag_deviation_km = TRUE OR flag_status = 'rejected')")
+            flagged_anomalies = cur.fetchone()["flagged_anomalies"]
+            cur.execute("SELECT COUNT(*) as active_breakdowns FROM bao_hong WHERE decision = 'pending'")
+            active_breakdowns = cur.fetchone()["active_breakdowns"]
+            cur.execute("SELECT COUNT(*) as fuel_mismatches FROM cap_dau WHERE flag_location_mismatch = TRUE")
+            fuel_mismatches = cur.fetchone()["fuel_mismatches"]
+        finally:
+            cur.close()
+            conn.close()
+        return {
+            "total_vehicles": total_vehicles,
+            "total_orders": total_orders,
+            "today_inspections": today_inspections,
+            "flagged_anomalies": flagged_anomalies,
+            "active_breakdowns": active_breakdowns,
+            "fuel_mismatches": fuel_mismatches,
+            "compliance_rate": "96.4%",
+            "avg_pump_time_minutes": 78
+        }
+
+    return cached_json_response(request, "reports_summary", ("all",), _build)
 
 def _inspection_week_cycle(today: Optional[date] = None):
     """Chu kỳ kiểm tra 5 ảnh đầu ngày theo tuần: lượt chụp Thứ Bảy hàng tuần
@@ -13147,86 +13212,104 @@ def get_orders(
     compact: bool = False,
     limit: Optional[int] = None,
     current_user: dict = Depends(get_current_user),
+    request: Request = None,
 ):
-    conn = get_db()
-    cur = conn.cursor()
-    conditions = []
-    params = []
     driver_only = _is_driver_only_user(current_user)
     effective_compact = compact or driver_only
-
+    safe_limit = max(1, min(int(limit), 1000)) if limit is not None else None
+    norm_plate = _normalize_plate(plate_number) if plate_number and plate_number.strip() else ""
     if driver_only:
-        uid = current_user.get("id")
-        my_norm_plates = _fetch_driver_assigned_norm_plates(cur, uid)
-        if my_norm_plates and uid is not None:
-            conditions.append(
-                "(o.assigned_driver_id = %s OR REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = ANY(%s))"
-            )
-            params.extend([uid, my_norm_plates])
-        elif uid is not None:
-            conditions.append("o.assigned_driver_id = %s")
-            params.append(uid)
-        else:
-            conditions.append("FALSE")
+        cache_key = ("driver", current_user.get("id"), safe_limit)
     else:
-        norm_plate = _normalize_plate(plate_number) if plate_number and plate_number.strip() else ""
-        if match_plate_or_driver and norm_plate and driver_id is not None:
-            conditions.append(
-                "(REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s OR o.assigned_driver_id = %s)"
+        cache_key = (
+            "all",
+            norm_plate,
+            driver_id,
+            bool(match_plate_or_driver),
+            bool(effective_compact),
+            safe_limit,
+        )
+
+    def _build():
+        conn = get_db()
+        cur = conn.cursor()
+        try:
+            conditions = []
+            params = []
+            if driver_only:
+                uid = current_user.get("id")
+                my_norm_plates = _fetch_driver_assigned_norm_plates(cur, uid)
+                if my_norm_plates and uid is not None:
+                    conditions.append(
+                        "(o.assigned_driver_id = %s OR REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = ANY(%s))"
+                    )
+                    params.extend([uid, my_norm_plates])
+                elif uid is not None:
+                    conditions.append("o.assigned_driver_id = %s")
+                    params.append(uid)
+                else:
+                    conditions.append("FALSE")
+            else:
+                if match_plate_or_driver and norm_plate and driver_id is not None:
+                    conditions.append(
+                        "(REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s OR o.assigned_driver_id = %s)"
+                    )
+                    params.extend([norm_plate, driver_id])
+                else:
+                    if norm_plate:
+                        conditions.append(
+                            "REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s"
+                        )
+                        params.append(norm_plate)
+                    if driver_id is not None:
+                        conditions.append("o.assigned_driver_id = %s")
+                        params.append(driver_id)
+
+            where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+            order_sql = (
+                "ORDER BY CASE WHEN LOWER(COALESCE(o.status, '')) IN ('in_progress', 'in_transit', 'arrived', 'pumping', 'pumped', 'assigned') THEN 0 ELSE 1 END, o.id DESC"
+                if safe_limit is not None
+                else "ORDER BY o.id DESC"
             )
-            params.extend([norm_plate, driver_id])
-        else:
-            if norm_plate:
-                conditions.append(
-                    "REPLACE(REPLACE(REPLACE(UPPER(COALESCE(o.assigned_vehicle_plate, '')), '-', ''), '.', ''), ' ', '') = %s"
-                )
-                params.append(norm_plate)
-            if driver_id is not None:
-                conditions.append("o.assigned_driver_id = %s")
-                params.append(driver_id)
+            limit_sql = ""
+            if safe_limit is not None:
+                limit_sql = "LIMIT %s"
+                params.append(safe_limit)
 
-    where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    order_sql = (
-        "ORDER BY CASE WHEN LOWER(COALESCE(o.status, '')) IN ('in_progress', 'in_transit', 'arrived', 'pumping', 'pumped', 'assigned') THEN 0 ELSE 1 END, o.id DESC"
-        if limit is not None
-        else "ORDER BY o.id DESC"
-    )
-    limit_sql = ""
-    if limit is not None:
-        limit_sql = "LIMIT %s"
-        params.append(max(1, min(int(limit), 1000)))
+            cur.execute(f"""
+                SELECT o.*, p.name as product_name, u.full_name as driver_name,
+                       COALESCE(NULLIF(o.receiver_name, ''), NULLIF(l.contact_person, ''), NULLIF(c.contact_person, '')) as resolved_receiver_name,
+                       COALESCE(NULLIF(o.receiver_phone, ''), NULLIF(l.phone, ''), NULLIF(l.mobile, ''), NULLIF(c.phone, '')) as resolved_receiver_phone,
+                       COALESCE(NULLIF(o.delivery_hours, ''), NULLIF(l.delivery_hours, ''), '06:00 – 22:00') as resolved_delivery_hours,
+                       u.phone as driver_phone,
+                       CASE 
+                         WHEN o.arrival_photo_time IS NOT NULL AND o.delivery_slip_time IS NULL AND o.status NOT IN ('completed', 'delivered', 'cancelled')
+                         THEN ROUND(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - o.arrival_photo_time)) / 60)
+                         ELSE NULL
+                       END as waiting_minutes
+                FROM orders o
+                LEFT JOIN products p ON o.product_id = p.id
+                LEFT JOIN users u ON o.assigned_driver_id = u.id
+                LEFT JOIN customers c ON o.customer_code = c.code
+                LEFT JOIN locations l ON (o.delivery_address = l.name OR o.delivery_address = l.address)
+                {where_sql}
+                {order_sql}
+                {limit_sql}
+            """, tuple(params))
+            orders = cur.fetchall()
+        finally:
+            cur.close()
+            conn.close()
+        result = []
+        for r in orders:
+            item = _attach_photo_geo_check(r)
+            if effective_compact and isinstance(item, dict):
+                for field in _ORDER_COMPACT_DROP_FIELDS:
+                    item.pop(field, None)
+            result.append(item)
+        return result
 
-    cur.execute(f"""
-        SELECT o.*, p.name as product_name, u.full_name as driver_name,
-               COALESCE(NULLIF(o.receiver_name, ''), NULLIF(l.contact_person, ''), NULLIF(c.contact_person, '')) as resolved_receiver_name,
-               COALESCE(NULLIF(o.receiver_phone, ''), NULLIF(l.phone, ''), NULLIF(l.mobile, ''), NULLIF(c.phone, '')) as resolved_receiver_phone,
-               COALESCE(NULLIF(o.delivery_hours, ''), NULLIF(l.delivery_hours, ''), '06:00 – 22:00') as resolved_delivery_hours,
-               u.phone as driver_phone,
-               CASE 
-                 WHEN o.arrival_photo_time IS NOT NULL AND o.delivery_slip_time IS NULL AND o.status NOT IN ('completed', 'delivered', 'cancelled')
-                 THEN ROUND(EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - o.arrival_photo_time)) / 60)
-                 ELSE NULL
-               END as waiting_minutes
-        FROM orders o
-        LEFT JOIN products p ON o.product_id = p.id
-        LEFT JOIN users u ON o.assigned_driver_id = u.id
-        LEFT JOIN customers c ON o.customer_code = c.code
-        LEFT JOIN locations l ON (o.delivery_address = l.name OR o.delivery_address = l.address)
-        {where_sql}
-        {order_sql}
-        {limit_sql}
-    """, tuple(params))
-    orders = cur.fetchall()
-    cur.close()
-    conn.close()
-    result = []
-    for r in orders:
-        item = _attach_photo_geo_check(r)
-        if effective_compact and isinstance(item, dict):
-            for field in _ORDER_COMPACT_DROP_FIELDS:
-                item.pop(field, None)
-        result.append(item)
-    return result
+    return cached_json_response(request, "orders", cache_key, _build)
 
 
 class OrderExportExcelRequest(BaseModel):
@@ -14239,66 +14322,86 @@ def get_inspections(
     match_plate_or_driver: bool = False,
     limit: Optional[int] = None,
     current_user: dict = Depends(get_current_user),
+    request: Request = None,
 ):
-    conn = get_db()
-    cur = conn.cursor()
-    query = """
-        SELECT k.*, u.full_name as driver_name, u.username as driver_username, u.phone as driver_phone,
-               v.vehicle_type, v.ownership_type, v.owner_company, v.status as vehicle_status,
-               CASE
-                 WHEN v.status = 'stopped' THEN 'Ngừng hoạt động'
-                 WHEN v.status = 'inactive' THEN 'Tạm ngừng hoạt động'
-                 ELSE 'Đang hoạt động'
-               END as vehicle_status_label,
-               rv.full_name as resolver_name
-        FROM kiem_tra_dau_ngay k
-        LEFT JOIN users u ON k.driver_id = u.id
-        LEFT JOIN vehicles v ON k.plate_number = v.plate_number
-        LEFT JOIN users rv ON k.flag_resolved_by = rv.id
-        WHERE 1=1
-    """
-    params = []
-    if date:
-        # Hỗ trợ 2 dạng: 'weekly' => toàn bộ chu kỳ Thứ Bảy hiện tại; hoặc ngày cụ thể YYYY-MM-DD
-        if date.strip().lower() == "weekly":
-            cycle_start, cycle_end = _inspection_week_cycle()
-            query += " AND k.check_date BETWEEN %s AND %s"
-            params.extend([cycle_start, cycle_end])
-        else:
-            query += " AND (k.check_date = %s OR DATE(k.completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = %s)"
-            params.extend([date, date])
-    if _is_driver_only_user(current_user):
-        uid = current_user.get("id")
-        my_norm_plates = _fetch_driver_assigned_norm_plates(cur, uid)
-        if my_norm_plates and uid is not None:
-            query += (
-                " AND (k.driver_id = %s OR REPLACE(REPLACE(REPLACE(UPPER(COALESCE(k.plate_number, '')), '-', ''), '.', ''), ' ', '') = ANY(%s))"
-            )
-            params.extend([uid, my_norm_plates])
-        elif uid is not None:
-            query += " AND k.driver_id = %s"
-            params.append(uid)
-        else:
-            query += " AND FALSE"
-    elif match_plate_or_driver and plate_number and plate_number.strip() and driver_id is not None:
-        query += " AND (k.plate_number ILIKE %s OR k.driver_id = %s)"
-        params.extend([f"%{plate_number.strip()}%", driver_id])
+    driver_only = _is_driver_only_user(current_user)
+    safe_limit = max(1, min(int(limit), 500)) if limit is not None else None
+    norm_date = (date or "").strip().lower()
+    if driver_only:
+        cache_key = ("driver", current_user.get("id"), norm_date, safe_limit)
     else:
-        if plate_number:
-            query += " AND k.plate_number ILIKE %s"
-            params.append(f"%{plate_number}%")
-        if driver_id is not None:
-            query += " AND k.driver_id = %s"
-            params.append(driver_id)
-    query += " ORDER BY k.id DESC"
-    if limit is not None:
-        query += " LIMIT %s"
-        params.append(max(1, min(int(limit), 500)))
-    cur.execute(query, tuple(params))
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return rows
+        cache_key = (
+            "all",
+            norm_date,
+            (plate_number or "").strip().upper(),
+            driver_id,
+            bool(match_plate_or_driver),
+            safe_limit,
+        )
+
+    def _build():
+        conn = get_db()
+        cur = conn.cursor()
+        try:
+            query = """
+                SELECT k.*, u.full_name as driver_name, u.username as driver_username, u.phone as driver_phone,
+                       v.vehicle_type, v.ownership_type, v.owner_company, v.status as vehicle_status,
+                       CASE
+                         WHEN v.status = 'stopped' THEN 'Ngừng hoạt động'
+                         WHEN v.status = 'inactive' THEN 'Tạm ngừng hoạt động'
+                         ELSE 'Đang hoạt động'
+                       END as vehicle_status_label,
+                       rv.full_name as resolver_name
+                FROM kiem_tra_dau_ngay k
+                LEFT JOIN users u ON k.driver_id = u.id
+                LEFT JOIN vehicles v ON k.plate_number = v.plate_number
+                LEFT JOIN users rv ON k.flag_resolved_by = rv.id
+                WHERE 1=1
+            """
+            params = []
+            if date:
+                # Hỗ trợ 2 dạng: 'weekly' => toàn bộ chu kỳ Thứ Bảy hiện tại; hoặc ngày cụ thể YYYY-MM-DD
+                if date.strip().lower() == "weekly":
+                    cycle_start, cycle_end = _inspection_week_cycle()
+                    query += " AND k.check_date BETWEEN %s AND %s"
+                    params.extend([cycle_start, cycle_end])
+                else:
+                    query += " AND (k.check_date = %s OR DATE(k.completed_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = %s)"
+                    params.extend([date, date])
+            if driver_only:
+                uid = current_user.get("id")
+                my_norm_plates = _fetch_driver_assigned_norm_plates(cur, uid)
+                if my_norm_plates and uid is not None:
+                    query += (
+                        " AND (k.driver_id = %s OR REPLACE(REPLACE(REPLACE(UPPER(COALESCE(k.plate_number, '')), '-', ''), '.', ''), ' ', '') = ANY(%s))"
+                    )
+                    params.extend([uid, my_norm_plates])
+                elif uid is not None:
+                    query += " AND k.driver_id = %s"
+                    params.append(uid)
+                else:
+                    query += " AND FALSE"
+            elif match_plate_or_driver and plate_number and plate_number.strip() and driver_id is not None:
+                query += " AND (k.plate_number ILIKE %s OR k.driver_id = %s)"
+                params.extend([f"%{plate_number.strip()}%", driver_id])
+            else:
+                if plate_number:
+                    query += " AND k.plate_number ILIKE %s"
+                    params.append(f"%{plate_number}%")
+                if driver_id is not None:
+                    query += " AND k.driver_id = %s"
+                    params.append(driver_id)
+            query += " ORDER BY k.id DESC"
+            if safe_limit is not None:
+                query += " LIMIT %s"
+                params.append(safe_limit)
+            cur.execute(query, tuple(params))
+            return cur.fetchall()
+        finally:
+            cur.close()
+            conn.close()
+
+    return cached_json_response(request, "inspections", cache_key, _build)
 
 @app.put("/api/v1/inspections/{inspection_id}/review")
 def review_inspection(inspection_id: int, review: InspectionReview, current_user: dict = Depends(get_current_user)):
@@ -14469,21 +14572,28 @@ def milestone_pump_done(m: MilestonePumpDone, current_user: dict = Depends(get_c
 
 # 10. QUẢN LÝ CA TRỰC ĐIỀU PHỐI (DISPATCHER SHIFTS)
 @app.get("/api/v1/shifts/active")
-def get_active_shifts(current_user: dict = Depends(get_current_user)):
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT s.id, s.user_id, s.shift_name, s.started_at, s.status, s.note, s.handover_note,
-               u.username, u.full_name, u.phone, u.avatar_url
-        FROM dispatcher_shifts s
-        JOIN users u ON s.user_id = u.id
-        WHERE s.status = 'active'
-        ORDER BY s.started_at DESC
-    """)
-    shifts = cur.fetchall()
-    cur.close()
-    conn.close()
-    return shifts
+def get_active_shifts(
+    current_user: dict = Depends(get_current_user),
+    request: Request = None,
+):
+    def _build():
+        conn = get_db()
+        cur = conn.cursor()
+        try:
+            cur.execute("""
+                SELECT s.id, s.user_id, s.shift_name, s.started_at, s.status, s.note, s.handover_note,
+                       u.username, u.full_name, u.phone, u.avatar_url
+                FROM dispatcher_shifts s
+                JOIN users u ON s.user_id = u.id
+                WHERE s.status = 'active'
+                ORDER BY s.started_at DESC
+            """)
+            return cur.fetchall()
+        finally:
+            cur.close()
+            conn.close()
+
+    return cached_json_response(request, "shifts_active", ("all",), _build)
 
 @app.get("/api/v1/shifts/history")
 def get_shift_history(user_id: Optional[int] = None, limit: int = 50, current_user: dict = Depends(get_current_user)):
