@@ -1,0 +1,144 @@
+default_platform(:ios)
+
+require "fileutils"
+
+APP_ID = "com.taxilogistics.driver.saomai"
+
+def require_env!(keys)
+  missing = keys.select { |k| ENV[k].to_s.strip.empty? }
+  UI.user_error!("Thieu bien moi truong bat buoc: #{missing.join(', ')}") unless missing.empty?
+end
+
+def asc_api_key
+  require_env!(%w[APPSTORE_API_KEY_ID APPSTORE_API_ISSUER_ID APPSTORE_API_PRIVATE_KEY])
+  app_store_connect_api_key(
+    key_id: ENV["APPSTORE_API_KEY_ID"],
+    issuer_id: ENV["APPSTORE_API_ISSUER_ID"],
+    key_content: ENV["APPSTORE_API_PRIVATE_KEY"],
+    is_key_content_base64: false,
+    in_house: false
+  )
+end
+
+def run_match_sync(target_platform:)
+  require_env!(%w[MATCH_GIT_URL MATCH_PASSWORD MATCH_GIT_BASIC_AUTHORIZATION APPLE_TEAM_ID])
+  setup_ci if ENV["CI"] == "true"
+
+  mode = (ENV["MATCH_MODE"] || "readonly").strip.downcase
+  readonly = (mode == "readonly")
+  # Chi tao lai cert moi 1 lan o job iOS; macOS tai su dung cert do va chi cap nhat profile.
+  renew_cert = (mode == "renew" && target_platform == "ios")
+  force_profile = (mode == "renew")
+
+  api_key = asc_api_key
+  match_params = {
+    type: "appstore",
+    platform: target_platform,
+    app_identifier: APP_ID,
+    team_id: ENV["APPLE_TEAM_ID"],
+    git_url: ENV["MATCH_GIT_URL"],
+    git_branch: (ENV["MATCH_GIT_BRANCH"] || "main"),
+    git_basic_authorization: ENV["MATCH_GIT_BASIC_AUTHORIZATION"],
+    api_key: api_key,
+    readonly: readonly,
+    force: force_profile,
+    force_for_new_certificates: renew_cert
+  }
+
+  UI.message("Fastlane match: platform=#{target_platform}, mode=#{mode}, readonly=#{readonly}, renew_cert=#{renew_cert}, force_profile=#{force_profile}")
+  match(**match_params)
+
+  mapping = lane_context[SharedValues::MATCH_PROVISIONING_PROFILE_MAPPING] || {}
+  profile_name = mapping[APP_ID]
+  if profile_name.to_s.empty?
+    env_key = target_platform == "macos" ?
+      "sigh_#{APP_ID}_appstore_macos_profile-name" :
+      "sigh_#{APP_ID}_appstore_profile-name"
+    profile_name = ENV[env_key]
+  end
+  UI.user_error!("Khong lay duoc ten Provisioning Profile cho #{APP_ID} (#{target_platform})") if profile_name.to_s.empty?
+
+  {
+    team_id: ENV["APPLE_TEAM_ID"],
+    profile_name: profile_name
+  }
+end
+
+def write_export_options_plist(path:, team_id:, profile_name:, is_macos: false)
+  require "plist"
+  opts = {
+    "method" => "app-store",
+    "teamID" => team_id,
+    "signingStyle" => "manual",
+    "signingCertificate" => "Apple Distribution",
+    "provisioningProfiles" => {
+      APP_ID => profile_name
+    },
+    "uploadSymbols" => true,
+    "manageAppVersionAndBuildNumber" => false
+  }
+  opts["installerSigningCertificate"] = "3rd Party Mac Installer Application" if is_macos
+  File.write(path, opts.to_plist)
+  UI.message("Da ghi ExportOptions plist: #{path} (profile=#{profile_name})")
+end
+
+platform :ios do
+  desc "Dong bo chung chi/profile iOS bang fastlane match va cap nhat ky thu cong tam thoi tren CI"
+  lane :sync_match do
+    info = run_match_sync(target_platform: "ios")
+    project_path = File.expand_path("../app_tai_xe/ios/Runner.xcodeproj", __dir__)
+
+    update_code_signing_settings(
+      path: project_path,
+      targets: ["Runner"],
+      use_automatic_signing: false,
+      team_id: info[:team_id],
+      bundle_identifier: APP_ID,
+      code_sign_identity: "Apple Distribution",
+      profile_name: info[:profile_name]
+    )
+
+    out_dir = ENV["RUNNER_TEMP"].to_s.empty? ? File.expand_path("../build", __dir__) : ENV["RUNNER_TEMP"]
+    Dir.mkdir(out_dir) unless Dir.exist?(out_dir)
+    write_export_options_plist(
+      path: File.join(out_dir, "ExportOptions.plist"),
+      team_id: info[:team_id],
+      profile_name: info[:profile_name],
+      is_macos: false
+    )
+  end
+end
+
+platform :macos do
+  desc "Dong bo chung chi/profile macOS bang fastlane match va cap nhat ky thu cong tam thoi tren CI"
+  lane :sync_match do
+    info = run_match_sync(target_platform: "macos")
+    project_path = File.expand_path("../app_tai_xe/macos/Runner.xcodeproj", __dir__)
+
+    update_code_signing_settings(
+      path: project_path,
+      targets: ["Runner"],
+      use_automatic_signing: false,
+      team_id: info[:team_id],
+      bundle_identifier: APP_ID,
+      code_sign_identity: "Apple Distribution",
+      profile_name: info[:profile_name]
+    )
+
+    # Ghi API key ra thu muc chuan de xcodebuild -allowProvisioningUpdates co the tu ky Installer neu can
+    if !ENV["APPSTORE_API_PRIVATE_KEY"].to_s.empty? && !ENV["APPSTORE_API_KEY_ID"].to_s.empty?
+      pk_dir = File.expand_path("~/private_keys")
+      FileUtils.mkdir_p(pk_dir)
+      File.write(File.join(pk_dir, "AuthKey_#{ENV['APPSTORE_API_KEY_ID']}.p8"), ENV["APPSTORE_API_PRIVATE_KEY"])
+    end
+
+    out_dir = ENV["RUNNER_TEMP"].to_s.empty? ? File.expand_path("../build", __dir__) : ENV["RUNNER_TEMP"]
+    Dir.mkdir(out_dir) unless Dir.exist?(out_dir)
+    write_export_options_plist(
+      path: File.join(out_dir, "ExportOptions-macOS.plist"),
+      team_id: info[:team_id],
+      profile_name: info[:profile_name],
+      is_macos: true
+    )
+  end
+end

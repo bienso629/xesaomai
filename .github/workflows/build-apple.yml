@@ -4,6 +4,16 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      match_mode:
+        description: "Chế độ fastlane match (readonly: build thường; init: khởi tạo lần đầu; renew: cấp lại cert/profile)"
+        required: false
+        default: "readonly"
+        type: choice
+        options:
+          - readonly
+          - init
+          - renew
 
 permissions:
   contents: write
@@ -13,8 +23,10 @@ jobs:
     name: Build iOS (.ipa, ký và đẩy TestFlight nếu có Secrets)
     runs-on: macos-latest
     env:
+      HAS_MATCH: ${{ secrets.MATCH_GIT_URL != '' && secrets.MATCH_PASSWORD != '' && secrets.MATCH_GIT_BASIC_AUTHORIZATION != '' && secrets.APPSTORE_API_PRIVATE_KEY != '' && secrets.APPSTORE_API_ISSUER_ID != '' && secrets.APPSTORE_API_KEY_ID != '' && (vars.APPLE_TEAM_ID != '' || secrets.APPLE_TEAM_ID != '') }}
       HAS_SIGNING: ${{ secrets.IOS_DIST_CERT_P12_BASE64 != '' && secrets.IOS_PROVISION_PROFILE_BASE64 != '' && (vars.APPLE_TEAM_ID != '' || secrets.APPLE_TEAM_ID != '') }}
       HAS_ASC_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY != '' }}
+      MATCH_MODE: ${{ github.event.inputs.match_mode || 'readonly' }}
       BUILD_NUMBER: ${{ github.run_number }}
 
     steps:
@@ -23,6 +35,9 @@ jobs:
 
       - name: Chan doan secrets con thieu
         env:
+          HAS_MATCH_URL: ${{ secrets.MATCH_GIT_URL }}
+          HAS_MATCH_PWD: ${{ secrets.MATCH_PASSWORD }}
+          HAS_MATCH_AUTH: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
           HAS_P12: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           HAS_PROFILE: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
           HAS_TEAM_VAR: ${{ vars.APPLE_TEAM_ID }}
@@ -32,13 +47,17 @@ jobs:
           HAS_KEYID: ${{ secrets.APPSTORE_API_KEY_ID }}
         run: |
           echo "=== CHAN DOAN SECRETS ==="
-          [ -n "$HAS_P12" ]      && echo "OK: IOS_DIST_CERT_P12_BASE64 co"     || echo "THIEU: IOS_DIST_CERT_P12_BASE64"
-          [ -n "$HAS_PROFILE" ]  && echo "OK: IOS_PROVISION_PROFILE_BASE64 co" || echo "THIEU: IOS_PROVISION_PROFILE_BASE64"
-          [ -n "$HAS_TEAM_VAR" ] && echo "OK: APPLE_TEAM_ID (Variables) co"    || echo "THIEU: APPLE_TEAM_ID o Variables"
+          [ -n "$HAS_MATCH_URL" ]  && echo "OK: MATCH_GIT_URL co"              || echo "THIEU: MATCH_GIT_URL (can de bat fastlane match)"
+          [ -n "$HAS_MATCH_PWD" ]  && echo "OK: MATCH_PASSWORD co"             || echo "THIEU: MATCH_PASSWORD (can de bat fastlane match)"
+          [ -n "$HAS_MATCH_AUTH" ] && echo "OK: MATCH_GIT_BASIC_AUTHORIZATION co" || echo "THIEU: MATCH_GIT_BASIC_AUTHORIZATION (can de bat fastlane match)"
+          [ -n "$HAS_P12" ]        && echo "OK: IOS_DIST_CERT_P12_BASE64 co"   || echo "THIEU: IOS_DIST_CERT_P12_BASE64"
+          [ -n "$HAS_PROFILE" ]    && echo "OK: IOS_PROVISION_PROFILE_BASE64 co" || echo "THIEU: IOS_PROVISION_PROFILE_BASE64"
+          [ -n "$HAS_TEAM_VAR" ]   && echo "OK: APPLE_TEAM_ID (Variables) co"  || echo "THIEU: APPLE_TEAM_ID o Variables"
           [ -n "$HAS_TEAM_SECRET" ] && echo "OK: APPLE_TEAM_ID (Secrets) co"   || echo "THIEU: APPLE_TEAM_ID o Secrets"
-          [ -n "$HAS_P8" ]       && echo "OK: APPSTORE_API_PRIVATE_KEY co"     || OK=1
-          [ -n "$HAS_ISSUER" ]   && echo "OK: APPSTORE_API_ISSUER_ID co"       || OK=1
-          [ -n "$HAS_KEYID" ]    && echo "OK: APPSTORE_API_KEY_ID co"          || OK=1
+          [ -n "$HAS_P8" ]         && echo "OK: APPSTORE_API_PRIVATE_KEY co"   || echo "THIEU: APPSTORE_API_PRIVATE_KEY"
+          [ -n "$HAS_ISSUER" ]     && echo "OK: APPSTORE_API_ISSUER_ID co"     || echo "THIEU: APPSTORE_API_ISSUER_ID"
+          [ -n "$HAS_KEYID" ]      && echo "OK: APPSTORE_API_KEY_ID co"        || echo "THIEU: APPSTORE_API_KEY_ID"
+          echo "CHE DO KY: HAS_MATCH=$HAS_MATCH | HAS_SIGNING=$HAS_SIGNING | MATCH_MODE=$MATCH_MODE"
           echo "=== KET QUA: kiem tra tab Actions de xem dong THIEU ==="
 
       - name: Setup Flutter
@@ -51,25 +70,46 @@ jobs:
         working-directory: ./app_tai_xe
         run: flutter pub get
 
-      # ---------- Không có Secrets: giữ cách build cũ (chưa ký) ----------
+      # ---------- Che do 1 (khuyen dung): Fastlane match tu dong ----------
+      - name: Setup Ruby (fastlane match)
+        if: env.HAS_MATCH == 'true'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Dong bo chung chi & profile iOS bang fastlane match
+        if: env.HAS_MATCH == 'true'
+        env:
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          MATCH_GIT_BRANCH: ${{ vars.MATCH_GIT_BRANCH || 'main' }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          APPSTORE_API_PRIVATE_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
+        run: bundle exec fastlane ios sync_match
+
+      # ---------- Khong co Secrets: giữ cách build cũ (chưa ký) ----------
       - name: Build iOS Release (no codesign)
-        if: env.HAS_SIGNING != 'true'
+        if: env.HAS_MATCH != 'true' && env.HAS_SIGNING != 'true'
         working-directory: ./app_tai_xe
         run: |
           echo "::warning::Chưa đủ Secrets ký iOS, đang build bản chưa ký."
           flutter build ios --release --no-codesign --build-number=$BUILD_NUMBER
 
       - name: Package unsigned IPA
-        if: env.HAS_SIGNING != 'true'
+        if: env.HAS_MATCH != 'true' && env.HAS_SIGNING != 'true'
         working-directory: ./app_tai_xe/build/ios/iphoneos
         run: |
           mkdir -p Payload
           cp -R Runner.app Payload/
           zip -qry "$GITHUB_WORKSPACE/SaoMai_TaiXe_iOS_unsigned.ipa" Payload
 
-      # ---------- Có Secrets: ký bản App Store ----------
+      # ---------- Fallback: co Secrets P12 thu cong ----------
       - name: Cài chứng chỉ và provisioning profile
-        if: env.HAS_SIGNING == 'true'
+        if: env.HAS_MATCH != 'true' && env.HAS_SIGNING == 'true'
         env:
           P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
@@ -95,7 +135,7 @@ jobs:
           echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
 
       - name: Bật ký thủ công cho target Runner (chỉ trên máy build)
-        if: env.HAS_SIGNING == 'true'
+        if: env.HAS_MATCH != 'true' && env.HAS_SIGNING == 'true'
         working-directory: ./app_tai_xe/ios
         env:
           TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
@@ -124,7 +164,7 @@ jobs:
           PLIST
 
       - name: Build IPA đã ký
-        if: env.HAS_SIGNING == 'true'
+        if: env.HAS_MATCH == 'true' || env.HAS_SIGNING == 'true'
         working-directory: ./app_tai_xe
         run: |
           flutter build ipa --release --build-number=$BUILD_NUMBER \
@@ -139,7 +179,7 @@ jobs:
           retention-days: 30
 
       - name: Đẩy lên TestFlight
-        if: env.HAS_SIGNING == 'true' && env.HAS_ASC_KEY == 'true'
+        if: (env.HAS_MATCH == 'true' || env.HAS_SIGNING == 'true') && env.HAS_ASC_KEY == 'true'
         uses: apple-actions/upload-testflight-build@v3
         with:
           app-path: SaoMai_TaiXe_iOS.ipa
@@ -148,18 +188,22 @@ jobs:
           api-private-key: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
 
       - name: Dọn keychain
-        if: always() && env.HAS_SIGNING == 'true'
+        if: always() && (env.HAS_MATCH == 'true' || env.HAS_SIGNING == 'true')
         run: |
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
           rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/app.mobileprovision" "$HOME/.appstoreconnect/private_keys/"*.p8
 
   build-macos:
     name: Build macOS (.app + .pkg, ký và đẩy App Store nếu có Secrets)
+    needs: [ build-ios ]
+    if: always()
     runs-on: macos-latest
     timeout-minutes: 45
     env:
+      HAS_MAC_MATCH: ${{ secrets.MATCH_GIT_URL != '' && secrets.MATCH_PASSWORD != '' && secrets.MATCH_GIT_BASIC_AUTHORIZATION != '' && secrets.APPSTORE_API_PRIVATE_KEY != '' && secrets.APPSTORE_API_ISSUER_ID != '' && secrets.APPSTORE_API_KEY_ID != '' && (vars.APPLE_TEAM_ID != '' || secrets.APPLE_TEAM_ID != '') }}
       HAS_MAC_SIGNING: ${{ secrets.IOS_DIST_CERT_P12_BASE64 != '' && secrets.MAC_PROVISION_PROFILE_BASE64 != '' && (vars.APPLE_TEAM_ID != '' || secrets.APPLE_TEAM_ID != '') }}
       HAS_ASC_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY != '' }}
+      MATCH_MODE: ${{ github.event.inputs.match_mode || 'readonly' }}
       BUILD_NUMBER: ${{ github.run_number }}
 
     steps:
@@ -192,22 +236,43 @@ jobs:
         working-directory: ./app_tai_xe
         run: flutter pub get
 
+      # ---------- Che do 1 (khuyen dung): Fastlane match tu dong macOS ----------
+      - name: Setup Ruby (fastlane match macOS)
+        if: env.HAS_MAC_MATCH == 'true'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Dong bo chung chi & profile macOS bang fastlane match
+        if: env.HAS_MAC_MATCH == 'true'
+        env:
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          MATCH_GIT_BRANCH: ${{ vars.MATCH_GIT_BRANCH || 'main' }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          APPSTORE_API_PRIVATE_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
+        run: bundle exec fastlane macos sync_match
+
       # ---------- Không đủ Secrets macOS: giữ cách build cũ (ZIP chưa ký) ----------
       - name: Build macOS Release (no codesign)
-        if: env.HAS_MAC_SIGNING != 'true'
+        if: env.HAS_MAC_MATCH != 'true' && env.HAS_MAC_SIGNING != 'true'
         working-directory: ./app_tai_xe
         run: |
           echo "::warning::Chưa đủ Secrets ký macOS App Store, đang build bản ZIP chưa ký."
           flutter build macos --release --build-number=$BUILD_NUMBER
 
       - name: Package macOS app into ZIP
-        if: env.HAS_MAC_SIGNING != 'true'
+        if: env.HAS_MAC_MATCH != 'true' && env.HAS_MAC_SIGNING != 'true'
         working-directory: ./app_tai_xe/build/macos/Build/Products/Release
         run: ditto -c -k --sequesterRsrc --keepParent app_tai_xe.app "$GITHUB_WORKSPACE/SaoMai_TaiXe_macOS.zip"
 
-      # ---------- Có đủ Secrets: build bản App Store (PKG đã ký) ----------
+      # ---------- Fallback: co Secrets P12 thu cong ----------
       - name: Cài chứng chỉ và provisioning profile macOS
-        if: env.HAS_MAC_SIGNING == 'true'
+        if: env.HAS_MAC_MATCH != 'true' && env.HAS_MAC_SIGNING == 'true'
         env:
           P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
@@ -239,7 +304,7 @@ jobs:
           echo "MAC_PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
 
       - name: Bật ký thủ công cho target Runner macOS
-        if: env.HAS_MAC_SIGNING == 'true'
+        if: env.HAS_MAC_MATCH != 'true' && env.HAS_MAC_SIGNING == 'true'
         working-directory: ./app_tai_xe/macos
         env:
           TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
@@ -257,14 +322,14 @@ jobs:
           printf '%s' "$ASC_KEY_P8" > "$HOME/private_keys/AuthKey_$ASC_KEY_ID.p8"
 
       - name: Build macOS App (bản dùng trực tiếp)
-        if: env.HAS_MAC_SIGNING == 'true'
+        if: env.HAS_MAC_MATCH == 'true' || env.HAS_MAC_SIGNING == 'true'
         working-directory: ./app_tai_xe
         run: |
           flutter build macos --release --build-number=$BUILD_NUMBER
           ditto -c -k --sequesterRsrc --keepParent build/macos/Build/Products/Release/app_tai_xe.app "$GITHUB_WORKSPACE/SaoMai_TaiXe_macOS.zip"
 
       - name: Archive và xuất PKG App Store
-        if: env.HAS_MAC_SIGNING == 'true'
+        if: env.HAS_MAC_MATCH == 'true' || env.HAS_MAC_SIGNING == 'true'
         working-directory: ./app_tai_xe
         run: |
           xcodebuild -workspace macos/Runner.xcworkspace -scheme Runner -configuration Release -destination "generic/platform=macOS" -archivePath build/macos/app.xcarchive archive -allowProvisioningUpdates
@@ -272,12 +337,12 @@ jobs:
           cp build/macos/export/*.pkg "$GITHUB_WORKSPACE/SaoMai_TaiXe_macOS.pkg"
 
       - name: Cài đặt Fastlane
-        if: env.HAS_MAC_SIGNING == 'true' && env.HAS_ASC_KEY == 'true'
+        if: env.HAS_MAC_MATCH != 'true' && env.HAS_MAC_SIGNING == 'true' && env.HAS_ASC_KEY == 'true'
         run: |
           sudo gem install fastlane --no-document || gem install fastlane --no-document
 
       - name: Đẩy PKG lên App Store Connect (fastlane)
-        if: env.HAS_MAC_SIGNING == 'true' && env.HAS_ASC_KEY == 'true'
+        if: (env.HAS_MAC_MATCH == 'true' || env.HAS_MAC_SIGNING == 'true') && env.HAS_ASC_KEY == 'true'
         env:
           ASC_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
@@ -289,10 +354,18 @@ jobs:
           ruby -e "require 'json'; puts JSON.generate({issuer_id: ENV['ASC_ISSUER_ID'], key_id: ENV['ASC_KEY_ID'], key: ENV['ASC_KEY_CONTENT'], in_house: false})" > "$KEY_PATH"
           echo "API key JSON: $(wc -c < "$KEY_PATH") bytes"
           # deliver ho tro upload pkg macOS; neu loi thi thu pilot
-          fastlane run deliver pkg:"SaoMai_TaiXe_macOS.pkg" api_key_path:"$KEY_PATH" skip_screenshots:true skip_metadata:true force:true             || fastlane run pilot upload pkg:"SaoMai_TaiXe_macOS.pkg" api_key_path:"$KEY_PATH"             || echo "CANH_BAO: upload that bai - kiem tra log" 
+          if [ "$HAS_MAC_MATCH" = "true" ]; then
+            bundle exec fastlane run deliver pkg:"SaoMai_TaiXe_macOS.pkg" api_key_path:"$KEY_PATH" skip_screenshots:true skip_metadata:true force:true \
+              || bundle exec fastlane run pilot upload pkg:"SaoMai_TaiXe_macOS.pkg" api_key_path:"$KEY_PATH" \
+              || echo "CANH_BAO: upload that bai - kiem tra log"
+          else
+            fastlane run deliver pkg:"SaoMai_TaiXe_macOS.pkg" api_key_path:"$KEY_PATH" skip_screenshots:true skip_metadata:true force:true \
+              || fastlane run pilot upload pkg:"SaoMai_TaiXe_macOS.pkg" api_key_path:"$KEY_PATH" \
+              || echo "CANH_BAO: upload that bai - kiem tra log"
+          fi
 
       - name: Dọn keychain
-        if: always() && env.HAS_MAC_SIGNING == 'true'
+        if: always() && (env.HAS_MAC_MATCH == 'true' || env.HAS_MAC_SIGNING == 'true')
         run: |
           security delete-keychain "$RUNNER_TEMP/build-macos.keychain-db" || true
           rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/installer.p12" "$RUNNER_TEMP/mac.mobileprovision" "$HOME/.appstoreconnect/private_keys/"*.p8
