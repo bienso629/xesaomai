@@ -1303,11 +1303,9 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
 
   /// Hàng 2 thẻ giữa: Đổ dầu | Đơn hàng (chuẩn ảnh 01_trang_chinh.png)
   Widget _buildMidTwoTileRow(BuildContext context, AppState state) {
-    final bool isApproved = state.isApprovedByDispatcher;
-    final bool isInspectionSubmitted = state.isInspectionCompleted;
     final bool hasBreakdownLock =
         _isBrokenDown || state.isVehicleLockedByBreakdown();
-    final bool isLocked = !isApproved || hasBreakdownLock;
+    final bool isLocked = state.isFuelLocked || hasBreakdownLock;
 
     final activeStatus = (_activeFuelRequest?['status'] ?? '')
         .toString()
@@ -1319,9 +1317,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
 
     final String lockReasonSub = hasBreakdownLock
         ? 'Khóa • Xe báo hỏng'
-        : (isInspectionSubmitted
-              ? 'Khóa • Chờ duyệt 8 ảnh'
-              : 'Khóa • Cần chụp 8 ảnh');
+        : 'Khóa • Quá 23:59 T7 chưa chụp 5 ảnh';
 
     final String fuelSub = isLocked
         ? lockReasonSub
@@ -1516,27 +1512,27 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
     );
   }
 
-  /// Thẻ ngang Rà soát xe (8 ảnh, mỗi tuần một lần - chuẩn ảnh 01_trang_chinh.png)
+  /// Thẻ ngang Rà soát xe (5 ảnh trong ngày Thứ Bảy - tự động đạt, quá 23:59 T7 tự khóa dầu)
   Widget _buildWeeklyInspectionSummaryTile(
     BuildContext context,
     AppState state,
   ) {
-    final bool approved = state.isApprovedByDispatcher;
     final bool completed = state.isInspectionCompleted;
     final bool retakeRequired = state.isInspectionRetakeRequired;
+    final bool fuelLocked = state.isFuelLocked;
     final bool canCapture = state.canCaptureWeeklyInspection;
 
-    final int daysRemaining = AppState.daysRemainingInInspectionCycle();
-    final String pillLabel = approved
-        ? 'Đã duyệt'
+    final String pillLabel = completed
+        ? 'Đã hoàn tất'
         : (retakeRequired
               ? 'Chụp lại'
-              : (completed ? 'Chờ duyệt' : 'Còn $daysRemaining ngày'));
-    final DriverStatusTone pillTone = approved
+              : (fuelLocked ? 'Đã khóa dầu' : 'Hạn T7'));
+    final DriverStatusTone pillTone = completed
         ? DriverStatusTone.success
-        : (retakeRequired
+        : ((retakeRequired || fuelLocked)
               ? DriverStatusTone.danger
-              : (completed ? DriverStatusTone.info : DriverStatusTone.warning));
+              : DriverStatusTone.warning);
+    final bool approved = completed;
 
     return Card(
       key: const ValueKey('driver_action_inspection'),
@@ -1603,13 +1599,13 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      approved
-                          ? 'Đã hoàn tất 8 ảnh tuần này'
+                      completed
+                          ? 'Đã chụp đủ 5 ảnh tuần này (tự động đạt)'
                           : (retakeRequired
-                                ? 'Điều phối yêu cầu chụp lại 8 ảnh'
-                                : (completed
-                                      ? 'Đã gửi đủ 8 ảnh • Chờ duyệt'
-                                      : '8 ảnh, mỗi tuần một lần')),
+                                ? 'Cần chụp lại đủ 5 ảnh kiểm tra xe'
+                                : (fuelLocked
+                                      ? 'Quá 23:59 Thứ Bảy chưa chụp • Đã khóa đổ dầu'
+                                      : '5 ảnh trong ngày Thứ Bảy (hạn 23:59)')),
                       style: TextStyle(
                         fontSize: 13.5,
                         color: retakeRequired
@@ -2019,12 +2015,10 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
     if (!approved) {
       badgeText = retakeRequired
           ? "Yêu cầu chụp lại"
-          : (completedInspection ? "Chờ duyệt 8 ảnh" : "Chưa rà soát");
-      badgeTone = retakeRequired
+          : (state.isFuelLocked ? "Đã khóa dầu" : "Chưa chụp 5 ảnh");
+      badgeTone = (retakeRequired || state.isFuelLocked)
           ? DriverStatusTone.danger
-          : (completedInspection
-                ? DriverStatusTone.info
-                : DriverStatusTone.warning);
+          : DriverStatusTone.warning;
     } else if (!hasAssignedOrder) {
       badgeText = "Chờ gắn lệnh";
       badgeTone = DriverStatusTone.neutral;
@@ -2082,10 +2076,10 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
             if (!approved) ...[
               Text(
                 retakeRequired
-                    ? "Điều phối yêu cầu chụp lại 8 ảnh"
-                    : (completedInspection
-                          ? "Đang chờ Điều phối duyệt 8 ảnh"
-                          : "Cần rà soát xe tuần này"),
+                    ? "Cần chụp lại đủ 5 ảnh"
+                    : (state.isFuelLocked
+                          ? "Đã khóa dầu (quá 23:59 Thứ Bảy)"
+                          : "Cần chụp đủ 5 ảnh trong ngày Thứ Bảy"),
                 style: const TextStyle(
                   fontSize: 19.5,
                   fontWeight: FontWeight.w800,
@@ -2097,17 +2091,17 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
               Text(
                 retakeRequired
                     ? (rejectionReason.isNotEmpty
-                          ? "Lý do: $rejectionReason. Vui lòng chụp lại đủ 8 ảnh quanh xe để Điều phối duyệt."
-                          : "Bộ ảnh trước chưa đạt yêu cầu. Vui lòng chụp lại đủ 8 ảnh quanh xe để Điều phối duyệt.")
-                    : (completedInspection
-                          ? "Đã gửi đủ 8 ảnh tuần này. Xe ${state.selectedPlate} sẽ tự mở nhận chuyến ngay khi Điều phối bấm Duyệt."
-                          : "Chụp đủ 8 ảnh quanh xe mỗi tuần một lần (Thứ Bảy) để Điều phối duyệt nhận chuyến."),
+                          ? "Lý do: $rejectionReason. Vui lòng chụp lại đủ 5 ảnh (Đầu xe, Hông phải xe, Đuôi Mooc, Hông trái xe, Taplô)."
+                          : "Bộ ảnh trước chưa đạt yêu cầu. Vui lòng chụp lại đủ 5 ảnh.")
+                    : (state.isFuelLocked
+                          ? "Xe ${state.selectedPlate} chưa chụp đủ 5 ảnh trước 23:59 Thứ Bảy nên đã tự khóa đổ dầu. Chụp đủ 5 ảnh là mở lại ngay, không cần chờ duyệt."
+                          : "Chụp đủ 5 ảnh (Đầu xe, Hông phải xe, Đuôi Mooc, Hông trái xe, Taplô) trước 23:59 Thứ Bảy. Không cần chờ điều phối duyệt."),
                 style: TextStyle(
                   fontSize: 14.5,
-                  color: retakeRequired
+                  color: (retakeRequired || state.isFuelLocked)
                       ? DriverColors.danger
                       : DriverColors.textSecondary,
-                  fontWeight: retakeRequired
+                  fontWeight: (retakeRequired || state.isFuelLocked)
                       ? FontWeight.w600
                       : FontWeight.w400,
                   height: 1.4,
@@ -2117,10 +2111,10 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
               DriverPrimaryActionButton(
                 key: const ValueKey('driver_inspection_hero_cta'),
                 label: retakeRequired
-                    ? "Chụp lại 8 ảnh tuần này"
+                    ? "Chụp lại 5 ảnh tuần này"
                     : (completedInspection
-                          ? "Đã gửi đủ 8 ảnh • Chờ duyệt"
-                          : "Chụp 8 ảnh tuần này"),
+                          ? "Đã hoàn tất 5 ảnh"
+                          : "Chụp 5 ảnh tuần này"),
                 icon: canCaptureInspection
                     ? Icons.camera_alt_rounded
                     : Icons.hourglass_top_rounded,
@@ -2556,7 +2550,7 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
 
     final bool hasBreakdownLock =
         _isBrokenDown || state.isVehicleLockedByBreakdown();
-    if (!state.isApprovedByDispatcher || hasBreakdownLock) {
+    if (state.isFuelLocked || hasBreakdownLock) {
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -2564,9 +2558,9 @@ class _DriverScheduleScreenState extends State<DriverScheduleScreen>
           content: Text(
             hasBreakdownLock
                 ? 'Xe $plate đang Báo hỏng, chưa thể đề xuất đổ dầu.'
-                : (state.isInspectionCompleted
-                      ? 'Xe $plate đang chờ duyệt 8 ảnh, chưa thể đổ dầu.'
-                      : 'Xe $plate chưa rà soát 8 ảnh tuần này.'),
+                : (state.fuelLockReason.trim().isNotEmpty
+                      ? state.fuelLockReason.trim()
+                      : 'Xe $plate chưa chụp đủ 5 ảnh trước 23:59 Thứ Bảy, hệ thống đã tự khóa đổ dầu.'),
           ),
         ),
       );

@@ -138,6 +138,14 @@ class DriverPhotosExportTests(unittest.TestCase):
             with open(full, "wb") as f:
                 f.write(content)
 
+        # Thêm b2, b3 và ảnh sự cố trên đơn để kiểm thử lọc theo order_steps
+        self.files["orders/b2.jpg"] = b"ORD_B2_CONTENT"
+        self.files["orders/b3.jpg"] = b"ORD_B3_CONTENT"
+        self.files["orders/repair.jpg"] = b"ORD_REPAIR_CONTENT"
+        for rel in ("orders/b2.jpg", "orders/b3.jpg", "orders/repair.jpg"):
+            with open(os.path.join(self.upload_dir, rel), "wb") as f:
+                f.write(self.files[rel])
+
         self.now_vn = datetime(2026, 12, 23, 10, 0, tzinfo=VN_TZ)
         self.old_vn = datetime(2026, 11, 10, 10, 0, tzinfo=VN_TZ)
         self.db_data = {
@@ -330,6 +338,72 @@ class DriverPhotosExportTests(unittest.TestCase):
             params={"date_from": "2026-12-25", "date_to": "2026-12-20"},
         )
         self.assertEqual(res_bad.status_code, 400)
+
+    def test_filter_order_steps_b1_b2_b3_b4(self):
+        self.db_data["orders"][0]["weigh_slip_photo_url"] = "/uploads/orders/b2.jpg"
+        self.db_data["orders"][0]["arrival_photo_url"] = "/uploads/orders/b3.jpg"
+        self.db_data["orders"][0]["repair_photo_url"] = "/uploads/orders/repair.jpg"
+        client = self._build_client({"id": 1, "username": "admin", "roles": ["admin"]})
+
+        # Không truyền order_steps -> lấy đủ B1-B4 + sửa chữa (5 ảnh cho đơn SM-201)
+        all_res = client.get(
+            "/api/v1/driver-photos/export/summary",
+            params={
+                "category": "order",
+                "date_from": "2026-12-23",
+                "date_to": "2026-12-23",
+            },
+        )
+        self.assertEqual(all_res.status_code, 200)
+        import json
+
+        all_data = json.loads(all_res.body.decode("utf-8"))
+        self.assertEqual(all_data["total_files"], 5)
+        self.assertIsNone(all_data["order_steps"])
+
+        # Lọc riêng B2, B4 -> chỉ b2.jpg và b4.jpg, bỏ B1/B3/repair
+        sub_res = client.get(
+            "/api/v1/driver-photos/export/download",
+            params={
+                "category": "order",
+                "date_from": "2026-12-23",
+                "date_to": "2026-12-23",
+                "order_steps": "B4, b2",
+            },
+        )
+        self.assertEqual(sub_res.status_code, 200)
+        self.assertEqual(sub_res.headers.get("x-photo-count"), "2")
+        self.assertIn("order_b2_b4_", sub_res.headers.get("content-disposition", ""))
+        with zipfile.ZipFile(io.BytesIO(sub_res.body), "r") as zf:
+            names = [n for n in zf.namelist() if n != "manifest.csv"]
+            self.assertEqual(len(names), 2)
+            self.assertTrue(any("b2_phieu_can" in n for n in names))
+            self.assertTrue(any("b4_giao_hang" in n for n in names))
+            self.assertFalse(any("b1_vao_nha_may" in n for n in names))
+            self.assertFalse(any("b3_den_cong_trinh" in n for n in names))
+            self.assertFalse(any("sua_chua_don" in n for n in names))
+
+        # Lọc cả 4 bước b1,b2,b3,b4 -> loại trừ repair.jpg
+        b14_res = client.get(
+            "/api/v1/driver-photos/export/summary",
+            params={
+                "category": "order",
+                "date_from": "2026-12-23",
+                "date_to": "2026-12-23",
+                "order_steps": "b1,b2,b3,b4",
+            },
+        )
+        self.assertEqual(b14_res.status_code, 200)
+        b14_data = json.loads(b14_res.body.decode("utf-8"))
+        self.assertEqual(b14_data["total_files"], 4)
+        self.assertEqual(b14_data["order_steps"], ["b1", "b2", "b3", "b4"])
+
+        # Token không hợp lệ -> 400
+        bad_res = client.get(
+            "/api/v1/driver-photos/export/summary",
+            params={"category": "order", "order_steps": "b1,b9"},
+        )
+        self.assertEqual(bad_res.status_code, 400)
 
 
 if __name__ == "__main__":

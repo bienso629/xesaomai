@@ -49,45 +49,27 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
       'flashDefault': false,
     },
     {
-      'step': InspectionStep.frontTiresRight,
-      'title': "2. Lốp & Hông phải",
-      'guide': "Chụp rõ lốp trước/sau bên phụ, gương chiếu hậu và bậc lên xuống.",
-      'flashDefault': false,
-    },
-    {
-      'step': InspectionStep.fuelTankRight,
-      'title': "3. Bình dầu & ắc-quy",
-      'guide': "Chụp rõ nắp bình dầu, niêm phong khóa, bình ắc-quy và thùng đồ nghề.",
-      'flashDefault': true,
-    },
-    {
-      'step': InspectionStep.trailerRightFlank,
-      'title': "4. Hông phải Rơ-mooc",
-      'guide': "Chụp dọc thân mooc bên phụ, dàn lốp mooc và chắn bùn phải.",
+      'step': InspectionStep.rightSide,
+      'title': "2. Hông phải xe",
+      'guide': "Chụp dọc hông phải đầu kéo & rơ-mooc, bình dầu và dàn lốp bên phụ.",
       'flashDefault': false,
     },
     {
       'step': InspectionStep.trailerRear,
-      'title': "5. Đuôi Mooc",
+      'title': "3. Đuôi Mooc",
       'guide': "Chụp rõ biển số mooc, cụm đèn hậu, xi-nhan và thanh cản sau.",
       'flashDefault': false,
     },
     {
-      'step': InspectionStep.trailerLeftFlank,
-      'title': "6. Hông trái Rơ-mooc",
-      'guide': "Chụp dọc thân mooc bên tài, dàn lốp mooc và lốp dự phòng.",
+      'step': InspectionStep.leftSide,
+      'title': "4. Hông trái xe",
+      'guide': "Chụp dọc hông trái đầu kéo & rơ-mooc, dàn lốp bên tài và lốp dự phòng.",
       'flashDefault': false,
     },
     {
-      'step': InspectionStep.fifthWheelLanding,
-      'title': "7. Mâm xoay & chân chống",
-      'guide': "Chụp rõ chốt mâm xoay kết nối, giắc hơi/điện và chân chống mooc.",
-      'flashDefault': true,
-    },
-    {
       'step': InspectionStep.dashboard,
-      'title': "8. Táp-lô (ODO)",
-      'guide': "Bật khóa điện, chụp rõ số km ODO, kim dầu và đèn báo táp-lô.",
+      'title': "5. Taplô",
+      'guide': "Bật khóa điện, chụp rõ số km ODO, kim dầu và đèn báo trên taplô.",
       'flashDefault': false,
     },
   ];
@@ -439,7 +421,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
 
     Map<String, dynamic> submitRes = {
       'success': false,
-      'message': 'Không thể gửi phiếu kiểm tra 8 ảnh. Vui lòng thử lại.',
+      'message': 'Không thể gửi phiếu kiểm tra 5 ảnh. Vui lòng thử lại.',
     };
     try {
       // Tải song song các ảnh chưa upload (có thử lại 1 lần nếu mạng chập chờn)
@@ -479,13 +461,13 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
       );
       final String todayStr =
           "${cycleSaturday.year.toString().padLeft(4, '0')}-${cycleSaturday.month.toString().padLeft(2, '0')}-${cycleSaturday.day.toString().padLeft(2, '0')}";
-      final String img1 = serverUrls.isNotEmpty ? serverUrls[0] : '';
-      final String img2 = serverUrls.length > 1 ? serverUrls[1] : '';
-      final String img3 = serverUrls.length > 2 ? serverUrls[2] : '';
-      final String img4 = serverUrls.length > 3 ? serverUrls[3] : '';
+      final String img1 = serverUrls.isNotEmpty ? serverUrls[0] : ''; // 1. Đầu xe
+      final String img2 = serverUrls.length > 1 ? serverUrls[1] : ''; // 2. Hông phải xe
+      final String img3 = serverUrls.length > 2 ? serverUrls[2] : ''; // 3. Đuôi Mooc
+      final String img4 = serverUrls.length > 3 ? serverUrls[3] : ''; // 4. Hông trái xe
       final String img5 = uploadedTaploUrl.isNotEmpty
           ? uploadedTaploUrl
-          : (serverUrls.isNotEmpty ? serverUrls.last : '');
+          : (serverUrls.isNotEmpty ? serverUrls.last : ''); // 5. Taplô
 
       // Đảm bảo tọa độ hợp lệ cho mọi ảnh: nếu một ảnh nào bị khuyết lat/lng thì kế thừa từ ảnh hợp lệ kế bên
       double fallbackLat = _capturedPhotos.last.latitude;
@@ -504,9 +486,9 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
         checkDate: todayStr,
         plateNumber: state.selectedPlate,
         imgFront: img1,
-        imgRear: img2,
-        imgLeft: img3,
-        imgRight: img4,
+        imgRight: img2,
+        imgRear: img3,
+        imgLeft: img4,
         imgDashboard: img5,
         gpsLat: fallbackLat,
         gpsLng: fallbackLng,
@@ -549,7 +531,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
             backgroundColor: Colors.red.shade700,
             duration: const Duration(seconds: 4),
             content: Text(
-              '${submitRes['message'] ?? 'Không thể gửi 8 ảnh rà soát. Vui lòng thử lại.'}',
+              '${submitRes['message'] ?? 'Không thể gửi 5 ảnh rà soát. Vui lòng thử lại.'}',
             ),
           ),
         );
@@ -584,7 +566,7 @@ class _CameraInspectionScreenState extends State<CameraInspectionScreen> with Wi
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  "Gửi thành công 8 ảnh xe ${state.selectedPlate} (${_formatKm(finalKm)} km)! Đang chờ duyệt.",
+                  "Đã gửi đủ 5 ảnh xe ${state.selectedPlate} (${_formatKm(finalKm)} km)! Tự động đạt, không cần chờ duyệt.",
                   style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
                 ),
               ),
@@ -1296,7 +1278,7 @@ String _formatKmValue(double val) {
   return buf.toString();
 }
 
-/// Kết quả trả về từ hộp thoại xác nhận đồng hồ Táp-lô (Bước 8/8).
+/// Kết quả trả về từ hộp thoại xác nhận đồng hồ Taplô (Bước 5/5).
 class TaploOcrConfirmResult {
   final bool isRetake;
   final double finalKm;
@@ -1329,7 +1311,7 @@ typedef TaploOcrReader = Future<Map<String, dynamic>> Function({
   String? contextLabel,
 });
 
-/// Hộp thoại xác nhận số km đồng hồ Táp-lô (Bước 8/8).
+/// Hộp thoại xác nhận số km đồng hồ Taplô (Bước 5/5).
 /// Quản lý [TextEditingController] trong [State.dispose] để tránh lỗi giải phóng
 /// controller sớm khi hộp thoại vẫn đang chạy hiệu ứng đóng.
 class TaploOcrConfirmDialog extends StatefulWidget {
@@ -1430,7 +1412,7 @@ class _TaploOcrConfirmDialogState extends State<TaploOcrConfirmDialog> {
         plateNumber: widget.plateNumber,
         photoUrl: _uploadedTaploUrl,
         filename: 'taplo_${DateTime.now().millisecondsSinceEpoch}.jpg',
-        contextLabel: 'kiểm tra xe 8 ảnh đầu tuần (Thứ Bảy)',
+        contextLabel: 'kiểm tra xe 5 ảnh Thứ Bảy',
       );
       if (!mounted || _isClosing) return;
 
@@ -1527,7 +1509,7 @@ class _TaploOcrConfirmDialogState extends State<TaploOcrConfirmDialog> {
             const SizedBox(width: 10),
             const Expanded(
               child: Text(
-                "Xác nhận đồng hồ Táp-lô (Bước 8/8)",
+                "Xác nhận đồng hồ Taplô (Bước 5/5)",
                 style: TextStyle(
                   fontWeight: FontWeight.w800,
                   fontSize: 17,

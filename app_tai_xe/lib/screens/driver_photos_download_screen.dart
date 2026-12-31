@@ -18,6 +18,7 @@ class DriverPhotosDownloadScreen extends StatefulWidget {
     String? dateFrom,
     String? dateTo,
     String? plateNumber,
+    List<String>? orderSteps,
   })? fetchSummary;
 
   final Future<String?> Function(String suggestedFileName)? pickSavePath;
@@ -28,6 +29,7 @@ class DriverPhotosDownloadScreen extends StatefulWidget {
     String? dateFrom,
     String? dateTo,
     String? plateNumber,
+    List<String>? orderSteps,
     void Function(int receivedBytes, int totalBytes)? onProgress,
     void Function(http.Client client)? onClientCreated,
     bool Function()? isCancelled,
@@ -89,11 +91,19 @@ class _DriverPhotosDownloadScreenState
     {'value': 'other', 'label': 'Cấp dầu / Chứng từ / ODO thủ công'},
   ];
 
+  static const List<Map<String, String>> _orderStepOptions = [
+    {'value': 'b1', 'label': 'B1 - Vào nhà máy'},
+    {'value': 'b2', 'label': 'B2 - Phiếu cân'},
+    {'value': 'b3', 'label': 'B3 - Đến công trình'},
+    {'value': 'b4', 'label': 'B4 - Giao hàng'},
+  ];
+
   final TextEditingController _plateCtrl = TextEditingController();
   final DateFormat _isoFmt = DateFormat('yyyy-MM-dd');
   final DateFormat _vnFmt = DateFormat('dd/MM/yyyy');
 
   String _category = 'all';
+  final Set<String> _selectedOrderSteps = <String>{};
   DateTime? _dateFrom;
   DateTime? _dateTo;
 
@@ -136,6 +146,14 @@ class _DriverPhotosDownloadScreenState
     return v.isEmpty ? null : v;
   }
 
+  List<String>? get _activeOrderSteps {
+    if (_category != 'order' || _selectedOrderSteps.isEmpty) return null;
+    return _orderStepOptions
+        .map((opt) => opt['value']!)
+        .where(_selectedOrderSteps.contains)
+        .toList();
+  }
+
   Future<void> _loadSummary() async {
     setState(() {
       _loadingSummary = true;
@@ -147,6 +165,7 @@ class _DriverPhotosDownloadScreenState
       dateFrom: _dateFromIso,
       dateTo: _dateToIso,
       plateNumber: _plateQuery,
+      orderSteps: _activeOrderSteps,
     );
     if (!mounted) return;
     if (res['ok'] == true && res['data'] is Map) {
@@ -225,6 +244,10 @@ class _DriverPhotosDownloadScreenState
     final parts = <String>['Hinh_Anh_Tai_Xe'];
     if (_category != 'all') {
       parts.add(_category);
+    }
+    final steps = _activeOrderSteps;
+    if (steps != null && steps.isNotEmpty) {
+      parts.add(steps.join('_'));
     }
     final plate = _plateQuery;
     if (plate != null) {
@@ -344,6 +367,7 @@ class _DriverPhotosDownloadScreenState
       dateFrom: _dateFromIso,
       dateTo: _dateToIso,
       plateNumber: _plateQuery,
+      orderSteps: _activeOrderSteps,
       onClientCreated: (client) {
         _activeClient = client;
       },
@@ -603,7 +627,12 @@ class _DriverPhotosDownloadScreenState
                                     ? null
                                     : (val) {
                                         if (val == null) return;
-                                        setState(() => _category = val);
+                                        setState(() {
+                                          _category = val;
+                                          if (_category != 'order') {
+                                            _selectedOrderSteps.clear();
+                                          }
+                                        });
                                         _loadSummary();
                                       },
                               ),
@@ -708,6 +737,92 @@ class _DriverPhotosDownloadScreenState
                           ),
                         ],
                       ),
+                      if (_category == 'order') ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          key: const ValueKey('driver_photos_order_steps'),
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.grey.shade50,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: Colors.grey.shade300),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(
+                                    'Chọn bước đơn hàng (tùy chọn):',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.blueGrey.shade900,
+                                    ),
+                                  ),
+                                  Text(
+                                    _selectedOrderSteps.isEmpty
+                                        ? 'Không chọn bước nào: tải toàn bộ (B1-B4 & sự cố)'
+                                        : 'Đang lọc ${_selectedOrderSteps.length} bước đã chọn',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: Colors.grey.shade600,
+                                    ),
+                                  ),
+                                  if (_selectedOrderSteps.isNotEmpty)
+                                    SizedBox(
+                                      height: 26,
+                                      child: TextButton(
+                                        key: const ValueKey(
+                                          'driver_photos_clear_order_steps',
+                                        ),
+                                        style: TextButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                          ),
+                                          minimumSize: const Size(0, 26),
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius:
+                                                BorderRadius.circular(4),
+                                          ),
+                                        ),
+                                        onPressed: _downloading
+                                            ? null
+                                            : () {
+                                                setState(
+                                                  _selectedOrderSteps.clear,
+                                                );
+                                                _loadSummary();
+                                              },
+                                        child: const Text(
+                                          'Bỏ chọn',
+                                          style: TextStyle(fontSize: 11.5),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: _orderStepOptions
+                                    .map(_buildOrderStepCheckbox)
+                                    .toList(),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 10),
                       Wrap(
                         spacing: 8,
@@ -974,6 +1089,82 @@ class _DriverPhotosDownloadScreenState
                       ],
                     ],
                   ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOrderStepCheckbox(Map<String, String> opt) {
+    final step = opt['value']!;
+    final label = opt['label']!;
+    final checked = _selectedOrderSteps.contains(step);
+    return MouseRegion(
+      cursor:
+          _downloading ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      child: InkWell(
+        key: ValueKey('driver_photos_step_$step'),
+        hoverColor: Colors.transparent,
+        borderRadius: BorderRadius.circular(4),
+        onTap: _downloading
+            ? null
+            : () {
+                setState(() {
+                  if (checked) {
+                    _selectedOrderSteps.remove(step);
+                  } else {
+                    _selectedOrderSteps.add(step);
+                  }
+                });
+                _loadSummary();
+              },
+        child: Container(
+          height: 32,
+          padding: const EdgeInsets.only(left: 4, right: 10),
+          decoration: BoxDecoration(
+            color: checked ? Colors.blue.shade50 : Colors.white,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(
+              color: checked ? Colors.blue.shade600 : Colors.grey.shade300,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 28,
+                height: 28,
+                child: Checkbox(
+                  value: checked,
+                  hoverColor: Colors.transparent,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(3),
+                  ),
+                  activeColor: Colors.blue.shade800,
+                  onChanged: _downloading
+                      ? null
+                      : (val) {
+                          setState(() {
+                            if (val == true) {
+                              _selectedOrderSteps.add(step);
+                            } else {
+                              _selectedOrderSteps.remove(step);
+                            }
+                          });
+                          _loadSummary();
+                        },
+                ),
+              ),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: checked ? FontWeight.w600 : FontWeight.normal,
+                  color: checked ? Colors.blue.shade900 : Colors.black87,
                 ),
               ),
             ],

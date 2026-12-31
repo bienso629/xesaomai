@@ -1554,13 +1554,10 @@ def _ensure_rest_scheduler_started():
 
 
 def _rest_request_scheduler_tick(conn=None) -> dict:
-    """Chạy 1 nhịp đồng bộ trạng thái Báo nghỉ theo ngày (giờ Việt Nam):
-    - Yêu cầu đã duyệt mà ĐẾN ngày bắt đầu nghỉ (rest_start_date <= hôm nay < return_work_date)
-      và xe đang 'ready' -> chuyển xe sang 'inactive' (Báo nghỉ).
-    - Yêu cầu đã duyệt mà HẾT nghỉ (return_work_date <= hôm nay), xe đang 'inactive'
-      và trạng thái do hệ thống đặt (vehicle_status_updated không rỗng) -> trả xe về 'ready'
-      và đóng yêu cầu thành 'completed'.
-    Xe bị Điều phối/Quản lý đặt 'inactive' thủ công (không qua luồng Báo nghỉ) không bị tự động mở.
+    """Chạy 1 nhịp dọn dẹp yêu cầu Báo nghỉ theo ngày (giờ Việt Nam):
+    - KHÔNG tự động đổi trạng thái xe (Admin/Quản lý tự chọn trạng thái xe thủ công).
+    - Yêu cầu đã duyệt mà HẾT nghỉ (return_work_date <= hôm nay) -> đóng yêu cầu thành
+      'completed' để không còn treo ở trạng thái đã duyệt, giữ nguyên trạng thái xe hiện tại.
     """
     own_conn = conn is None
     if own_conn:
@@ -1572,66 +1569,8 @@ def _rest_request_scheduler_tick(conn=None) -> dict:
     try:
         cur.execute(
             """SELECT DISTINCT ON (r.plate_number)
-                       r.plate_number, r.rest_start_date, r.return_work_date,
-                       r.driver_id, v.status AS vehicle_status
+                       r.plate_number, r.return_work_date, r.driver_id
                 FROM rest_requests r
-                LEFT JOIN vehicles v ON v.plate_number = r.plate_number
-                WHERE r.status = 'approved'
-                  AND r.rest_start_date <= %s
-                  AND r.return_work_date > %s
-                ORDER BY r.plate_number,
-                         COALESCE(r.reviewed_at, r.updated_at, r.created_at) DESC NULLS LAST,
-                         r.id DESC""",
-            (today, today),
-        )
-        for row in cur.fetchall() or []:
-            plate = (row.get("plate_number") or "").strip()
-            if not plate:
-                continue
-            if (row.get("vehicle_status") or VEHICLE_STATUS_READY) != VEHICLE_STATUS_READY:
-                continue
-            start_d = row.get("rest_start_date")
-            start_vn = (
-                start_d.strftime("%d/%m/%Y")
-                if isinstance(start_d, date)
-                else str(start_d or "")
-            )
-            cur.execute(
-                """UPDATE vehicles
-                   SET status = %s,
-                       vehicle_status_updated = CURRENT_TIMESTAMP,
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE plate_number = %s AND status = %s""",
-                (VEHICLE_STATUS_INACTIVE, plate, VEHICLE_STATUS_READY),
-            )
-            activated.append(plate)
-            log_driver_activity(
-                cur,
-                user_id=row.get("driver_id"),
-                username=None,
-                full_name=None,
-                role_code="driver",
-                action="BAT_DAU_BAO_NGHI",
-                action_detail=(
-                    f"Hệ thống tự động chuyển xe {plate} sang Báo nghỉ "
-                    f"(đúng ngày bắt đầu nghỉ {start_vn})"
-                ),
-                plate=plate,
-            )
-            _emit_event(
-                "vehicle_status_updated",
-                {
-                    "plate_number": plate,
-                    "status": VEHICLE_STATUS_INACTIVE,
-                    "old_status": VEHICLE_STATUS_READY,
-                },
-            )
-        cur.execute(
-            """SELECT DISTINCT ON (r.plate_number)
-                       r.plate_number, r.return_work_date, r.driver_id,
-                       v.status AS vehicle_status, v.vehicle_status_updated
-                FROM rest_requests r
-                LEFT JOIN vehicles v ON v.plate_number = r.plate_number
                 WHERE r.status = 'approved'
                   AND r.return_work_date <= %s
                 ORDER BY r.plate_number,
@@ -1649,33 +1588,13 @@ def _rest_request_scheduler_tick(conn=None) -> dict:
                 if isinstance(return_d, date)
                 else str(return_d or "")
             )
-            # Đóng mọi yêu cầu approved đã hết hạn nghỉ của xe
+            # Đóng mọi yêu cầu approved đã hết hạn nghỉ của xe, KHÔNG đổi trạng thái xe
             cur.execute(
                 """UPDATE rest_requests
                    SET status = 'completed', updated_at = CURRENT_TIMESTAMP
                    WHERE plate_number = %s AND status = 'approved'""",
                 (plate,),
             )
-            # Chỉ TỰ kích hoạt lại xe khi trạng thái inactive là do hệ thống Báo nghỉ đặt
-            veh_status = row.get("vehicle_status")
-            sys_set = row.get("vehicle_status_updated") is not None
-            if veh_status == VEHICLE_STATUS_INACTIVE and sys_set:
-                cur.execute(
-                    """UPDATE vehicles
-                       SET status = %s,
-                           vehicle_status_updated = NULL,
-                           updated_at = CURRENT_TIMESTAMP
-                       WHERE plate_number = %s AND status = %s""",
-                    (VEHICLE_STATUS_READY, plate, VEHICLE_STATUS_INACTIVE),
-                )
-                _emit_event(
-                    "vehicle_status_updated",
-                    {
-                        "plate_number": plate,
-                        "status": VEHICLE_STATUS_READY,
-                        "old_status": VEHICLE_STATUS_INACTIVE,
-                    },
-                )
             completed.append(plate)
             log_driver_activity(
                 cur,
@@ -1685,11 +1604,8 @@ def _rest_request_scheduler_tick(conn=None) -> dict:
                 role_code="driver",
                 action="KET_THUC_BAO_NGHI",
                 action_detail=(
-                    f"Hệ thống tự động kích hoạt lại xe {plate} hoạt động bình thường "
-                    f"(đến ngày làm việc lại {return_vn})"
-                    if veh_status == VEHICLE_STATUS_INACTIVE and sys_set
-                    else f"Hệ thống tự động đóng yêu cầu Báo nghỉ đã hết hạn của xe {plate} "
-                    f"(ngày làm việc lại {return_vn})"
+                    f"Hệ thống tự động đóng yêu cầu Báo nghỉ đã hết hạn của xe {plate} "
+                    f"(ngày làm việc lại {return_vn}; giữ nguyên trạng thái xe để Admin/Quản lý tự chọn)"
                 ),
                 plate=plate,
             )
@@ -8950,6 +8866,7 @@ def update_vehicle(plate_number: str, v: VehicleUpdate, current_user: dict = Dep
         if v.status is not None:
             updates.append("status = %s")
             params.append(v.status)
+            updates.append("vehicle_status_updated = NULL")
 
         if updates:
             updates.append("updated_at = CURRENT_TIMESTAMP")
@@ -9614,25 +9531,8 @@ def review_rest_request(
             _emit_event("rest_request_reviewed", result, target_user_id=rr_driver_id)
             return result
 
-        # Đồng ý duyệt Báo nghỉ: chỉ phê duyệt yêu cầu, trạng thái xe (Báo nghỉ 'inactive')
-        # sẽ TỰ ĐỘNG có hiệu lực đúng ngày bắt đầu nghỉ (rest_start_date) do bộ định thời
-        # _rest_request_scheduler_loop chuyển đổi; trước ngày đó xe vẫn giữ trạng thái hiện tại.
-        cur.execute("SELECT status FROM vehicles WHERE plate_number = %s", (plate,))
-        veh_row = cur.fetchone()
-        old_veh_status = veh_row.get("status") if veh_row else None
-        rest_start = rr.get("rest_start_date")
-        try:
-            rest_start_d = (
-                rest_start
-                if isinstance(rest_start, date)
-                else date.fromisoformat(str(rest_start or "")[:10])
-            )
-        except Exception:
-            rest_start_d = None
-        today_vn = datetime.now(timezone(timedelta(hours=7))).date()
-        # Nếu duyệt trễ (ngày nghỉ đã bắt đầu từ hôm nay hoặc trước đó): chuyểninactive ngay
-        activate_now = rest_start_d is not None and rest_start_d <= today_vn
-
+        # Đồng ý duyệt Báo nghỉ: chỉ phê duyệt yêu cầu, KHÔNG tự động đổi trạng thái xe.
+        # Admin/Quản lý/Điều phối tự chọn trạng thái xe thủ công trong màn hình Đội xe & Phương tiện.
         cur.execute(
             """UPDATE rest_requests
                SET status = 'approved',
@@ -9644,22 +9544,10 @@ def review_rest_request(
                WHERE id = %s""",
             (approver_id, approver_name, review_note, request_id),
         )
-        if activate_now:
-            # Ngày nghỉ đã đến (duyệt trong ngày nghỉ hoặc duyệt trễ): bật Báo nghỉ ngay như cũ
-            cur.execute(
-                """UPDATE vehicles
-                   SET status = %s, vehicle_status_updated = CURRENT_TIMESTAMP
-                   WHERE plate_number = %s AND status = %s""",
-                (VEHICLE_STATUS_INACTIVE, plate, VEHICLE_STATUS_READY),
-            )
         app_detail = (
             f"{approver_name} đã duyệt Báo nghỉ xe {plate}: "
-            f"nghỉ từ {start_vn}, ngày làm việc lại {return_vn}"
-            + (
-                ""
-                if activate_now
-                else f" (xe sẽ tự chuyển Báo nghỉ từ {start_vn})"
-            )
+            f"nghỉ từ {start_vn}, ngày làm việc lại {return_vn} "
+            f"(giữ nguyên trạng thái xe để Admin/Quản lý tự chọn)"
         )
         if review_note:
             app_detail += f" | Ghi chú: {review_note}"
@@ -9678,15 +9566,6 @@ def review_rest_request(
         rows = _fetch_rest_requests(cur, request_id=request_id, limit=1)
         result = rows[0] if rows else {"id": request_id, "status": "approved"}
         _emit_event("rest_request_reviewed", result, target_user_id=rr_driver_id)
-        if activate_now:
-            _emit_event(
-                "vehicle_status_updated",
-                {
-                    "plate_number": plate,
-                    "status": VEHICLE_STATUS_INACTIVE,
-                    "old_status": old_veh_status,
-                },
-            )
         return result
     except HTTPException:
         conn.rollback()
@@ -12044,11 +11923,21 @@ def get_active_fuel_request_for_vehicle(
         )
         active = next((r for r in rows if r.get("status") in ("pending", "approved")), None)
         latest = rows[0] if rows else None
+        lock = _evaluate_weekly_fuel_lock(
+            cur,
+            plate_number,
+            driver_type=current_user.get("driver_type"),
+        )
         return {
             "plate_number": plate_number,
             "active_request": active,
             "latest_request": latest,
             "history": rows[:5],
+            "is_inspected": lock["is_inspected"],
+            "fuel_locked": lock["fuel_locked"],
+            "fuel_lock_reason": lock["fuel_lock_reason"],
+            "inspection_deadline": lock["inspection_deadline"],
+            "inspection_cycle": lock["inspection_cycle"],
         }
     finally:
         cur.close()
@@ -12139,6 +12028,17 @@ def create_fuel_request(
         )
         v_row = cur.fetchone()
         canonical_plate = v_row["plate_number"] if v_row else plate.upper()
+
+        fuel_lock = _evaluate_weekly_fuel_lock(
+            cur,
+            canonical_plate,
+            driver_type=current_user.get("driver_type"),
+        )
+        if fuel_lock["fuel_locked"]:
+            raise HTTPException(
+                status_code=403,
+                detail=fuel_lock["fuel_lock_reason"],
+            )
 
         # Kiểm tra nếu xe đang có đề xuất pending hoặc approved chưa đóng lượt đổ
         cur.execute(
@@ -12403,7 +12303,13 @@ def review_fuel_request(
             _emit_event("fuel_request_reviewed", result, target_user_id=fr.get("driver_id"))
             return result
 
-        # Duyệt mở Mã QR 1 lần cho xe
+        # Duyệt mở Mã QR 1 lần cho xe (kiểm tra khóa dầu tự động nếu quá 23:59 Thứ Bảy chưa đủ 5 ảnh)
+        fuel_lock = _evaluate_weekly_fuel_lock(cur, fr["plate_number"])
+        if fuel_lock["fuel_locked"]:
+            raise HTTPException(
+                status_code=403,
+                detail=fuel_lock["fuel_lock_reason"],
+            )
         target_station_id = body.gas_station_id if body.gas_station_id is not None else fr.get("gas_station_id")
         qr_match = _resolve_qr_for_vehicle_and_station(cur, fr["plate_number"], target_station_id)
         qr_id = qr_match["id"] if qr_match else fr.get("qr_code_id")
@@ -13119,8 +13025,9 @@ def get_reports_summary(
     return cached_json_response(request, "reports_summary", ("all",), _build)
 
 def _inspection_week_cycle(today: Optional[date] = None):
-    """Chu kỳ kiểm tra 5 ảnh đầu ngày theo tuần: lượt chụp Thứ Bảy hàng tuần
-    có hiệu lực chạy xe từ Thứ Bảy đến hết Thứ Sáu tuần kế tiếp.
+    """Chu kỳ kiểm tra 5 ảnh theo tuần: chụp đủ 5 ảnh trong ngày Thứ Bảy
+    có hiệu lực từ Thứ Bảy đến hết Thứ Sáu tuần kế tiếp. Qua hết 23:59 Thứ Bảy
+    chưa chụp đủ 5 ảnh thì tự động khóa đổ dầu cho đến khi hoàn tất đủ 5 ảnh.
 
     Trả về (ngày bắt đầu chu kỳ - Thứ Bảy, ngày kết thúc chu kỳ - Thứ Sáu kế tiếp).
     """
@@ -13129,6 +13036,129 @@ def _inspection_week_cycle(today: Optional[date] = None):
     cycle_start = date.fromordinal(d.toordinal() - days_since_saturday)
     cycle_end = date.fromordinal(cycle_start.toordinal() + 6)
     return cycle_start, cycle_end
+
+
+def _inspection_record_has_5_photos(record: Optional[dict]) -> bool:
+    if not record:
+        return False
+    status_val = (record.get("flag_status") or "").strip().lower()
+    if status_val == "rejected":
+        return False
+    img_keys = (
+        "img_front_underbody",
+        "img_right_side",
+        "img_rear_underbody",
+        "img_left_side",
+        "img_dashboard",
+    )
+    if all(str(record.get(k) or "").strip() for k in img_keys):
+        return True
+    raw_gps = record.get("photo_gps")
+    if isinstance(raw_gps, str):
+        try:
+            raw_gps = json.loads(raw_gps)
+        except Exception:
+            raw_gps = None
+    if isinstance(raw_gps, list) and len(raw_gps) >= 5:
+        return True
+    return status_val == "approved"
+
+
+def _evaluate_weekly_fuel_lock(
+    cur,
+    plate_number: str,
+    *,
+    driver_type: Optional[str] = None,
+    now_dt: Optional[datetime] = None,
+) -> dict:
+    """Đánh giá trạng thái chụp đủ 5 ảnh tuần & khóa dầu tự động sau 23:59 Thứ Bảy."""
+    tz = _get_local_timezone()
+    now_vn = now_dt.astimezone(tz) if (now_dt and now_dt.tzinfo) else (
+        now_dt.replace(tzinfo=tz) if now_dt else datetime.now(tz)
+    )
+    cycle_start, cycle_end = _inspection_week_cycle(now_vn.date())
+    deadline_dt = datetime(
+        cycle_start.year, cycle_start.month, cycle_start.day, 23, 59, 59, tzinfo=tz
+    )
+    deadline_str = deadline_dt.strftime("%d/%m/%Y")
+
+    if (driver_type or "").strip().upper() == "CUSTOMER_SELF":
+        return {
+            "is_inspected": True,
+            "can_take_trip": True,
+            "fuel_locked": False,
+            "fuel_lock_reason": "",
+            "inspection_deadline": deadline_dt.isoformat(),
+            "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
+            "inspection_date": None,
+            "flag_status": "approved",
+            "inspection": None,
+            "bypass_inspection": True,
+        }
+
+    norm = _normalize_plate(plate_number)
+    cur.execute(
+        """SELECT * FROM kiem_tra_dau_ngay
+           WHERE REPLACE(REPLACE(REPLACE(UPPER(COALESCE(plate_number, '')), '-', ''), '.', ''), ' ', '') = %s
+             AND check_date BETWEEN %s AND %s
+           ORDER BY check_date DESC, id DESC LIMIT 1""",
+        (norm, cycle_start, cycle_end),
+    )
+    inspection = cur.fetchone()
+    completed = _inspection_record_has_5_photos(inspection)
+    past_deadline = now_vn > deadline_dt
+
+    if completed:
+        return {
+            "is_inspected": True,
+            "can_take_trip": True,
+            "fuel_locked": False,
+            "fuel_lock_reason": "",
+            "inspection_deadline": deadline_dt.isoformat(),
+            "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
+            "inspection_date": inspection["check_date"].isoformat() if inspection.get("check_date") else None,
+            "flag_status": "approved",
+            "inspection": inspection,
+            "bypass_inspection": False,
+        }
+
+    if past_deadline:
+        raw_st = (inspection.get("flag_status") or "").strip().lower() if inspection else ""
+        if raw_st == "rejected":
+            reason = (
+                f"Xe {plate_number} bị yêu cầu chụp lại 5 ảnh và đã quá hạn 23:59 Thứ Bảy ({deadline_str}). "
+                "Hệ thống tự động khóa đổ dầu cho đến khi chụp đủ 5 ảnh."
+            )
+        else:
+            reason = (
+                f"Xe {plate_number} chưa chụp đủ 5 ảnh kiểm tra xe trong ngày Thứ Bảy (hết hạn 23:59 {deadline_str}). "
+                "Hệ thống tự động khóa đổ dầu cho đến khi hoàn tất đủ 5 ảnh."
+            )
+        return {
+            "is_inspected": False,
+            "can_take_trip": False,
+            "fuel_locked": True,
+            "fuel_lock_reason": reason,
+            "inspection_deadline": deadline_dt.isoformat(),
+            "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
+            "inspection_date": inspection["check_date"].isoformat() if inspection and inspection.get("check_date") else None,
+            "flag_status": raw_st or "missing",
+            "inspection": inspection,
+            "bypass_inspection": False,
+        }
+
+    return {
+        "is_inspected": False,
+        "can_take_trip": True,
+        "fuel_locked": False,
+        "fuel_lock_reason": "",
+        "inspection_deadline": deadline_dt.isoformat(),
+        "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
+        "inspection_date": None,
+        "flag_status": (inspection.get("flag_status") or "missing") if inspection else "missing",
+        "inspection": inspection,
+        "bypass_inspection": False,
+    }
 
 
 def _normalize_plate_str(plate: Optional[str]) -> str:
@@ -13384,9 +13414,11 @@ def get_orders(
 
             where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
             order_sql = (
-                "ORDER BY CASE WHEN LOWER(COALESCE(o.status, '')) IN ('in_progress', 'in_transit', 'arrived', 'pumping', 'pumped', 'assigned') THEN 0 ELSE 1 END, o.id DESC"
-                if safe_limit is not None
-                else "ORDER BY o.id DESC"
+                "ORDER BY CASE "
+                "WHEN LOWER(COALESCE(o.status, '')) IN ('in_progress', 'in_transit', 'arrived', 'pumping', 'pumped') THEN 0 "
+                "WHEN LOWER(COALESCE(o.status, '')) = 'assigned' THEN 1 "
+                "WHEN LOWER(COALESCE(o.status, '')) IN ('waiting', 'pending') THEN 2 "
+                "ELSE 3 END, o.id DESC"
             )
             limit_sql = ""
             if safe_limit is not None:
@@ -14774,35 +14806,44 @@ def check_inspection_status(plate_number: str, current_user: dict = Depends(get_
                 )
             ),
         }
-    # Chu kỳ Thứ Bảy hàng tuần: lượt chụp mới nhất trong tuần hiện hành (Thứ Bảy -> Thứ Sáu)
-    cycle_start, cycle_end = _inspection_week_cycle()
-    cur.execute(
-        """SELECT * FROM kiem_tra_dau_ngay
-           WHERE plate_number = %s AND check_date BETWEEN %s AND %s
-           ORDER BY check_date DESC, id DESC LIMIT 1""",
-        (plate_number, cycle_start, cycle_end),
+    lock = _evaluate_weekly_fuel_lock(
+        cur,
+        plate_number,
+        driver_type=current_user.get("driver_type"),
     )
-    inspection = cur.fetchone()
     cur.close()
     conn.close()
-    if not inspection:
+    if not lock["is_inspected"]:
+        if lock["fuel_locked"]:
+            reason = lock["fuel_lock_reason"]
+        else:
+            reason = "Chưa chụp đủ 5 ảnh trong ngày Thứ Bảy (hạn chót 23:59 Thứ Bảy, quá hạn sẽ tự khóa dầu)"
         return {
             "plate_number": plate_number,
             "is_inspected": False,
-            "can_take_trip": False,
-            "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
-            "reason": "Chua chup 5 anh dau chu ky (Thu Bay hang tuan)",
+            "can_take_trip": lock["can_take_trip"],
+            "fuel_locked": lock["fuel_locked"],
+            "fuel_lock_reason": lock["fuel_lock_reason"],
+            "auto_approved": True,
+            "flag_status": lock["flag_status"],
+            "inspection_date": lock["inspection_date"],
+            "inspection_deadline": lock["inspection_deadline"],
+            "inspection_cycle": lock["inspection_cycle"],
+            "reason": reason,
         }
 
-    can_take = (inspection["flag_status"] in ["none", "ignored", "monitored"])
     return {
         "plate_number": plate_number,
         "is_inspected": True,
-        "can_take_trip": can_take,
-        "flag_status": inspection["flag_status"],
-        "inspection_date": inspection["check_date"].isoformat() if inspection.get("check_date") else None,
-        "inspection_cycle": {"start": cycle_start.isoformat(), "end": cycle_end.isoformat()},
-        "reason": "Chuyen bi giu cho den khi Dieu phoi/Ky thuat phe duyet" if not can_take else "San sang nhan chuyen"
+        "can_take_trip": True,
+        "fuel_locked": False,
+        "fuel_lock_reason": "",
+        "auto_approved": True,
+        "flag_status": "approved",
+        "inspection_date": lock["inspection_date"],
+        "inspection_deadline": lock["inspection_deadline"],
+        "inspection_cycle": lock["inspection_cycle"],
+        "reason": "Đã chụp đủ 5 ảnh tuần này (tự động đạt, không cần điều phối duyệt)",
     }
 
 def _fill_inspection_taplo_ocr_background(
@@ -14876,12 +14917,21 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
     # được ghi nhận về đúng ngày mở phiên Thứ Bảy của chu kỳ hiện tại
     cycle_start, _cycle_end = _inspection_week_cycle()
     insp.check_date = cycle_start.isoformat()
-    dashboard_url = _clean(insp.img_dashboard)
-    if not dashboard_url:
+    # Bắt buộc đủ 5 ảnh: Đầu xe, Hông phải xe, Đuôi Mooc, Hông trái xe, Taplô
+    required_5 = [
+        ("Đầu xe", _clean(insp.img_front_underbody)),
+        ("Hông phải xe", _clean(insp.img_right_side)),
+        ("Đuôi Mooc", _clean(insp.img_rear_underbody)),
+        ("Hông trái xe", _clean(insp.img_left_side)),
+        ("Taplô", _clean(insp.img_dashboard)),
+    ]
+    missing_labels = [lbl for lbl, url in required_5 if not url]
+    if missing_labels:
         raise HTTPException(
             status_code=400,
-            detail="Vui lòng chụp ảnh Đồng hồ Taplo (bước cuối).",
+            detail=f"Vui lòng chụp đủ 5 ảnh bắt buộc (còn thiếu: {', '.join(missing_labels)}).",
         )
+    dashboard_url = required_5[4][1]
 
     actor_name = current_user.get("full_name") or current_user.get("username") or "Tài xế"
     manual_km = (
@@ -14932,11 +14982,13 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
             """INSERT INTO kiem_tra_dau_ngay (check_date, plate_number, driver_id, completed_at,
                                              img_front_underbody, img_rear_underbody, img_left_side, img_right_side, img_dashboard,
                                              gps_lat, gps_lng, gps_accuracy, device_id, km_ocr, km_confirmed, flag_deviation_km,
+                                             flag_status, flag_reason, flag_resolved_at,
                                              photo_gps)
-               VALUES (%s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) RETURNING *""",
+               VALUES (%s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'approved', %s, CURRENT_TIMESTAMP, %s::jsonb) RETURNING *""",
             (insp.check_date, insp.plate_number, current_user["id"],
              insp.img_front_underbody, insp.img_rear_underbody, insp.img_left_side, insp.img_right_side, dashboard_url,
              insp.gps_lat, insp.gps_lng, insp.gps_accuracy, insp.device_id, stored_km_ocr, confirmed_km, flag_deviation,
+             "Tự động đạt khi chụp đủ 5 ảnh",
              photo_gps)
         )
         created = cur.fetchone()
@@ -14966,7 +15018,8 @@ def submit_inspection(insp: InspectionSubmit, current_user: dict = Depends(get_c
             "plate_number": created["plate_number"],
             "driver_id": current_user["id"],
             "driver_name": current_user.get("full_name", ""),
-            "flag_status": created.get("flag_status", "pending"),
+            "flag_status": "approved",
+            "auto_approved": True,
         })
         # Nếu chưa có kết quả AI OCR trong cache -> đối soát nền sau khi đã trả HTTP 201 cho tài xế
         if ai_km is None:

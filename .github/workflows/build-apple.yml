@@ -131,6 +131,13 @@ jobs:
             --export-options-plist="$RUNNER_TEMP/ExportOptions.plist"
           cp build/ios/ipa/*.ipa "$GITHUB_WORKSPACE/SaoMai_TaiXe_iOS.ipa"
 
+      - name: Upload iOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SaoMai_TaiXe_iOS
+          path: SaoMai_TaiXe_iOS*.ipa
+          retention-days: 30
+
       - name: Đẩy lên TestFlight
         if: env.HAS_SIGNING == 'true' && env.HAS_ASC_KEY == 'true'
         uses: apple-actions/upload-testflight-build@v3
@@ -145,13 +152,6 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
           rm -f "$RUNNER_TEMP/dist.p12" "$RUNNER_TEMP/app.mobileprovision" "$HOME/.appstoreconnect/private_keys/"*.p8
-
-      - name: Upload iOS Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: SaoMai_TaiXe_iOS
-          path: SaoMai_TaiXe_iOS*.ipa
-          retention-days: 30
 
   build-macos:
     name: Build macOS (.app + .pkg, ký và đẩy App Store nếu có Secrets)
@@ -324,7 +324,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.0-latest
-          name: "Bản phát hành Sao Mai VinTrans v2.15.0 (Android, Windows & iOS)"
+          name: "Bản phát hành Sao Mai VinTrans v2.16.0 (Android, Windows & iOS)"
           files: |
             dist/SaoMai_TaiXe_iOS_unsigned.ipa
             dist/SaoMai_TaiXe_iOS.ipa

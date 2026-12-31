@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   testWidgets(
-    'Bước 8 Taplo: nhập tay ODO khi AI đang đọc rồi bấm Hoàn tất kiểm tra không văng lỗi dispose/_dependents',
+    'Bước 5 Taplo: nhập tay ODO khi AI đang đọc rồi bấm Hoàn tất kiểm tra không văng lỗi dispose/_dependents',
     (tester) async {
       final ocrCompleter = Completer<Map<String, dynamic>>();
       TaploOcrConfirmResult? dialogResult;
@@ -52,7 +52,7 @@ void main() {
                             child: Material(
                               type: MaterialType.transparency,
                               child: CenterLoadingBox(
-                                message: 'Đang tải 8 ảnh lên máy chủ...',
+                                message: 'Đang tải 5 ảnh lên máy chủ...',
                               ),
                             ),
                           ),
@@ -73,7 +73,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
-      expect(find.text('Xác nhận đồng hồ Táp-lô (Bước 8/8)'), findsOneWidget);
+      expect(find.text('Xác nhận đồng hồ Taplô (Bước 5/5)'), findsOneWidget);
       expect(
         find.textContaining('Đang tự động đọc số km từ ảnh'),
         findsOneWidget,
@@ -105,7 +105,7 @@ void main() {
         'https://saomai-api.type.vn/uploads/taplo_step8.jpg',
       );
       expect(loadingOpen, isTrue);
-      expect(find.text('Đang tải 8 ảnh lên máy chủ...'), findsOneWidget);
+      expect(find.text('Đang tải 5 ảnh lên máy chủ...'), findsOneWidget);
 
       // Giả lập API AI OCR trả kết quả trễ SAU KHI hộp thoại đã đóng hoàn toàn
       ocrCompleter.complete({

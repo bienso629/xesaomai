@@ -43,23 +43,14 @@ class CameraOverlayPainter extends CustomPainter {
       case InspectionStep.front:
         _drawFrontGuide(canvas, targetRect);
         break;
-      case InspectionStep.frontTiresRight:
-        _drawTiresGuide(canvas, targetRect);
-        break;
-      case InspectionStep.fuelTankRight:
-        _drawFuelTankGuide(canvas, targetRect);
-        break;
-      case InspectionStep.trailerRightFlank:
+      case InspectionStep.rightSide:
         _drawFlankGuideline(canvas, targetRect);
         break;
       case InspectionStep.trailerRear:
         _drawRearGuide(canvas, targetRect);
         break;
-      case InspectionStep.trailerLeftFlank:
+      case InspectionStep.leftSide:
         _drawFlankGuideline(canvas, targetRect);
-        break;
-      case InspectionStep.fifthWheelLanding:
-        _drawFifthWheelGuide(canvas, targetRect);
         break;
       case InspectionStep.dashboard:
         _drawDashboardGuideline(canvas, targetRect);
@@ -96,31 +87,6 @@ class CameraOverlayPainter extends CustomPainter {
     );
   }
 
-  void _drawTiresGuide(Canvas canvas, Rect rect) {
-    final paint = Paint()
-      ..color = Colors.lightBlueAccent.withValues(alpha: 0.8)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.0;
-
-    canvas.drawCircle(Offset(rect.left + 90, rect.bottom - 50), 40, paint);
-    canvas.drawCircle(Offset(rect.right - 90, rect.bottom - 50), 40, paint);
-  }
-
-  void _drawFuelTankGuide(Canvas canvas, Rect rect) {
-    final paint = Paint()
-      ..color = Colors.orangeAccent.withValues(alpha: 0.8)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.0;
-
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(
-        Rect.fromCenter(center: rect.center, width: rect.width * 0.6, height: rect.height * 0.4),
-        const Radius.circular(12),
-      ),
-      paint,
-    );
-  }
-
   void _drawRearGuide(Canvas canvas, Rect rect) {
     final paint = Paint()
       ..color = Colors.redAccent.withValues(alpha: 0.8)
@@ -134,15 +100,6 @@ class CameraOverlayPainter extends CustomPainter {
       Offset(rect.right - 20, centerAxle.dy),
       paint,
     );
-  }
-
-  void _drawFifthWheelGuide(Canvas canvas, Rect rect) {
-    final paint = Paint()
-      ..color = Colors.cyanAccent.withValues(alpha: 0.8)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.0;
-
-    canvas.drawCircle(rect.center, 45, paint);
   }
 
   void _drawFlankGuideline(Canvas canvas, Rect rect) {

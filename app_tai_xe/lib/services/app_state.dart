@@ -155,20 +155,35 @@ class AppState extends ChangeNotifier {
   DailyInspectionRecord? todayInspection;
   bool isInspectionCompleted = false;
 
-  // Xe chỉ ĐỦ ĐIỀU KIỆN CHẠY khi Điều phối viên bấm "Duyệt Nhận Chuyến" trên server.
-  // Tài xế gửi đủ 8 ảnh KHÔNG tự động kích hoạt trạng thái này.
+  // Chụp đủ 5 ảnh trong ngày Thứ Bảy là tự động đạt (không cần Điều phối duyệt).
   bool isApprovedByDispatcher = false;
 
-  // Cờ Điều phối yêu cầu chụp lại (flag_status == 'rejected') và lý do kèm theo
+  // Khóa dầu tự động nếu qua hết 23:59 ngày Thứ Bảy mà xe chưa chụp đủ 5 ảnh.
+  bool isFuelLocked = false;
+  String fuelLockReason = '';
+  DateTime? inspectionDeadline;
+
+  // Cờ yêu cầu chụp lại (flag_status == 'rejected') và lý do kèm theo
   bool isInspectionRetakeRequired = false;
   String inspectionRejectionReason = '';
 
-  /// Chỉ cho phép chụp / chụp lại 8 ảnh tuần khi chưa gửi đủ 8 ảnh trong chu kỳ
-  /// hoặc khi Điều phối bấm Yêu cầu chụp lại.
-  /// Khi đã gửi đủ 8 ảnh (đang chờ duyệt hoặc đã duyệt), tuyệt đối khóa không cho chụp lại.
+  /// Cho phép chụp / chụp lại 5 ảnh tuần khi chưa đủ 5 ảnh trong chu kỳ
+  /// hoặc khi bị yêu cầu chụp lại.
   bool get canCaptureWeeklyInspection =>
       isInspectionRetakeRequired ||
       (!isInspectionCompleted && !isApprovedByDispatcher);
+
+  /// Hạn chót chụp đủ 5 ảnh trong chu kỳ tuần hiện tại: 23:59:59 Thứ Bảy.
+  static DateTime inspectionCycleDeadline([DateTime? now]) {
+    final DateTime sat = inspectionCycleSaturday(now);
+    return DateTime(sat.year, sat.month, sat.day, 23, 59, 59);
+  }
+
+  /// Kiểm tra cục bộ (khi mất mạng) xem đã quá 23:59:59 Thứ Bảy chưa.
+  static bool isPastSaturdayDeadline([DateTime? now]) {
+    final DateTime ref = now ?? DateTime.now();
+    return ref.isAfter(inspectionCycleDeadline(ref));
+  }
 
   // Danh sách báo hỏng
   final List<BreakdownReport> breakdownReports = [];
@@ -715,8 +730,10 @@ class AppState extends ChangeNotifier {
       flagStatus: isKmFlagged ? 'Theo doi' : 'None',
     );
     isInspectionCompleted = true;
-    // Tài xế mới chỉ gửi đủ 8 ảnh: reset cờ duyệt & yêu cầu chụp lại, chờ Điều phối duyệt
-    isApprovedByDispatcher = false;
+    // Quy định mới: chụp đủ 5 ảnh trong ngày Thứ Bảy là tự động đạt, không cần điều phối duyệt.
+    isApprovedByDispatcher = true;
+    isFuelLocked = false;
+    fuelLockReason = '';
     isInspectionRetakeRequired = false;
     inspectionRejectionReason = '';
     notifyListeners();
@@ -765,6 +782,76 @@ class AppState extends ChangeNotifier {
 
   Future<void> _runRefreshInspectionApprovalStatus(String targetPlate) async {
     try {
+      final statusRes = await AdminService.fetchInspectionStatusOrNull(targetPlate);
+      if (statusRes != null && targetPlate == selectedPlate) {
+        final String flagStatus = (statusRes['flag_status'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase();
+        final String vehicleStatus = (statusRes['vehicle_status'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase();
+        final bool inspected = statusRes['is_inspected'] == true;
+        final bool retakeRequired = flagStatus == 'rejected';
+        final bool serverFuelLocked = statusRes['fuel_locked'] == true;
+        final String serverLockReason = (statusRes['fuel_lock_reason'] ?? '')
+            .toString()
+            .trim();
+        final DateTime? deadline = DateTime.tryParse(
+          (statusRes['inspection_deadline'] ?? '').toString(),
+        );
+        final bool vehicleBlocked =
+            vehicleStatus == 'inactive' ||
+            vehicleStatus == 'stopped' ||
+            vehicleStatus == 'maintenance';
+        final bool canTakeTrip =
+            !vehicleBlocked && (statusRes['can_take_trip'] == true || inspected);
+
+        bool changed = false;
+        if (isInspectionCompleted != inspected) {
+          isInspectionCompleted = inspected;
+          changed = true;
+        }
+        if (isApprovedByDispatcher != canTakeTrip) {
+          isApprovedByDispatcher = canTakeTrip;
+          changed = true;
+        }
+        if (isFuelLocked != serverFuelLocked) {
+          isFuelLocked = serverFuelLocked;
+          changed = true;
+        }
+        if (fuelLockReason != serverLockReason) {
+          fuelLockReason = serverLockReason;
+          changed = true;
+        }
+        if (inspectionDeadline != deadline) {
+          inspectionDeadline = deadline;
+          changed = true;
+        }
+        if (isInspectionRetakeRequired != retakeRequired) {
+          isInspectionRetakeRequired = retakeRequired;
+          changed = true;
+        }
+        final String rejectionReason = retakeRequired
+            ? (statusRes['reason'] ?? '').toString().trim()
+            : '';
+        if (inspectionRejectionReason != rejectionReason) {
+          inspectionRejectionReason = rejectionReason;
+          changed = true;
+        }
+        if (!canTakeTrip && currentTrip != null) {
+          currentTrip = null;
+          changed = true;
+        }
+        if (changed) {
+          notifyListeners();
+        }
+        unawaited(persistDriverOfflineSnapshot());
+        return;
+      }
+
+      // Dự phòng nếu API /inspection/status không khả dụng (tương thích ngược)
       final DateTime cycleSaturday = inspectionCycleSaturday();
       final String cycleStr =
           "${cycleSaturday.year.toString().padLeft(4, '0')}-${cycleSaturday.month.toString().padLeft(2, '0')}-${cycleSaturday.day.toString().padLeft(2, '0')}";
@@ -773,7 +860,6 @@ class AppState extends ChangeNotifier {
         plateNumber: targetPlate,
       );
       if (data == null || targetPlate != selectedPlate) {
-        // Mất mạng / timeout hoặc đã đổi xe: giữ nguyên trạng thái duyệt & chuyến hàng cục bộ
         return;
       }
       bool approved = false;
@@ -781,7 +867,6 @@ class AppState extends ChangeNotifier {
       bool retakeRequired = false;
       String rejectionReason = '';
       if (data.isNotEmpty) {
-        // Chọn bản ghi kiểm tra có id lớn nhất (mới nhất) của biển số đang chọn
         Map<String, dynamic>? latest;
         int maxId = -1;
         for (final item in data) {
@@ -798,21 +883,33 @@ class AppState extends ChangeNotifier {
         rejectionReason = retakeRequired
             ? (latest?['flag_reason'] ?? '').toString().trim()
             : '';
-        approved = status == 'approved';
-        // Xe đang "Tạm ngừng hoạt động" (Báo nghỉ): tài xế KHÔNG được nhận chuyến/đơn hàng
-        // dù đã được Duyệt Nhận Chuyến. Chỉ mở lại khi Điều phối kích hoạt lại xe
-        // hoặc Duyệt Nhận Chuyến mới (server tự kích hoạt lại xe khi duyệt).
-        final String vehicleStatus = (latest?['vehicle_status'] ?? '').toString().trim().toLowerCase();
-        if (vehicleStatus == 'inactive' || vehicleStatus == 'stopped') {
-          approved = false;
-        }
         if (!retakeRequired && latest != null) {
           final photoGps = latest['photo_gps'];
+          final hasAll5 =
+              (latest['img_front_underbody'] ?? '').toString().trim().isNotEmpty &&
+              (latest['img_right_side'] ?? '').toString().trim().isNotEmpty &&
+              (latest['img_rear_underbody'] ?? '').toString().trim().isNotEmpty &&
+              (latest['img_left_side'] ?? '').toString().trim().isNotEmpty &&
+              (latest['img_dashboard'] ?? '').toString().trim().isNotEmpty;
           completedToday =
+              hasAll5 ||
               status == 'approved' ||
-              (photoGps is List && photoGps.length >= 8);
+              (photoGps is List && photoGps.length >= 5);
         }
+        final String vehicleStatus = (latest?['vehicle_status'] ?? '').toString().trim().toLowerCase();
+        final bool pastDeadline = isPastSaturdayDeadline();
+        approved =
+            vehicleStatus != 'inactive' &&
+            vehicleStatus != 'stopped' &&
+            vehicleStatus != 'maintenance' &&
+            (completedToday || !pastDeadline);
+      } else {
+        approved = !isPastSaturdayDeadline();
       }
+      final bool fallbackFuelLocked = !completedToday && isPastSaturdayDeadline();
+      final String fallbackReason = fallbackFuelLocked
+          ? 'Chưa chụp đủ 5 ảnh trước 23:59 Thứ Bảy. Hệ thống tự động khóa đổ dầu cho đến khi hoàn tất đủ 5 ảnh.'
+          : '';
       bool changed = false;
       if (isInspectionCompleted != completedToday) {
         isInspectionCompleted = completedToday;
@@ -820,6 +917,14 @@ class AppState extends ChangeNotifier {
       }
       if (isApprovedByDispatcher != approved) {
         isApprovedByDispatcher = approved;
+        changed = true;
+      }
+      if (isFuelLocked != fallbackFuelLocked) {
+        isFuelLocked = fallbackFuelLocked;
+        changed = true;
+      }
+      if (fuelLockReason != fallbackReason) {
+        fuelLockReason = fallbackReason;
         changed = true;
       }
       if (isInspectionRetakeRequired != retakeRequired) {
@@ -839,7 +944,7 @@ class AppState extends ChangeNotifier {
       }
       unawaited(persistDriverOfflineSnapshot());
     } catch (_) {
-      // Lỗi mạng: giữ nguyên trạng thái hiện tại, không tự ý kích hoạt
+      // Lỗi mạng: giữ nguyên trạng thái hiện tại
     }
   }
 

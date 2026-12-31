@@ -141,6 +141,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
   bool _isOpeningEditOrderDialog = false;
   bool _isOpeningCreateOrderDialog = false;
   bool _ordersLoadFailed = false;
+  bool _isRefreshingOrders = false;
   int _zaloPendingOrderRequestsCount = 0;
   Map<String, dynamic> _summary = {};
   List<dynamic> _orders = [];
@@ -1050,6 +1051,39 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     return '$d/$m/$y';
   }
 
+  int _orderSortPriority(dynamic o) {
+    final norm = _normalizeOrderStatus(
+      (o is Map ? (o['status'] ?? 'assigned') : 'assigned').toString(),
+    );
+    switch (norm) {
+      case 'in_transit':
+        return 0; // Ghim đơn đang chạy lên đầu tiên
+      case 'assigned':
+        return 1;
+      case 'waiting':
+        return 2;
+      default:
+        return 3;
+    }
+  }
+
+  int _orderSortId(dynamic o) {
+    if (o is! Map) return 0;
+    final raw = o['id'];
+    if (raw is int) return raw;
+    return int.tryParse('$raw') ?? 0;
+  }
+
+  Future<void> _refreshOrdersOnly() async {
+    if (_isRefreshingOrders) return;
+    setState(() => _isRefreshingOrders = true);
+    try {
+      await _loadAllManagementData(forceFreshOrders: true);
+    } finally {
+      if (mounted) setState(() => _isRefreshingOrders = false);
+    }
+  }
+
   void _resetOrderFilters() {
     _orderSearchCtrl.clear();
     _orderCodeFilterCtrl.clear();
@@ -1641,7 +1675,13 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           }
 
           return true;
-        }).toList();
+        }).toList()
+          ..sort((a, b) {
+            final pa = _orderSortPriority(a);
+            final pb = _orderSortPriority(b);
+            if (pa != pb) return pa.compareTo(pb);
+            return _orderSortId(b).compareTo(_orderSortId(a));
+          });
 
         final totalItems = filteredOrders.length;
         final totalPages = (totalItems / _orderPageSize).ceil().clamp(1, 99999);
@@ -1662,7 +1702,17 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
           });
         }
 
-        return Column(
+        return CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.f5): () {
+              if (!_isRefreshingOrders) {
+                _refreshOrdersOnly();
+              }
+            },
+          },
+          child: Focus(
+            autofocus: true,
+            child: Column(
           children: [
             // KHỐI CÔNG CỤ TÌM KIẾM & BỘ LỌC ĐA TIÊU CHÍ
             Container(
@@ -2402,6 +2452,55 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                 onPressed: _resetOrderFilters,
                               ),
                             ),
+                          Tooltip(
+                            message: "Làm mới danh sách đơn hàng (phím tắt F5)",
+                            child: SizedBox(
+                              height: kControlHeight,
+                              child: OutlinedButton.icon(
+                                key: const ValueKey('orders_refresh_f5_button'),
+                                style: OutlinedButton.styleFrom(
+                                  backgroundColor: Colors.white,
+                                  foregroundColor: Colors.blue.shade800,
+                                  side: BorderSide(color: Colors.blue.shade300),
+                                  minimumSize: const Size(0, kControlHeight),
+                                  fixedSize: const Size.fromHeight(
+                                    kControlHeight,
+                                  ),
+                                  visualDensity: VisualDensity.standard,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                ),
+                                icon: _isRefreshingOrders
+                                    ? SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: Colors.blue.shade800,
+                                        ),
+                                      )
+                                    : const Icon(Icons.refresh, size: 16),
+                                label: Text(
+                                  _isRefreshingOrders
+                                      ? "Đang tải..."
+                                      : "Làm mới (F5)",
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                                onPressed: _isRefreshingOrders
+                                    ? null
+                                    : _refreshOrdersOnly,
+                              ),
+                            ),
+                          ),
                           if (canManageOrders)
                             Tooltip(
                               message:
@@ -3275,6 +3374,8 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                     ),
             ),
           ],
+            ),
+          ),
         );
       },
     );
@@ -16960,6 +17061,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
     final String initSentAt =
         (initialPrefill?['message_sent_at_vn'] ?? '').toString().trim();
     bool isSubmittingOrder = false;
+    bool hasPrefilledPlate = false;
     String? formErrorMessage;
 
     if (initialPrefill != null) {
@@ -16988,6 +17090,7 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
       }
       if (initPlate.isNotEmpty) {
         vehicleCtrl.text = initPlate;
+        hasPrefilledPlate = true;
       }
       if (initProdId != null &&
           _products.any((p) => (p['id'] as num?)?.toInt() == initProdId)) {
@@ -17327,7 +17430,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                                   pickupLat: lat,
                                   pickupLng: lng,
                                 );
-                            if (transportType == 'INTERNAL' &&
+                            if (!hasPrefilledPlate &&
+                                vehicleCtrl.text.trim().isEmpty &&
+                                transportType == 'INTERNAL' &&
                                 prioritizedCandidateVehicles.isNotEmpty) {
                               vehicleCtrl.text =
                                   prioritizedCandidateVehicles[0]['plate']
@@ -17645,7 +17750,9 @@ class _DispatchSupervisorScreenState extends State<DispatchSupervisorScreen> {
                         final firstPlate = newList.isNotEmpty
                             ? newList[0]['plate']?.toString()
                             : null;
-                        if (transportType == 'INTERNAL' &&
+                        if (!hasPrefilledPlate &&
+                            vehicleCtrl.text.trim().isEmpty &&
+                            transportType == 'INTERNAL' &&
                             firstPlate != null &&
                             vehicleCtrl.text.trim() != firstPlate &&
                             (prioritizedCandidateVehicles.isEmpty ||
@@ -22335,7 +22442,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
               ),
               const SizedBox(height: 10),
               Text(
-                "8 ảnh chụp chưa đạt yêu cầu",
+                "5 ảnh chụp chưa đạt yêu cầu",
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 14.5,
@@ -22391,38 +22498,36 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
       photoList = rawList;
     }
     
-    // 8 góc chụp chuẩn theo thứ tự quy trình
+    // 5 góc chụp chuẩn theo thứ tự quy trình mới (tự động đạt, không cần điều phối duyệt)
     final stepConfigs = [
       {'title': '1. Đầu xe', 'icon': Icons.directions_car_outlined, 'fallbackKey': 'img_front_underbody'},
-      {'title': '2. Lốp & Hông phải', 'icon': Icons.tire_repair_outlined, 'fallbackKey': 'img_right_side'},
-      {'title': '3. Bình dầu & ắc-quy', 'icon': Icons.local_gas_station_outlined, 'fallbackKey': null},
-      {'title': '4. Hông phải Rơ-mooc', 'icon': Icons.view_column_outlined, 'fallbackKey': null},
-      {'title': '5. Đuôi Mooc', 'icon': Icons.rv_hookup_outlined, 'fallbackKey': 'img_rear_underbody'},
-      {'title': '6. Hông trái Rơ-mooc', 'icon': Icons.compare_arrows_outlined, 'fallbackKey': 'img_left_side'},
-      {'title': '7. Mâm xoay & chân chống', 'icon': Icons.settings_input_component_outlined, 'fallbackKey': null},
-      {'title': '8. Táp-lô (ODO)', 'icon': Icons.speed_outlined, 'fallbackKey': 'img_dashboard'},
+      {'title': '2. Hông phải xe', 'icon': Icons.view_column_outlined, 'fallbackKey': 'img_right_side'},
+      {'title': '3. Đuôi Mooc', 'icon': Icons.rv_hookup_outlined, 'fallbackKey': 'img_rear_underbody'},
+      {'title': '4. Hông trái xe', 'icon': Icons.compare_arrows_outlined, 'fallbackKey': 'img_left_side'},
+      {'title': '5. Taplô', 'icon': Icons.speed_outlined, 'fallbackKey': 'img_dashboard'},
     ];
 
     return GridView.builder(
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: isDesktop ? 4 : 2,
+        crossAxisCount: isDesktop ? 3 : 2,
         crossAxisSpacing: 10,
         mainAxisSpacing: 10,
         childAspectRatio: 1.25,
       ),
-      itemCount: 8,
+      itemCount: stepConfigs.length,
       itemBuilder: (ctx, idx) {
         final cfg = stepConfigs[idx];
+        final fbKey = cfg['fallbackKey'] as String?;
         String? url;
-        if (photoList.length > idx && photoList[idx] is Map) {
-          final p = photoList[idx] as Map;
-          url = (p['url'] ?? p['image_url'] ?? '').toString();
-        }
-        if ((url == null || url.isEmpty) && cfg['fallbackKey'] != null) {
-          final fb = record[cfg['fallbackKey']];
+        if (fbKey != null) {
+          final fb = record[fbKey];
           if (fb != null && fb.toString().isNotEmpty) {
             url = fb.toString();
           }
+        }
+        if ((url == null || url.isEmpty) && photoList.length > idx && photoList[idx] is Map) {
+          final p = photoList[idx] as Map;
+          url = (p['url'] ?? p['image_url'] ?? '').toString();
         }
         return _buildPhotoThumbnail(cfg['title'] as String, url, cfg['icon'] as IconData);
       },
@@ -22603,11 +22708,11 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
   }
 
   static const List<List<String>> _sliderPhotoFields = [
-    ["1. Gầm trước xe", "img_front_underbody"],
-    ["2. Bầu vi sai & Gầm sau", "img_rear_underbody"],
-    ["3. Hông trái xe", "img_left_side"],
-    ["4. Hông phải xe", "img_right_side"],
-    ["5. Táp-lô & Đồng hồ ODO", "img_dashboard"],
+    ["1. Đầu xe", "img_front_underbody"],
+    ["2. Hông phải xe", "img_right_side"],
+    ["3. Đuôi Mooc", "img_rear_underbody"],
+    ["4. Hông trái xe", "img_left_side"],
+    ["5. Taplô", "img_dashboard"],
   ];
 
   void _goToSliderTime(int i) {
@@ -23389,7 +23494,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                           child: _selectedRecord == null
                               ? Center(
                                   child: Text(
-                                    "Chọn một lượt kiểm tra xe từ danh sách bên trái để soi chi tiết 8 ảnh",
+                                    "Chọn một lượt kiểm tra xe từ danh sách bên trái để soi chi tiết 5 ảnh",
                                     style: TextStyle(
                                       fontSize: 13,
                                       color: Colors.grey.shade600,
@@ -23492,7 +23597,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                                 ),
                                                 label: Text(
                                                   _showTimeSlider
-                                                      ? "Về lưới 8 ảnh"
+                                                      ? "Về lưới 5 ảnh"
                                                       : "Xem tiến lùi",
                                                   style: TextStyle(
                                                     fontSize: 11.5,
@@ -23508,7 +23613,7 @@ class _VehicleInspectionsModalState extends State<_VehicleInspectionsModal> {
                                     ),
                                     const SizedBox(height: 12),
 
-                                    // Lưới 8 ảnh hoặc trình chiếu Tiến Lùi theo thời gian (ẩn 8 ảnh khi bị Yêu cầu chụp lại)
+                                    // Lưới 5 ảnh hoặc trình chiếu Tiến Lùi theo thời gian (ẩn 5 ảnh khi bị Yêu cầu chụp lại)
                                     Expanded(
                                       child: _showTimeSlider
                                           ? _buildTimeSliderViewer(isDesktop)

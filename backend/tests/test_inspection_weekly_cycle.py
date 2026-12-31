@@ -124,6 +124,7 @@ class InspectionWeeklyCycleTests(unittest.TestCase):
 
         with patch.object(backend_main, "get_db", return_value=FakeConn()):
             with patch.object(backend_main, "datetime") as mock_dt:
+                mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
                 mock_dt.now.return_value = datetime(2026, 12, 16, 10, 0, tzinfo=backend_main.VN_TIMEZONE)
                 mock_dt.fromordinal = date.fromordinal
                 result = backend_main.check_inspection_status("50H-449.66", current_user={"id": 1, "roles": ["driver"], "driver_type": "COMPANY"})

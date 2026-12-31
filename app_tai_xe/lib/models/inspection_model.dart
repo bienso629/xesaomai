@@ -5,14 +5,11 @@ enum VehicleType {
 }
 
 enum InspectionStep {
-  front,              // 1. Đầu xe
-  frontTiresRight,    // 2. Lốp & Hông phải đầu kéo
-  fuelTankRight,      // 3. Bình dầu & ắc-quy
-  trailerRightFlank,  // 4. Hông phải Rơ-mooc
-  trailerRear,        // 5. Đuôi Mooc
-  trailerLeftFlank,   // 6. Hông trái Rơ-mooc
-  fifthWheelLanding,  // 7. Mâm xoay & chân chống
-  dashboard,          // 8. Táp-lô (ODO)
+  front,        // 1. Đầu xe
+  rightSide,    // 2. Hông phải xe
+  trailerRear,  // 3. Đuôi Mooc
+  leftSide,     // 4. Hông trái xe
+  dashboard,    // 5. Taplô
 }
 
 class PhotoMetadata {

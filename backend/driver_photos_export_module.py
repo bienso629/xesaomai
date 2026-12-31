@@ -36,6 +36,13 @@ from starlette.background import BackgroundTask
 VN_TZ = timezone(timedelta(hours=7))
 
 VALID_CATEGORIES = ("all", "inspection", "order", "fuel", "breakdown", "other")
+VALID_ORDER_STEPS = ("b1", "b2", "b3", "b4")
+ORDER_STEP_LABELS: Dict[str, str] = {
+    "b1": "B1 - Vào nhà máy",
+    "b2": "B2 - Phiếu cân",
+    "b3": "B3 - Đến công trình",
+    "b4": "B4 - Giao hàng",
+}
 
 CATEGORY_LABELS: Dict[str, str] = {
     "inspection": "Kiểm tra xe",
@@ -76,6 +83,33 @@ def _parse_iso_date(raw: Optional[str], field_label: str) -> Optional[date]:
             status_code=400,
             detail=f"{field_label} không hợp lệ (cần định dạng YYYY-MM-DD).",
         )
+
+
+def _parse_order_steps(raw: Optional[str]) -> Optional[Tuple[str, ...]]:
+    """Chuẩn hóa danh sách bước B1-B4 (phân tách dấu phẩy). Trả None nếu không lọc."""
+    txt = (raw or "").strip().lower()
+    if not txt:
+        return None
+    requested: Set[str] = set()
+    invalid: List[str] = []
+    for token in re.split(r"[,\s;]+", txt):
+        if not token:
+            continue
+        if token in VALID_ORDER_STEPS:
+            requested.add(token)
+        else:
+            invalid.append(token)
+    if invalid:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Bước đơn hàng không hợp lệ: {', '.join(invalid)}. "
+                f"Chỉ chấp nhận {', '.join(s.upper() for s in VALID_ORDER_STEPS)}."
+            ),
+        )
+    if not requested:
+        return None
+    return tuple(step for step in VALID_ORDER_STEPS if step in requested)
 
 
 def _date_bounds_utc7(
@@ -188,6 +222,7 @@ def _collect_driver_photo_entries(
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     plate_number: Optional[str] = None,
+    order_steps: Optional[Tuple[str, ...]] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Quét các bảng nghiệp vụ và trả (danh sách ảnh duy nhất tồn tại trên đĩa, số tham chiếu thiếu file)."""
     start_dt, end_excl_dt = _date_bounds_utc7(date_from, date_to)
@@ -305,14 +340,20 @@ def _collect_driver_photo_entries(
 
     # 2. Đơn hàng (B1-B4, phiếu bơm cũ, báo hỏng/sửa chữa trên đơn)
     if category in ("all", "order"):
-        order_slots = (
-            ("pump_slip_before_photo_url", "pump_slip_before_time", "b1_vao_nha_may"),
-            ("weigh_slip_photo_url", "weigh_slip_time", "b2_phieu_can"),
-            ("arrival_photo_url", "arrival_photo_time", "b3_den_cong_trinh"),
-            ("delivery_slip_photo_url", "delivery_slip_time", "b4_giao_hang"),
-            ("pump_slip_photo_url", "pump_slip_time", "phieu_bom"),
-            ("breakdown_photo_url", "created_at", "bao_hong_don"),
-            ("repair_photo_url", "created_at", "sua_chua_don"),
+        all_order_slots = (
+            ("b1", "pump_slip_before_photo_url", "pump_slip_before_time", "b1_vao_nha_may"),
+            ("b2", "weigh_slip_photo_url", "weigh_slip_time", "b2_phieu_can"),
+            ("b3", "arrival_photo_url", "arrival_photo_time", "b3_den_cong_trinh"),
+            ("b4", "delivery_slip_photo_url", "delivery_slip_time", "b4_giao_hang"),
+            ("other", "pump_slip_photo_url", "pump_slip_time", "phieu_bom"),
+            ("other", "breakdown_photo_url", "created_at", "bao_hong_don"),
+            ("other", "repair_photo_url", "created_at", "sua_chua_don"),
+        )
+        selected_step_set = set(order_steps) if order_steps else None
+        order_slots = tuple(
+            (col, time_col, label)
+            for step_key, col, time_col, label in all_order_slots
+            if selected_step_set is None or step_key in selected_step_set
         )
         # Lọc sơ bộ ở SQL theo các cột ảnh khác NULL để giảm dữ liệu đọc
         not_null_cond = " OR ".join(
@@ -529,6 +570,7 @@ def _build_summary_payload(
     date_from: Optional[date],
     date_to: Optional[date],
     plate_number: Optional[str],
+    order_steps: Optional[Tuple[str, ...]] = None,
 ) -> Dict[str, Any]:
     by_cat: Dict[str, Dict[str, Any]] = {}
     total_bytes = 0
@@ -559,6 +601,7 @@ def _build_summary_payload(
         "date_from": date_from.isoformat() if date_from else None,
         "date_to": date_to.isoformat() if date_to else None,
         "plate_number": (plate_number or "").strip() or None,
+        "order_steps": list(order_steps) if order_steps else None,
         "categories": ordered_cats,
     }
 
@@ -608,10 +651,13 @@ def _build_zip_filename(
     date_from: Optional[date],
     date_to: Optional[date],
     plate_number: Optional[str],
+    order_steps: Optional[Tuple[str, ...]] = None,
 ) -> str:
     parts = ["Hinh_Anh_Tai_Xe"]
     if category and category != "all":
         parts.append(_sanitize_segment(category))
+    if order_steps:
+        parts.append(_sanitize_segment("_".join(order_steps)))
     if plate_number and plate_number.strip():
         parts.append(_sanitize_segment(plate_number.strip().upper()))
     if date_from and date_to:
@@ -648,7 +694,8 @@ def register_driver_photos_export_routes(
         category: str,
         date_from: Optional[str],
         date_to: Optional[str],
-    ) -> Tuple[str, Optional[date], Optional[date]]:
+        order_steps: Optional[str] = None,
+    ) -> Tuple[str, Optional[date], Optional[date], Optional[Tuple[str, ...]]]:
         cat_clean = (category or "all").strip().lower()
         if cat_clean not in VALID_CATEGORIES:
             raise HTTPException(
@@ -662,7 +709,8 @@ def register_driver_photos_export_routes(
                 status_code=400,
                 detail="Khoảng ngày không hợp lệ: Từ ngày phải nhỏ hơn hoặc bằng Đến ngày.",
             )
-        return cat_clean, d_from, d_to
+        parsed_steps = _parse_order_steps(order_steps)
+        return cat_clean, d_from, d_to, parsed_steps
 
     @app.get("/api/v1/driver-photos/export/summary")
     def get_driver_photos_export_summary(
@@ -670,9 +718,12 @@ def register_driver_photos_export_routes(
         date_from: Optional[str] = Query(None),
         date_to: Optional[str] = Query(None),
         plate_number: Optional[str] = Query(None),
+        order_steps: Optional[str] = Query(None),
         current_user: dict = Depends(require_photos_exporter),
     ):
-        cat_clean, d_from, d_to = _validate_filters(category, date_from, date_to)
+        cat_clean, d_from, d_to, parsed_steps = _validate_filters(
+            category, date_from, date_to, order_steps
+        )
         conn = get_db()
         cur = conn.cursor()
         try:
@@ -683,6 +734,7 @@ def register_driver_photos_export_routes(
                 date_from=d_from,
                 date_to=d_to,
                 plate_number=plate_number,
+                order_steps=parsed_steps,
             )
             return _build_summary_payload(
                 entries,
@@ -691,6 +743,7 @@ def register_driver_photos_export_routes(
                 date_from=d_from,
                 date_to=d_to,
                 plate_number=plate_number,
+                order_steps=parsed_steps,
             )
         finally:
             cur.close()
@@ -702,9 +755,12 @@ def register_driver_photos_export_routes(
         date_from: Optional[str] = Query(None),
         date_to: Optional[str] = Query(None),
         plate_number: Optional[str] = Query(None),
+        order_steps: Optional[str] = Query(None),
         current_user: dict = Depends(require_photos_exporter),
     ):
-        cat_clean, d_from, d_to = _validate_filters(category, date_from, date_to)
+        cat_clean, d_from, d_to, parsed_steps = _validate_filters(
+            category, date_from, date_to, order_steps
+        )
         conn = get_db()
         cur = conn.cursor()
         try:
@@ -715,6 +771,7 @@ def register_driver_photos_export_routes(
                 date_from=d_from,
                 date_to=d_to,
                 plate_number=plate_number,
+                order_steps=parsed_steps,
             )
         finally:
             cur.close()
@@ -731,6 +788,7 @@ def register_driver_photos_export_routes(
             date_from=d_from,
             date_to=d_to,
             plate_number=plate_number,
+            order_steps=parsed_steps,
         )
         total_raw_bytes = sum(int(e["size_bytes"]) for e in entries)
 

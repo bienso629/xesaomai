@@ -295,13 +295,13 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
     final plate = state.selectedPlate.trim().isEmpty
         ? 'Chưa gán xe'
         : state.selectedPlate.trim();
-    final bool isInspectionApproved = state.isApprovedByDispatcher;
+    final bool isInspectionApproved = state.isInspectionCompleted;
     final bool isInspectionSubmitted = state.isInspectionCompleted;
     final bool isInspectionRetakeRequired = state.isInspectionRetakeRequired;
     final bool canCaptureInspection = state.canCaptureWeeklyInspection;
     final String rejectionReason = state.inspectionRejectionReason.trim();
     final bool isBreakdownLocked = state.isVehicleLockedByBreakdown();
-    final bool isFuelLocked = !isInspectionApproved || isBreakdownLocked;
+    final bool isFuelLocked = state.isFuelLocked || isBreakdownLocked;
     final String status = (_activeReq?['status'] ?? '').toString().toLowerCase();
     final bool isFuelApproved =
         !isFuelLocked && status == 'approved' && _activeReq != null;
@@ -384,6 +384,7 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
                                         isInspectionRetakeRequired,
                                     rejectionReason: rejectionReason,
                                     isBreakdownLocked: isBreakdownLocked,
+                                    fuelLockReason: state.fuelLockReason,
                                   )
                                 else if (isFuelApproved)
                                   _buildApprovedQrContent(
@@ -567,7 +568,7 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
                       ),
                       SizedBox(height: 2),
                       Text(
-                        'Đủ 8 ảnh định kỳ hàng tuần',
+                        'Đủ 5 ảnh định kỳ ngày Thứ Bảy (tự động đạt)',
                         style: TextStyle(
                           fontSize: 13,
                           color: DriverColors.textMuted,
@@ -578,7 +579,7 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
                 ),
                 const SizedBox(width: 8),
                 DriverStatusChip(
-                  label: isInspectionApproved ? 'Đã duyệt' : 'Chờ duyệt',
+                  label: isInspectionApproved ? 'Đạt 5 ảnh' : 'Hạn 23:59 T7',
                   tone: isInspectionApproved
                       ? DriverStatusTone.success
                       : DriverStatusTone.warning,
@@ -617,26 +618,24 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
     required bool isInspectionRetakeRequired,
     required String rejectionReason,
     required bool isBreakdownLocked,
+    String fuelLockReason = '',
   }) {
+    final String serverLockMsg = fuelLockReason.trim();
     final String lockDesc = isBreakdownLocked
         ? 'Xe $plate đang ở trạng thái Báo hỏng. Khắc phục xong và chuyển sang "Chạy lại" để mở lại chức năng đổ dầu.'
-        : (isInspectionRetakeRequired
-              ? 'Điều phối yêu cầu chụp lại 8 ảnh cho xe $plate${rejectionReason.isNotEmpty ? ' ($rejectionReason)' : ''}. Vui lòng chụp lại đủ 8 ảnh và chờ duyệt.'
-              : (isInspectionSubmitted
-                    ? 'Xe $plate đã gửi đủ 8 ảnh tuần này và đang chờ Điều phối duyệt nhận chuyến. Chỉ được đề xuất đổ dầu sau khi Điều phối bấm Duyệt.'
-                    : 'Xe $plate chưa hoàn tất rà soát 8 ảnh tuần này. Chụp đủ 8 ảnh và chờ Điều phối duyệt để mở chức năng đổ dầu.'));
+        : (serverLockMsg.isNotEmpty
+              ? serverLockMsg
+              : (isInspectionRetakeRequired
+                    ? 'Cần chụp lại đủ 5 ảnh cho xe $plate${rejectionReason.isNotEmpty ? ' ($rejectionReason)' : ''}. Vui lòng chụp đủ 5 ảnh để mở khóa đổ dầu.'
+                    : 'Xe $plate chưa chụp đủ 5 ảnh trong ngày Thứ Bảy (quá 23:59 tự khóa dầu). Chụp đủ 5 ảnh để tự động mở khóa ngay, không cần chờ điều phối duyệt.'));
 
     final String step1Text = isBreakdownLocked
         ? 'Hoàn tất sửa chữa và bấm "Chạy lại" ở Trang chính'
-        : (isInspectionRetakeRequired
-              ? 'Chụp lại đủ 8 ảnh quanh xe theo yêu cầu Điều phối'
-              : (isInspectionSubmitted
-                    ? 'Đã gửi đủ 8 ảnh — đang chờ Điều phối duyệt'
-                    : 'Chụp đủ 8 ảnh quanh xe, khoảng 2 phút'));
+        : 'Chụp đủ 5 ảnh: Đầu xe, Hông phải, Đuôi Mooc, Hông trái, Taplô';
 
     final String step2Text = isBreakdownLocked
         ? 'Sau khi xe sẵn sàng mới gửi được đề xuất đổ dầu'
-        : 'Sau khi Điều phối duyệt 8 ảnh mới mở Đề xuất đổ dầu & Mã QR';
+        : 'Hoàn tất đủ 5 ảnh là tự động mở khóa đổ dầu ngay, không cần chờ duyệt';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -993,8 +992,8 @@ class _DriverFuelScreenState extends State<DriverFuelScreen> {
         children: [
           DriverPrimaryActionButton(
             label: isInspectionRetakeRequired
-                ? 'Chụp lại 8 ảnh để mở mã'
-                : 'Chụp 8 ảnh để mở mã',
+                ? 'Chụp lại 5 ảnh để mở khóa dầu'
+                : 'Chụp đủ 5 ảnh để mở khóa dầu',
             icon: Icons.camera_alt_rounded,
             minHeight: 64,
             onTap: () async {

@@ -473,10 +473,10 @@ class _FakeAutoCreateCursor:
                     "receiver_name": params[15],
                     "receiver_phone": params[16],
                     "delivery_hours": params[17],
-                    "assigned_vehicle_plate": None,
-                    "assigned_driver_id": None,
-                    "cargo_weight_tons": params[18],
-                    "status": params[19],
+                    "assigned_vehicle_plate": params[18],
+                    "assigned_driver_id": params[19],
+                    "cargo_weight_tons": params[20],
+                    "status": params[21],
                 }
                 self.store["orders_by_code"][order_code] = row
                 self._one = row

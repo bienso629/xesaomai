@@ -313,7 +313,7 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
           ),
           SizedBox(height: 10),
           Text(
-            "8 ảnh chụp chưa đạt yêu cầu",
+            "5 ảnh chụp chưa đạt yêu cầu",
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 15.5,
@@ -323,7 +323,7 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
           ),
           SizedBox(height: 6),
           Text(
-            "Lượt kiểm tra này bị Yêu cầu chụp lại. Vui lòng chụp lại đủ 8 ảnh mới.",
+            "Lượt kiểm tra này bị Yêu cầu chụp lại. Vui lòng chụp lại đủ 5 ảnh mới.",
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 13.5,
@@ -482,11 +482,11 @@ class _DriverInspectionHistoryScreenState extends State<DriverInspectionHistoryS
                         mainAxisSpacing: 10,
                         childAspectRatio: isSmall ? 1.15 : 1.25,
                         children: [
-                          _buildPhotoThumbnail("1. Gầm trước", record['img_front_underbody'], Icons.directions_car),
-                          _buildPhotoThumbnail("2. Gầm sau", record['img_rear_underbody'], Icons.directions_car_filled),
-                          _buildPhotoThumbnail("3. Hông trái", record['img_left_side'], Icons.compare_arrows),
-                          _buildPhotoThumbnail("4. Hông phải", record['img_right_side'], Icons.compare_arrows),
-                          _buildPhotoThumbnail("5. Táp-lô (ODO)", record['img_dashboard'], Icons.speed),
+                          _buildPhotoThumbnail("1. Đầu xe", record['img_front_underbody'], Icons.directions_car_outlined),
+                          _buildPhotoThumbnail("2. Hông phải xe", record['img_right_side'], Icons.view_column_outlined),
+                          _buildPhotoThumbnail("3. Đuôi Mooc", record['img_rear_underbody'], Icons.rv_hookup_outlined),
+                          _buildPhotoThumbnail("4. Hông trái xe", record['img_left_side'], Icons.compare_arrows_outlined),
+                          _buildPhotoThumbnail("5. Taplô", record['img_dashboard'], Icons.speed),
                         ],
                       );
                     },

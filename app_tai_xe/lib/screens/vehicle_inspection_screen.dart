@@ -477,7 +477,7 @@ class _VehicleInspectionReviewScreenState
               ),
               const SizedBox(height: 12),
               Text(
-                "8 ảnh chụp chưa đạt yêu cầu",
+                "5 ảnh chụp chưa đạt yêu cầu",
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 15,
@@ -487,7 +487,7 @@ class _VehicleInspectionReviewScreenState
               ),
               const SizedBox(height: 6),
               Text(
-                "Lượt kiểm tra này đang ở trạng thái Yêu cầu chụp lại. Đang chờ tài xế chụp lại bộ 8 ảnh mới.",
+                "Lượt kiểm tra này đang ở trạng thái Yêu cầu chụp lại. Đang chờ tài xế chụp lại bộ 5 ảnh mới.",
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 13,
@@ -533,38 +533,36 @@ class _VehicleInspectionReviewScreenState
       photoList = rawList;
     }
     
-    // 8 góc chụp chuẩn theo thứ tự quy trình
+    // 5 góc chụp chuẩn theo thứ tự quy trình mới (tự động đạt, không cần điều phối duyệt)
     final stepConfigs = [
       {'title': '1. Đầu xe', 'icon': Icons.directions_car_outlined, 'fallbackKey': 'img_front_underbody'},
-      {'title': '2. Lốp & Hông phải', 'icon': Icons.tire_repair_outlined, 'fallbackKey': 'img_right_side'},
-      {'title': '3. Bình dầu & ắc-quy', 'icon': Icons.local_gas_station_outlined, 'fallbackKey': null},
-      {'title': '4. Hông phải Rơ-mooc', 'icon': Icons.view_column_outlined, 'fallbackKey': null},
-      {'title': '5. Đuôi Mooc', 'icon': Icons.rv_hookup_outlined, 'fallbackKey': 'img_rear_underbody'},
-      {'title': '6. Hông trái Rơ-mooc', 'icon': Icons.compare_arrows_outlined, 'fallbackKey': 'img_left_side'},
-      {'title': '7. Mâm xoay & chân chống', 'icon': Icons.settings_input_component_outlined, 'fallbackKey': null},
-      {'title': '8. Táp-lô (ODO)', 'icon': Icons.speed_outlined, 'fallbackKey': 'img_dashboard'},
+      {'title': '2. Hông phải xe', 'icon': Icons.view_column_outlined, 'fallbackKey': 'img_right_side'},
+      {'title': '3. Đuôi Mooc', 'icon': Icons.rv_hookup_outlined, 'fallbackKey': 'img_rear_underbody'},
+      {'title': '4. Hông trái xe', 'icon': Icons.compare_arrows_outlined, 'fallbackKey': 'img_left_side'},
+      {'title': '5. Taplô', 'icon': Icons.speed_outlined, 'fallbackKey': 'img_dashboard'},
     ];
 
     return GridView.builder(
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: isDesktop ? 4 : 2,
+        crossAxisCount: isDesktop ? 3 : 2,
         crossAxisSpacing: 10,
         mainAxisSpacing: 10,
         childAspectRatio: 1.25,
       ),
-      itemCount: 8,
+      itemCount: stepConfigs.length,
       itemBuilder: (ctx, idx) {
         final cfg = stepConfigs[idx];
+        final fbKey = cfg['fallbackKey'] as String?;
         String? url;
-        if (photoList.length > idx && photoList[idx] is Map) {
-          final p = photoList[idx] as Map;
-          url = (p['url'] ?? p['image_url'] ?? '').toString();
-        }
-        if ((url == null || url.isEmpty) && cfg['fallbackKey'] != null) {
-          final fb = record[cfg['fallbackKey']];
+        if (fbKey != null) {
+          final fb = record[fbKey];
           if (fb != null && fb.toString().isNotEmpty) {
             url = fb.toString();
           }
+        }
+        if ((url == null || url.isEmpty) && photoList.length > idx && photoList[idx] is Map) {
+          final p = photoList[idx] as Map;
+          url = (p['url'] ?? p['image_url'] ?? '').toString();
         }
         return _buildPhotoThumbnail(cfg['title'] as String, url, cfg['icon'] as IconData);
       },
@@ -1503,7 +1501,7 @@ class _VehicleInspectionReviewScreenState
                                         ),
                                         const SizedBox(height: 12),
                                         Text(
-                                          "Vui lòng chọn một lượt kiểm tra xe ở danh sách bên trái để soi chi tiết 8 ảnh.",
+                                          "Vui lòng chọn một lượt kiểm tra xe ở danh sách bên trái để soi chi tiết 5 ảnh.",
                                           style: TextStyle(
                                             fontSize: 14,
                                             color: Colors.grey.shade600,
@@ -1893,7 +1891,7 @@ class _VehicleInspectionReviewScreenState
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            "Lượt kiểm tra đang ở trạng thái Yêu cầu chụp lại, 8 ảnh đã được ẩn.",
+            "Lượt kiểm tra đang ở trạng thái Yêu cầu chụp lại, 5 ảnh đã được ẩn.",
           ),
         ),
       );
@@ -1920,14 +1918,11 @@ class _VehicleInspectionReviewScreenState
     setState(() => _isAiChecking = true);
     try {
       final specs = <Map<String, String>>[
-        {
-          'field': 'img_front_underbody',
-          'label': 'Gầm trước xe (cản & trục lái)',
-        },
-        {'field': 'img_rear_underbody', 'label': 'Bầu vi sai & gầm sau xe'},
-        {'field': 'img_left_side', 'label': 'Hông trái xe (lốp & bồn)'},
-        {'field': 'img_right_side', 'label': 'Hông phải xe (bình dầu & lốp)'},
-        {'field': 'img_dashboard', 'label': 'Táp-lô & đồng hồ ODO'},
+        {'field': 'img_front_underbody', 'label': 'Đầu xe'},
+        {'field': 'img_right_side', 'label': 'Hông phải xe'},
+        {'field': 'img_rear_underbody', 'label': 'Đuôi Mooc'},
+        {'field': 'img_left_side', 'label': 'Hông trái xe'},
+        {'field': 'img_dashboard', 'label': 'Taplô'},
       ];
       final plate = (record['plate_number'] ?? record['plate'] ?? '')
           .toString();
@@ -2076,8 +2071,8 @@ class _VehicleInspectionReviewScreenState
   /// System prompt chuẩn cho bài kiểm tra chất lượng xe đầu ca.
   String _aiSystemPrompt() {
     return 'Bạn là chuyên gia kiểm định an toàn phương tiện đường bộ (xe đầu kéo, xe tải). '
-        'Bạn nhận 8 ảnh kiểm tra xe MỚI NHẤT do tài xế chụp (gầm trước, bầu vi sai & gầm sau, hông trái, hông phải, táp-lô & ODO) '
-        'và, nếu có, 8 ảnh cùng vị trí của NGÀY GỬI TRƯỚC ĐÓ của cùng xe. Mỗi ảnh có dòng chữ ghi rõ vị trí và là ảnh mới hay ảnh ngày trước. '
+        'Bạn nhận 5 ảnh kiểm tra xe MỚI NHẤT do tài xế chụp (Đầu xe, Hông phải xe, Đuôi Mooc, Hông trái xe, Taplô) '
+        'và, nếu có, 5 ảnh cùng vị trí của NGÀY GỬI TRƯỚC ĐÓ của cùng xe. Mỗi ảnh có dòng chữ ghi rõ vị trí và là ảnh mới hay ảnh ngày trước. '
         'Nhiệm vụ: so sánh từng cặp ảnh cùng vị trí để phát hiện thay đổi giữa hai ngày: hư hỏng mới xuất hiện (nứt khung, rò rỉ dầu/nước làm mát, '
         'vết móp, vỡ kính/đèn/gương), lốp mòn thêm hoặc non hơi, đèn cảnh báo mới sáng trên táp-lô, số ODO bất thường (giảm, hoặc tăng phi lý), '
         'và dấu hiệu ảnh bị chụp lại/trùng với ngày trước hoặc chụp sai vị trí, ảnh không phải xe. '

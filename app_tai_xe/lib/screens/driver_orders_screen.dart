@@ -452,8 +452,8 @@ class _DriverOrdersScreenState extends State<DriverOrdersScreen> {
                         appState.isVehicleLockedByBreakdown()
                             ? 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} đang báo hỏng. Chỉ hiển thị lịch sử đơn cũ.'
                             : (appState.isInspectionCompleted
-                                  ? 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} đang chờ Điều phối duyệt 8 ảnh tuần này. Chỉ hiển thị lịch sử đơn cũ.'
-                                  : 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} chưa hoàn tất rà soát 8 ảnh tuần này. Chỉ hiển thị lịch sử đơn cũ.'),
+                                  ? 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} đang cần chụp lại 5 ảnh kiểm tra xe tuần này. Chỉ hiển thị lịch sử đơn cũ.'
+                                  : 'Khóa nhận đơn hàng: Xe ${appState.selectedPlate} chưa hoàn tất 5 ảnh kiểm tra xe tuần này. Chỉ hiển thị lịch sử đơn cũ.'),
                         style: const TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w700,

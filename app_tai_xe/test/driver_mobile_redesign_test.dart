@@ -121,7 +121,8 @@ void main() {
         ..userRoles = ['driver']
         ..selectedPlate = '51C-123.45'
         ..isInspectionCompleted = false
-        ..isApprovedByDispatcher = false;
+        ..isApprovedByDispatcher = false
+        ..isFuelLocked = false;
 
       await tester.pumpWidget(
         _wrap360Scaled(appState: appState, child: const DriverScheduleScreen()),
@@ -132,11 +133,8 @@ void main() {
       expect(find.byKey(const Key('driver_home_navy_header')), findsOneWidget);
       expect(find.text('Phạm Văn Lộc'), findsOneWidget);
       expect(find.text('51C-123.45'), findsOneWidget);
-      expect(find.text('Chụp 8 ảnh tuần này'), findsOneWidget);
-      expect(
-        find.text('Còn ${AppState.daysRemainingInInspectionCycle()} ngày'),
-        findsOneWidget,
-      );
+      expect(find.text('Chụp 5 ảnh tuần này'), findsOneWidget);
+      expect(find.text('Hạn T7'), findsOneWidget);
       expect(find.text('Chưa chụp'), findsNothing);
 
       // Chuyển sang trạng thái đã duyệt + có chuyến đang chạy
@@ -166,7 +164,7 @@ void main() {
   );
 
   testWidgets(
-    'Màn Đổ dầu (07a QR & 07b khóa) và Rà soát xe 8 ảnh (06) không tràn ở 360x640 phóng chữ 1.3x',
+    'Màn Đổ dầu (07a QR & 07b khóa) và Rà soát xe 5 ảnh (06) không tràn ở 360x640 phóng chữ 1.3x',
     (WidgetTester tester) async {
       SharedPreferences.setMockInitialValues({});
       tester.view.physicalSize = const Size(360, 640);
@@ -180,7 +178,8 @@ void main() {
         ..userRoles = ['driver']
         ..selectedPlate = '51C-123.45'
         ..isInspectionCompleted = false
-        ..isApprovedByDispatcher = false;
+        ..isApprovedByDispatcher = false
+        ..isFuelLocked = true;
 
       // 1. 07b_do_dau_bi_khoa
       await tester.pumpWidget(
@@ -198,11 +197,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('Mã đổ dầu đang khóa'), findsOneWidget);
-      expect(find.text('Chụp 8 ảnh để mở mã'), findsOneWidget);
+      expect(find.text('Chụp đủ 5 ảnh để mở khóa dầu'), findsOneWidget);
 
       // 2. 07a_do_dau_ma_qr
       appState.isInspectionCompleted = true;
       appState.isApprovedByDispatcher = true;
+      appState.isFuelLocked = false;
       await tester.pumpWidget(
         _wrap360Scaled(
           appState: appState,
@@ -240,15 +240,15 @@ void main() {
         find.byKey(const Key('driver_inspection_checklist_view')),
         findsOneWidget,
       );
-      expect(find.text('Rà soát xe (8 ảnh)'), findsOneWidget);
+      expect(find.text('Rà soát xe (5 ảnh)'), findsOneWidget);
       expect(find.text('1. Đầu xe'), findsOneWidget);
       // Cuộn xuống để xem các mục phía dưới trên màn hình nhỏ 360x640 phóng chữ 1.3x
       await tester.scrollUntilVisible(
-        find.text('8. Táp-lô (ODO)'),
+        find.text('5. Taplô'),
         200,
         scrollable: find.byType(Scrollable).first,
       );
-      expect(find.text('8. Táp-lô (ODO)'), findsOneWidget);
+      expect(find.text('5. Taplô'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -371,7 +371,7 @@ void main() {
   );
 
   testWidgets(
-    'Khóa chặt Đổ dầu và Nhận đơn hàng khi xe đang chờ Điều phối duyệt 8 ảnh',
+    'Tự duyệt khi chụp đủ 5 ảnh và khóa đổ dầu khi quá 23:59 Thứ Bảy chưa chụp',
     (WidgetTester tester) async {
       SharedPreferences.setMockInitialValues({});
       tester.view.physicalSize = const Size(390, 844);
@@ -379,87 +379,35 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
-      final pendingState = AppState()
+      final fuelState = AppState()
         ..currentUsername = 'taixe_loc'
         ..currentFullName = 'Phạm Văn Lộc'
         ..userRoles = ['driver']
         ..selectedPlate = '51C-123.45'
-        ..isInspectionCompleted = true
-        ..isApprovedByDispatcher = false;
+        ..isInspectionCompleted = false
+        ..isApprovedByDispatcher = false
+        ..isFuelLocked = true
+        ..fuelLockReason =
+            'Xe 51C-123.45 chưa chụp đủ 5 ảnh trước 23:59 Thứ Bảy. Hệ thống đã tự động khóa đổ dầu.';
 
       await tester.pumpWidget(
         _wrap360Scaled(
-          appState: pendingState,
+          appState: fuelState,
           textScale: 1.0,
           child: const DriverScheduleScreen(),
         ),
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      pendingState.completeDailyInspection(
-        photos: const [],
-        ocrKm: 125000,
-        confirmedKm: 125000,
-        isKmFlagged: false,
-      );
-      await tester.pump();
 
-      // Trang chính khóa rõ thẻ Đổ dầu (còn Thu nhập cá nhân vẫn xem bình thường)
-      expect(find.text('Khóa • Chờ duyệt 8 ảnh'), findsOneWidget);
+      // Chưa chụp đủ 5 ảnh qua 23:59 T7 -> khóa rõ thẻ Đổ dầu
+      expect(find.text('Khóa • Quá 23:59 T7 chưa chụp 5 ảnh'), findsOneWidget);
       expect(find.byKey(const ValueKey('driver_action_income')), findsOneWidget);
 
-      // Khi đã gửi đủ 8 ảnh (đang chờ duyệt): nút chụp bị vô hiệu hóa, không active nút chụp lại
-      expect(find.text('Xem / Chụp lại 8 ảnh tuần'), findsNothing);
-      final heroBtn = find.byKey(const ValueKey('driver_inspection_hero_cta'));
-      expect(heroBtn, findsOneWidget);
-      final heroInkWell = tester.widget<InkWell>(
-        find.descendant(of: heroBtn, matching: find.byType(InkWell)),
-      );
-      expect(heroInkWell.onTap, isNull);
-
-      final inspTile = find.byKey(const ValueKey('driver_action_inspection'));
-      final inspInkWellPending = tester.widget<InkWell>(
-        find.descendant(of: inspTile, matching: find.byType(InkWell)),
-      );
-      expect(inspInkWellPending.onTap, isNull);
-
-      // Khi đã được Điều phối duyệt 8 ảnh: thẻ Rà soát xe vẫn khóa (không cho chụp lại)
-      pendingState.isApprovedByDispatcher = true;
-      pendingState.isInspectionRetakeRequired = false;
-      pendingState.notifyListeners();
-      await tester.pump();
-      final inspInkWellApproved = tester.widget<InkWell>(
-        find.descendant(of: inspTile, matching: find.byType(InkWell)),
-      );
-      expect(inspInkWellApproved.onTap, isNull);
-
-      // Chỉ khi Điều phối Yêu cầu chụp lại mới active lại nút chụp
-      pendingState.isApprovedByDispatcher = false;
-      pendingState.isInspectionCompleted = false;
-      pendingState.isInspectionRetakeRequired = true;
-      pendingState.inspectionRejectionReason = 'Ảnh táp-lô bị mờ';
-      pendingState.notifyListeners();
-      await tester.pump();
-      expect(find.text('Chụp lại 8 ảnh tuần này'), findsOneWidget);
-      final retakeInkWell = tester.widget<InkWell>(
-        find.descendant(of: heroBtn, matching: find.byType(InkWell)),
-      );
-      expect(retakeInkWell.onTap, isNotNull);
-      final inspInkWellRetake = tester.widget<InkWell>(
-        find.descendant(of: inspTile, matching: find.byType(InkWell)),
-      );
-      expect(inspInkWellRetake.onTap, isNotNull);
-
-      // Màn Đổ dầu luôn khóa hoàn toàn khi đang chờ duyệt (không có nút Gửi đề xuất & không có nút Chụp lại 8 ảnh)
-      pendingState.completeDailyInspection(
-        photos: const [],
-        ocrKm: 125000,
-        confirmedKm: 125000,
-        isKmFlagged: false,
-      );
+      // Màn Đổ dầu bị khóa khi isFuelLocked == true
       await tester.pumpWidget(
         _wrap360Scaled(
-          appState: pendingState,
+          appState: fuelState,
           textScale: 1.0,
           child: DriverFuelScreen(
             activeFuelRequest: {
@@ -479,9 +427,41 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Mã đổ dầu đang khóa'), findsOneWidget);
       expect(find.text('Mã đổ dầu đang hoạt động'), findsNothing);
-      expect(find.text('Gửi đề xuất đổ dầu (Chụp Taplo)'), findsNothing);
-      expect(find.text('Xem / Chụp lại 8 ảnh'), findsNothing);
-      expect(find.text('Kiểm tra trạng thái duyệt'), findsOneWidget);
+      expect(find.text('Chụp đủ 5 ảnh để mở khóa dầu'), findsOneWidget);
+
+      // Chụp đủ 5 ảnh -> tự động đạt & mở khóa dầu ngay không cần điều phối duyệt
+      fuelState.completeDailyInspection(
+        photos: const [],
+        ocrKm: 125000,
+        confirmedKm: 125000,
+        isKmFlagged: false,
+      );
+      await tester.pumpAndSettle();
+      expect(fuelState.isApprovedByDispatcher, isTrue);
+      expect(fuelState.isFuelLocked, isFalse);
+      expect(find.text('Mã đổ dầu đang hoạt động'), findsOneWidget);
+
+      // Khi yêu cầu chụp lại -> nút chụp trên thẻ Rà soát xe mở lại
+      await tester.pumpWidget(
+        _wrap360Scaled(
+          appState: fuelState,
+          textScale: 1.0,
+          child: const DriverScheduleScreen(),
+        ),
+      );
+      await tester.pump();
+      fuelState.isApprovedByDispatcher = false;
+      fuelState.isInspectionCompleted = false;
+      fuelState.isInspectionRetakeRequired = true;
+      fuelState.inspectionRejectionReason = 'Ảnh táp-lô bị mờ';
+      fuelState.notifyListeners();
+      await tester.pump();
+      expect(find.text('Chụp lại 5 ảnh tuần này'), findsOneWidget);
+      final heroBtn = find.byKey(const ValueKey('driver_inspection_hero_cta'));
+      final retakeInkWell = tester.widget<InkWell>(
+        find.descendant(of: heroBtn, matching: find.byType(InkWell)),
+      );
+      expect(retakeInkWell.onTap, isNotNull);
 
       await tester.pumpWidget(const SizedBox.shrink());
     },

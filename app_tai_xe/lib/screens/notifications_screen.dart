@@ -130,7 +130,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       final dt = _parseTime(item['completed_at'] ?? item['created_at']);
       final notifId = 'insp_${item['id']}_$flagStatus';
 
-      String statusLabel = 'Đã gửi báo cáo rà soát 8 ảnh';
+      String statusLabel = 'Đã gửi đủ 5 ảnh kiểm tra xe (tự động đạt)';
       Color badgeColor = Colors.blue.shade700;
       IconData iconData = Icons.fact_check_rounded;
 
@@ -139,7 +139,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         badgeColor = Colors.green.shade700;
         iconData = Icons.check_circle_rounded;
       } else if (flagStatus == 'rejected') {
-        statusLabel = 'Yêu cầu chụp lại 8 ảnh rà soát';
+        statusLabel = 'Yêu cầu chụp lại 5 ảnh kiểm tra xe';
         badgeColor = Colors.red.shade700;
         iconData = Icons.error_rounded;
       }

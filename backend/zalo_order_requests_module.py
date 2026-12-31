@@ -973,9 +973,53 @@ def auto_create_waiting_orders_for_request(
     created_orders: List[Dict[str, Any]] = []
     order_entries: List[Dict[str, Any]] = []
 
+    # Tách toàn bộ biển số đã phát hiện từ tin nhắn / vehicle_plate_hint để tự động gắn vào đơn hàng
+    candidate_plates: List[str] = []
+    raw_hint_plate = (req.get("vehicle_plate_hint") or "").strip()
+    if raw_hint_plate:
+        candidate_plates.append(raw_hint_plate)
+    raw_msg_text = (req.get("clean_text") or "").strip()
+    if raw_msg_text:
+        text_no_mooc = _MOOC_PLATE_RE.sub(" <MOOC> ", raw_msg_text)
+        for pm in _TRACTOR_PLATE_RE.finditer(text_no_mooc):
+            p_prefix = pm.group(1).upper()
+            if p_prefix.endswith("R"):
+                continue
+            norm_p = _normalize_tractor_plate(p_prefix, pm.group(2), pm.group(3))
+            if norm_p and norm_p not in candidate_plates:
+                candidate_plates.append(norm_p)
+
     for idx in range(1, capped_count + 1):
         suffix = f"-{idx:02d}" if capped_count > 1 else ""
         order_code = f"ZLO-{day_tag}-R{request_id}{suffix}"[:50]
+        assigned_plate: Optional[str] = None
+        assigned_driver_id: Optional[int] = None
+        if idx - 1 < len(candidate_plates):
+            assigned_plate = candidate_plates[idx - 1]
+        elif len(candidate_plates) == 1:
+            assigned_plate = candidate_plates[0]
+        if assigned_plate:
+            norm_alnum = re.sub(r"[^A-Z0-9]", "", assigned_plate.upper())
+            try:
+                cur.execute(
+                    """SELECT plate_number, default_driver_id
+                       FROM vehicles
+                       WHERE REGEXP_REPLACE(UPPER(plate_number), '[^A-Z0-9]', '', 'g') = %s
+                       LIMIT 1""",
+                    (norm_alnum,),
+                )
+                v_match = cur.fetchone()
+                if v_match:
+                    assigned_plate = v_match["plate_number"]
+                    assigned_driver_id = v_match.get("default_driver_id")
+            except Exception:
+                pass
+
+        order_status = (
+            "completed"
+            if transport_type == "CUSTOMER_SELF"
+            else ("assigned" if assigned_plate else initial_status)
+        )
         cur.execute(
             """INSERT INTO orders (
                    order_code, customer_code, factory_code, product_id, product_detail,
@@ -992,7 +1036,7 @@ def auto_create_waiting_orders_for_request(
                    %s, %s, %s, %s,
                    %s, %s, %s, %s,
                    %s, %s, %s,
-                   NULL, NULL,
+                   %s, %s,
                    %s, %s
                )
                ON CONFLICT (order_code) DO NOTHING
@@ -1016,8 +1060,10 @@ def auto_create_waiting_orders_for_request(
                 receiver_name,
                 receiver_phone,
                 delivery_hours,
+                assigned_plate,
+                assigned_driver_id,
                 cargo_weight,
-                initial_status,
+                order_status,
             ),
         )
         created_row = cur.fetchone()
@@ -1029,7 +1075,7 @@ def auto_create_waiting_orders_for_request(
             {
                 "id": created_dict.get("id"),
                 "order_code": created_dict.get("order_code") or order_code,
-                "vehicle_plate": "",
+                "vehicle_plate": created_dict.get("assigned_vehicle_plate") or "",
                 "cargo_weight_tons": created_dict.get("cargo_weight_tons"),
                 "created_at": datetime.now(VN_TZ).isoformat(),
                 "auto_created": True,
@@ -1037,9 +1083,14 @@ def auto_create_waiting_orders_for_request(
         )
 
     if order_entries:
+        assigned_plates_summary = [e["vehicle_plate"] for e in order_entries if e.get("vehicle_plate")]
         if transport_type == "CUSTOMER_SELF":
             note_parts = [
                 f"Tự động tạo {len(order_entries)} đơn Khách tự lấy (tự động Hoàn thành)."
+            ]
+        elif assigned_plates_summary:
+            note_parts = [
+                f"Tự động tạo {len(order_entries)} đơn và tự gắn xe: {', '.join(assigned_plates_summary)}."
             ]
         else:
             note_parts = [

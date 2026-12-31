@@ -566,8 +566,8 @@ class OrderAttachmentsSection extends StatelessWidget {
                     state.isVehicleLockedByBreakdown()
                         ? 'Khóa thao tác đơn hàng: Xe đang ở trạng thái Báo hỏng.'
                         : (state.isInspectionCompleted
-                              ? 'Khóa thao tác đơn hàng: Xe đang chờ Điều phối duyệt 8 ảnh tuần này.'
-                              : 'Khóa thao tác đơn hàng: Xe chưa hoàn tất rà soát 8 ảnh tuần này.'),
+                              ? 'Khóa thao tác đơn hàng: Xe đang bị yêu cầu chụp lại 5 ảnh tuần này.'
+                              : 'Khóa thao tác đơn hàng: Xe chưa chụp đủ 5 ảnh kiểm tra xe tuần này.'),
                     style: TextStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w700,

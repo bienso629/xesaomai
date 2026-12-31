@@ -2215,6 +2215,37 @@ class AdminService {
         [];
   }
 
+  /// Lấy trạng thái kiểm tra 5 ảnh tuần và khóa dầu tự động từ máy chủ.
+  static Future<Map<String, dynamic>?> fetchInspectionStatusOrNull(
+    String plateNumber,
+  ) async {
+    final cleanPlate = plateNumber.trim();
+    if (cleanPlate.isEmpty) return null;
+    try {
+      final token = await AuthService.getToken();
+      if (token == null || token.isEmpty) return null;
+      final res = await http
+          .get(
+            Uri.parse(
+              '$baseUrl/inspection/status/${Uri.encodeComponent(cleanPlate)}',
+            ),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+          )
+          .timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+        if (decoded is Map<String, dynamic>) return decoded;
+        if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Gửi dữ liệu kiểm tra xe 5 ảnh của tài xế lên hệ thống
   static Future<Map<String, dynamic>> submitInspection({
     required String checkDate,
@@ -2639,7 +2670,7 @@ class AdminService {
     String normPlate(dynamic v) => (v ?? '').toString().trim().toUpperCase();
 
     const sourceLabels = <String, String>{
-      'inspection': 'Kiểm tra xe tuần (8 ảnh Thứ Bảy)',
+      'inspection': 'Kiểm tra xe tuần (5 ảnh Thứ Bảy)',
       'order_pump_slip_before': 'Giao hàng - B1. Vào nhà máy',
       'order_arrival_photo': 'Giao hàng - B3. Đến công trình',
       'fuel_before': 'Đổ dầu - Trước khi đổ',
@@ -3113,7 +3144,7 @@ class AdminService {
       'plates': plates,
       'source_types': const [
         {'code': 'ALL', 'label': 'Tất cả nghiệp vụ'},
-        {'code': 'inspection', 'label': 'Kiểm tra xe tuần (8 ảnh Thứ Bảy)'},
+        {'code': 'inspection', 'label': 'Kiểm tra xe tuần (5 ảnh Thứ Bảy)'},
         {'code': 'order_pump_slip_before', 'label': 'Giao hàng - B1. Vào nhà máy'},
         {'code': 'order_arrival_photo', 'label': 'Giao hàng - B3. Đến công trình'},
         {'code': 'fuel_before', 'label': 'Đổ dầu - Trước khi đổ'},
@@ -3475,7 +3506,12 @@ class AdminService {
     String? dateFrom,
     String? dateTo,
     String? plateNumber,
+    List<String>? orderSteps,
   }) {
+    final cleanedSteps = (orderSteps ?? const <String>[])
+        .map((s) => s.trim().toLowerCase())
+        .where((s) => s.isNotEmpty)
+        .toList();
     final qp = <String, String>{
       'category': category.trim().isEmpty ? 'all' : category.trim(),
       if (dateFrom != null && dateFrom.trim().isNotEmpty)
@@ -3483,6 +3519,7 @@ class AdminService {
       if (dateTo != null && dateTo.trim().isNotEmpty) 'date_to': dateTo.trim(),
       if (plateNumber != null && plateNumber.trim().isNotEmpty)
         'plate_number': plateNumber.trim(),
+      if (cleanedSteps.isNotEmpty) 'order_steps': cleanedSteps.join(','),
     };
     return Uri.parse('$baseUrl$path').replace(queryParameters: qp);
   }
@@ -3493,6 +3530,7 @@ class AdminService {
     String? dateFrom,
     String? dateTo,
     String? plateNumber,
+    List<String>? orderSteps,
   }) async {
     try {
       final uri = _driverPhotosExportUri(
@@ -3501,6 +3539,7 @@ class AdminService {
         dateFrom: dateFrom,
         dateTo: dateTo,
         plateNumber: plateNumber,
+        orderSteps: orderSteps,
       );
       final res = await http
           .get(uri, headers: await _headers())
@@ -3541,6 +3580,7 @@ class AdminService {
     String? dateFrom,
     String? dateTo,
     String? plateNumber,
+    List<String>? orderSteps,
     void Function(int receivedBytes, int totalBytes)? onProgress,
     void Function(http.Client client)? onClientCreated,
     bool Function()? isCancelled,
@@ -3557,6 +3597,7 @@ class AdminService {
         dateFrom: dateFrom,
         dateTo: dateTo,
         plateNumber: plateNumber,
+        orderSteps: orderSteps,
       );
       final req = http.Request('GET', uri);
       req.headers['Accept'] = 'application/zip, application/json';
